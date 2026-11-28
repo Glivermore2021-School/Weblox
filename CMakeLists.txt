@@ -26,6 +26,7 @@ set_property(CACHE WEBLOX_ENGINE_MODE PROPERTY STRINGS prebuilt source)
 # bundles are built at O3 by build-engine.yml.
 set(WEBLOX_ENGINE_OPT "O0" CACHE STRING "optimization for locally compiled generated C")
 set_property(CACHE WEBLOX_ENGINE_OPT PROPERTY STRINGS O0 O1 O2 O3)
+set(WEBLOX_STACK_DEPTH "4096" CACHE STRING "WABT wasm call-stack depth limit")
 
 if(WIN32)
   set(BUNDLE engine-windows-x64.tar.zst)
@@ -235,6 +236,8 @@ if(WEBLOX_ENGINE_MODE STREQUAL "source")
   add_library(wc_generated STATIC ${GENERATED_C})
   target_include_directories(wc_generated PRIVATE
     "${ENGINE_SRC}" "${WABT_DIR}" "${SIMDE_DIR}")
+  target_compile_definitions(wc_generated PRIVATE
+    "WASM_RT_MAX_CALL_STACK_DEPTH=${WEBLOX_STACK_DEPTH}")
   target_compile_options(wc_generated PRIVATE
     -w "-${WEBLOX_ENGINE_OPT}" -ivfsoverlay "${ATOMIC_OVERLAY}")
 endif()

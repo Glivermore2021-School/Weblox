@@ -23,8 +23,10 @@
 #include <stdlib.h>
 
 #define FIBER_LIMIT 1024
-#define GUEST_STACK_SIZE (32u * 1024u * 1024u)
-#define ROOT_STACK_SIZE (8u * 1024u * 1024u)
+// WebClient's Lua startup recurses far deeper than a normal wasm module.
+// These are virtual reservations; physical pages are committed on demand.
+#define GUEST_STACK_SIZE (128u * 1024u * 1024u)
+#define ROOT_STACK_SIZE (64u * 1024u * 1024u)
 
 typedef enum {
   FSTATE_FREE = 0,
