@@ -159,7 +159,10 @@ jobs:
             "$root/build-ci/overlay" 2>/dev/null | tail -1)
           [ -f "$overlay" ] || { echo "atomic overlay not created" >&2; exit 1; }
 
+          # The default WABT call-stack limit (500) is exhausted by WebClient's
+          # Lua startup; raise it in the engine image rather than in host code.
           flags="-w $opt -fno-stack-protector -pipe -ivfsoverlay $overlay \
+            -DWASM_RT_MAX_CALL_STACK_DEPTH=4096 \
             -I$gen -I$root/deps/wabt -I$simde"
           case "$PLATFORM" in windows-x64) ;; *) flags="$flags -fPIC" ;; esac
           for f in "$gen"/WC_*.c; do
