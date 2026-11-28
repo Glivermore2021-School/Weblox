@@ -8,3 +8,6 @@ build/
 *.pch
 
 build-*/
+
+# Local content mirror for join experiments (not committed)
+data/content/
