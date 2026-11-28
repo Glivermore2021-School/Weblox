@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+  # This workflow lives only on host-c, so the dispatch API on the default
+  # branch cannot see it.  Editing this file on host-c triggers a forced build.
+  push:
+    branches: [host-c]
+    paths: ['.github/workflows/build-engine.yml']
 
 permissions:
   contents: write
@@ -126,7 +131,7 @@ jobs:
 
       - name: Compile engine library
         env:
-          OPT: ${{ inputs.opt }}
+          OPT: ${{ inputs.opt || 'O3' }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
@@ -228,7 +233,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           PLATFORM: ${{ matrix.platform }}
-          FORCE: ${{ inputs.force }}
+          FORCE: ${{ github.event_name == 'push' || inputs.force }}
         run: |
           set -euo pipefail
           asset="engine-$PLATFORM.tar.zst"
