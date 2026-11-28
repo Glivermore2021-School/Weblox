@@ -104,11 +104,20 @@ u32 w2c_env_js_fetch_file(struct w2c_env* env, u32 urlp, u32 dst, u32 want) {
     return (u32)fetch_remote(remote, path, dst, want);
   }
 
-  // For absolute URLs use the path portion as the cache key.
+  // For absolute URLs use the path portion as the cache key.  The mirror is
+  // authoritative when it already holds the exact asset the engine asked for:
+  // the CDN path is versioned but can be republished with a different body,
+  // and a stale CDN copy would break the engine's size/hash verification.
   path[0] = 0;
   const char* after_scheme = strstr(url, "://");
   const char* rel = after_scheme ? after_scheme + 3 : url;
   rel = strchr(rel, '/');
-  if (rel && *++rel) (void)resolve(rel, path, sizeof path);
+  if (rel && *++rel && resolve(rel, path, sizeof path)) {
+    int local = read_local(path, dst, want);
+    if (local == 0) {
+      fprintf(stderr, "[fetch] local hit %s want=%u\n", path, want);
+      return 0;
+    }
+  }
   return (u32)fetch_remote(url, path[0] ? path : NULL, dst, want);
 }

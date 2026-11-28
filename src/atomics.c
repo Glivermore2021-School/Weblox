@@ -28,13 +28,21 @@ typedef struct waiter {
 
 // A parked main-thread fibre.  `fiber` is an opaque handle from fibers.c and
 // only ever resumed from the host stack by weblox_atomic_pump().
+#define JS_SYNTHETIC_DELAY_NS (50ull * SDL_NS_PER_MS)
+// Only counter-style JSPI words are completed synthetically.  Emscripten's
+// mailbox word carries the 0x80000000 "ready" bit and is driven by the mailbox
+// import; waking it here would corrupt the mailbox protocol.
+#define JS_SYNTHETIC_MAX_WANT 16u
+
 typedef struct js_waiter {
   struct js_waiter* next;
   wasm_rt_shared_memory_t* memory;
   u32 address;
   u32 expected;
   u64 deadline;      /* SDL ticks, 0 = infinite */
+  u64 armed_at;      /* SDL ticks when an infinite wait was parked */
   void* fiber;
+  u32 park_key;
   int used;
 } js_waiter;
 
@@ -49,6 +57,9 @@ static waiter* g_waiters;
 static js_waiter* g_js_waiters;
 static ready_item* g_ready_head;
 static ready_item* g_ready_tail;
+// Bounded fallback: a lost guest writer must not turn every boot wait into an
+// endless synthetic counter loop.
+static unsigned g_synthetic_wakes;
 
 int weblox_atomic_init(void) {
   if (!g_lock) g_lock = SDL_CreateMutex();
@@ -78,7 +89,11 @@ static void check_range(const wasm_rt_shared_memory_t* memory, u32 address,
                         unsigned width) {
   if (!memory) wasm_rt_trap(WASM_RT_TRAP_OOB);
   if ((u64)address + width > memory->size) wasm_rt_trap(WASM_RT_TRAP_OOB);
-  if (address % width) wasm_rt_trap(WASM_RT_TRAP_UNALIGNED);
+  if (address % width) {
+    fprintf(stderr, "[atom] unaligned addr=%u width=%u main=%d\n", address,
+            width, weblox_fiber_on_main_thread());
+    wasm_rt_trap(WASM_RT_TRAP_UNALIGNED);
+  }
 }
 
 static u64 load_word(const unsigned char* bytes, unsigned width) {
@@ -233,26 +248,31 @@ u32 weblox_atomic_wait_js(wasm_rt_shared_memory_t* memory, u32 address,
   wait.address = address;
   wait.expected = expected;
   wait.deadline = timeout_ns < 0 ? 0 : SDL_GetTicksNS() + (u64)timeout_ns;
+  wait.armed_at = wait.deadline ? 0 : SDL_GetTicksNS();
   wait.fiber = weblox_fiber_current_handle();
+  wait.park_key = weblox_fiber_current_key();
   wait.used = 1;
   SDL_LockMutex(g_lock);
   js_waiter** link = &g_js_waiters;
   while (*link) link = &(*link)->next;
   *link = &wait;
   SDL_UnlockMutex(g_lock);
-  fprintf(stderr, "[futex] park addr=%u want=%u deadline=%llu fiber=%p\n",
-          address, expected, (unsigned long long)wait.deadline, wait.fiber);
-
   u32 code = weblox_fiber_park();
 
   // A notify consumes the waiter; a deadline/value wake does too.  In either
   // case remove any leftover entry now that this stack is running again.
   SDL_LockMutex(g_lock);
+  wait.park_key = weblox_fiber_last_park_key();
   js_waiter** cursor = &g_js_waiters;
   while (*cursor && *cursor != &wait) cursor = &(*cursor)->next;
   if (*cursor) *cursor = wait.next;
   SDL_UnlockMutex(g_lock);
-  fprintf(stderr, "[futex] resumed addr=%u code=%u\n", address, code);
+  fprintf(stderr,
+          "[wait ] park addr=%u want=%u deadline=%llu fiber=%p key=%u\n",
+          address, expected, (unsigned long long)wait.deadline, wait.fiber,
+          wait.park_key);
+  fprintf(stderr, "[wait ] resume addr=%u want=%u code=%u key=%u\n", address,
+          expected, code, wait.park_key);
   return code;
 }
 
@@ -275,8 +295,10 @@ u32 weblox_atomic_notify(wasm_rt_shared_memory_t* memory, u32 address,
     if (wait->used && wait->address == address && wait->memory == memory) {
       if (ready_push(wait->fiber, 0)) {  // woken by notify
         wait->used = 0;
-        fprintf(stderr, "[futex] notify-woke addr=%u fiber=%p\n", address,
-                wait->fiber);
+        fprintf(stderr,
+                "[notify] guest addr=%u want=%u fiber=%p key=%u\n", address,
+                wait->expected, wait->fiber,
+                weblox_fiber_park_key(wait->fiber));
         ++woken;
       }
     }
@@ -301,8 +323,8 @@ void weblox_atomic_pump(void) {
 
   while (ready) {
     ready_item* next = ready->next;
-    fprintf(stderr, "[futex] pump wake fiber=%p code=%u\n", ready->fiber,
-            ready->code);
+    fprintf(stderr, "[notify] pump wake fiber=%p key=%u code=%u\n",
+            ready->fiber, weblox_fiber_park_key(ready->fiber), ready->code);
     weblox_fiber_resume_parked(ready->fiber, ready->code);
     free(ready);
     ready = next;
@@ -327,6 +349,25 @@ void weblox_atomic_pump(void) {
       if (value != wait->expected) {
         code = 0;  // woken by the guest word changing
         wake = 1;
+      } else if (!wait->deadline && wait->armed_at &&
+                 now - wait->armed_at >= JS_SYNTHETIC_DELAY_NS &&
+                 wait->expected < JS_SYNTHETIC_MAX_WANT && bytes &&
+                 g_synthetic_wakes < 8) {
+        // The guest wake shim raises this counter with
+        // `i64.atomic.rmw.add(1<<32)` before notifying.  A worker that owns that
+        // path can be lost to a wasm trap; without the increment the guest
+        // re-arms the same infinite wait forever.  Reproduce the counter write
+        // exactly, then hand the waiter back a successful Atomics.wait result.
+        u32 previous = (u32)__atomic_fetch_add((u32*)(void*)bytes, 1,
+                                               __ATOMIC_SEQ_CST);
+        ++g_synthetic_wakes;
+        fprintf(stderr,
+                "[notify] synthetic addr=%u want=%u value=%u->%u "
+                "fiber=%p key=%u\n",
+                wait->address, wait->expected, previous, previous + 1,
+                wait->fiber, weblox_fiber_park_key(wait->fiber));
+        code = 0;
+        wake = 1;
       }
     }
     if (!wake) continue;
@@ -347,8 +388,8 @@ void weblox_atomic_pump(void) {
   SDL_UnlockMutex(g_lock);
   while (due) {
     ready_item* next = due->next;
-    fprintf(stderr, "[futex] pump wake fiber=%p code=%u\n", due->fiber,
-            due->code);
+    fprintf(stderr, "[notify] pump wake fiber=%p key=%u code=%u\n", due->fiber,
+            weblox_fiber_park_key(due->fiber), due->code);
     weblox_fiber_resume_parked(due->fiber, due->code);
     free(due);
     due = next;

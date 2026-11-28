@@ -82,6 +82,14 @@ static int SDLCALL worker_main(void* param) {
   weblox_fiber_init_worker(&w->inst);
   wasm_rt_init_thread();
   wasm2c_WebClient_instantiate(&w->inst, &g_env, &g_wasi);
+  // The generated table has holes for lazily initialised functions.  The main
+  // instance fills them before its ctors; a worker can call one of those slots
+  // as soon as its start routine runs, so fill them here too.  Running the full
+  // ctor export here is wrong: it re-registers this worker as the UI thread.
+  {
+    extern void weblox_deferred_fill_funcrefs(w2c_WebClient*);
+    weblox_deferred_fill_funcrefs(&w->inst);
+  }
 
   // Offsets are relative to the guest pthread struct passed to the import,
   // exactly as in v3-wasm2c/thread.c and cpp/thread_host.cpp.

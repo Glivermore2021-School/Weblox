@@ -313,8 +313,9 @@ static void report_trap(weblox_fiber* fiber, wasm_rt_trap_t trap) {
     if (size)
       memcpy(fiber->failed_exception.data, wasm_rt_exception(), size);
   }
-  fprintf(stderr, "[fib] wasm trap %s (%d)\n", wasm_rt_strerror(trap),
-          (int)trap);
+  fprintf(stderr, "[fib] wasm trap %s (%d) on %s key=%u fn=%u inst=%p\n",
+          wasm_rt_strerror(trap), (int)trap, fiber->root ? "root" : "guest",
+          fiber->key, fiber->fn, (void*)fiber->inst);
 }
 
 static void guest_body(mco_coro* co) {
@@ -445,6 +446,15 @@ u32 weblox_fiber_current_key(void) {
 
 void* weblox_fiber_current_handle(void) {
   return g_ft.current ? (void*)g_ft.current : (void*)&g_ft.host;
+}
+
+u32 weblox_fiber_last_park_key(void) {
+  return g_ft.current ? g_ft.current->park_key : 0;
+}
+
+u32 weblox_fiber_park_key(void* handle) {
+  weblox_fiber* fiber = (weblox_fiber*)handle;
+  return fiber ? fiber->park_key : 0;
 }
 
 int weblox_fiber_has_suspended_root(void) {

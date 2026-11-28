@@ -108,6 +108,8 @@ void w2c_env_emscripten_async_call(struct w2c_env* env, u32 fn, u32 arg,
       "w2c_env_emscripten_async_call", (u64)(uintptr_t)env, (u64)fn, (u64)arg, (u64)timeout_ms);
   (void)env;
   (void)timeout_ms;
+  fprintf(stderr, "[def] async_call fn=%u arg=%u timeout=%u\n", fn, arg,
+          timeout_ms);
   queue_push(fn, arg);
 }
 
@@ -133,6 +135,7 @@ int weblox_deferred_service(w2c_WebClient* inst, wasm_rt_trap_t* trap) {
   item = g_queue[g_head];
   g_head = (g_head + 1) % DEFERRED_LIMIT;
   SDL_UnlockMutex(g_lock);
+  fprintf(stderr, "[def] service fn=%u arg=%u\n", item.fn, item.arg);
 
   weblox_runtime_state saved;
   weblox_runtime_capture(&saved);

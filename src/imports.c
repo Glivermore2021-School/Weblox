@@ -113,5 +113,6 @@ void w2c_wasi__snapshot__preview1_proc_exit(
   WEBLOX_IMPORT_TRACE_CALL(
       "w2c_wasi__snapshot__preview1_proc_exit", (u64)(uintptr_t)env, (u64)code);
   (void)env;
+  fprintf(stderr, "[exit] guest proc_exit code=%d\n", (int)code);
   exit((int)code);
 }

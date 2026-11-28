@@ -69,6 +69,13 @@ u32 weblox_fiber_current_key(void);
 // Opaque handle for the running fibre, used by the futex park/ready queue.
 void* weblox_fiber_current_handle(void);
 
+// Synthetic id assigned by the most recent weblox_fiber_park() on this fibre,
+// used to correlate a wait with its eventual notify in host logs.
+u32 weblox_fiber_last_park_key(void);
+
+// Same id, looked up from an opaque handle captured before the park.
+u32 weblox_fiber_park_key(void* handle);
+
 // Non-zero while at least one host root fibre is suspended at a futex/transfer.
 // The pump uses this to avoid launching a new root while another is suspended.
 int weblox_fiber_has_suspended_root(void);
