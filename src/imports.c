@@ -5,6 +5,7 @@
 #include "host.h"
 #include "abort_debug.h"
 #include "guest.h"
+#include "deferred.h"
 
 #ifdef WEBLOX_IMPORT_TRACE
 // Single definition of the ring buffer; every other translation unit only
@@ -40,6 +41,10 @@ void w2c_env_emscripten_console_error(struct w2c_env* env, u32 ptr) {
 f64 w2c_env_emscripten_get_now(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_emscripten_get_now", (u64)(uintptr_t)env);
   (void)env;
+  // Workers spin in C++ condition-variable waits and only reach a safe point
+  // through frequently called imports.  The Rust oracle pumps the worker's
+  // mailbox here so completions posted by other threads can run.
+  weblox_worker_pump_mailbox();
   // performance.now() is monotonic time since process start, not CPU time.
   static long long start_ms;
   long long now_ms;

@@ -27,6 +27,11 @@ int weblox_deferred_pump(w2c_WebClient* inst);
 // A worker posted to the main thread's mailbox: drain it on the next pump.
 void weblox_deferred_mailbox(void);
 
+// Worker-safe-point mailbox drain, called from emscripten_get_now.  A blocking
+// worker never reaches the host loop, so posted messages must be checked here.
+void weblox_worker_pump_mailbox(void);
+
+
 // Mailbox registry (implemented in mailbox.c, declared here because there is
 // no separate public mailbox header).
 int weblox_mailbox_init(void);

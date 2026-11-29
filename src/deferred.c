@@ -121,6 +121,23 @@ void w2c_env_schedule_main_loop(struct w2c_env* env) {
 
 void weblox_deferred_mailbox(void) { queue_push(MAILBOX_FN, 0); }
 
+void weblox_worker_pump_mailbox(void) {
+  // Main-thread work is driven by the host loop; only workers need this.
+  if (weblox_fiber_on_main_thread()) return;
+  static __thread int in_pump;
+  if (in_pump) return;
+  w2c_WebClient* inst = weblox_fiber_instance();
+  if (!inst) return;
+  in_pump = 1;
+  weblox_runtime_state saved;
+  weblox_runtime_capture(&saved);
+  wasm_rt_trap_t caught = wasm_rt_impl_try();
+  if (caught == WASM_RT_TRAP_NONE)
+    w2c_WebClient_0x5Femscripten_check_mailbox(inst);
+  weblox_runtime_restore(&saved);
+  in_pump = 0;
+}
+
 int weblox_deferred_service(w2c_WebClient* inst, wasm_rt_trap_t* trap) {
   if (!inst) return 0;
   if (!weblox_deferred_init()) return 0;
