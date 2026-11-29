@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      debug:
+        description: 'Build a Linux bundle that logs generated-C lines on wasm traps'
+        required: false
+        default: false
+        type: boolean
   # This workflow lives only on host-c, so the dispatch API on the default
   # branch cannot see it.  Editing this file on host-c triggers a forced build.
   push:
@@ -61,6 +66,8 @@ jobs:
 
   build:
     needs: prepare
+    # Debug builds are Linux-only and purely diagnostic.
+    if: ${{ !(inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]'))) || matrix.platform == 'linux-x64' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     strategy:
@@ -132,6 +139,7 @@ jobs:
       - name: Compile engine library
         env:
           OPT: ${{ inputs.opt || 'O3' }}
+          DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
@@ -142,7 +150,17 @@ jobs:
           simde=$root/build-ci/simde
           mkdir -p "$obj" "$out"
 
-          opt="-${OPT#-}"
+          # Diagnostic builds stay at O3 (fast) but embed the generated C
+          # source line into every trap call via the VFS overlay.
+          if [ "$DEBUG" = true ]; then
+            opt="-${OPT#-}"
+            extra="-DWASM_RT_MAX_CALL_STACK_DEPTH=4096"
+            overlay_args="--trap-trace"
+          else
+            opt="-${OPT#-}"
+            extra="-DWASM_RT_MAX_CALL_STACK_DEPTH=4096"
+            overlay_args=""
+          fi
           cc=$(command -v clang || command -v cc)
           [ -n "$cc" ] || { echo "clang not found" >&2; exit 1; }
 
@@ -161,13 +179,10 @@ jobs:
           # Never edit the released WC-impl.h: fix its no-op atomic stubs via
           # a clang VFS overlay created in the build directory.
           overlay=$(python3 "$root/tools/make_overlay.py" "$gen/WC-impl.h" \
-            "$root/build-ci/overlay" 2>/dev/null | tail -1)
+            "$root/build-ci/overlay" $overlay_args 2>/dev/null | tail -1)
           [ -f "$overlay" ] || { echo "atomic overlay not created" >&2; exit 1; }
 
-          # The default WABT call-stack limit (500) is exhausted by WebClient's
-          # Lua startup; raise it in the engine image rather than in host code.
-          flags="-w $opt -fno-stack-protector -pipe -ivfsoverlay $overlay \
-            -DWASM_RT_MAX_CALL_STACK_DEPTH=4096 \
+          flags="-w $opt $extra -fno-stack-protector -pipe -ivfsoverlay $overlay \
             -I$gen -I$root/deps/wabt -I$simde"
           case "$PLATFORM" in windows-x64) ;; *) flags="$flags -fPIC" ;; esac
           for f in "$gen"/WC_*.c; do
@@ -207,12 +222,15 @@ jobs:
       - name: Package bundle
         env:
           PLATFORM: ${{ matrix.platform }}
+          DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
         run: |
           set -euo pipefail
+          suffix=""
+          if [ "$DEBUG" = true ]; then suffix="-debug"; fi
           cd "$PWD/build-ci/out"
           case "$PLATFORM" in
             linux-x64)
-              tar -cf - engine-linux-x64.so WC.h | zstd -T0 -19 -q > engine-linux-x64.tar.zst
+              tar -cf - engine-linux-x64.so WC.h | zstd -T0 -19 -q > "engine-linux-x64$suffix.tar.zst"
               ;;
             macos-arm64)
               tar -cf - engine-macos-arm64.dylib WC.h | zstd -T0 -19 -q > engine-macos-arm64.tar.zst
@@ -226,17 +244,20 @@ jobs:
               exit 1
               ;;
           esac
-          ls -l "engine-$PLATFORM.tar.zst"
+          ls -l engine-*.tar.zst
 
       - name: Publish asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           PLATFORM: ${{ matrix.platform }}
+          DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
           FORCE: ${{ github.event_name == 'push' || inputs.force }}
         run: |
           set -euo pipefail
-          asset="engine-$PLATFORM.tar.zst"
+          suffix=""
+          if [ "$DEBUG" = true ]; then suffix="-debug"; fi
+          asset="engine-$PLATFORM$suffix.tar.zst"
           path="$PWD/build-ci/out/$asset"
           upload_with_retry() {
             for attempt in 1 2 3; do

@@ -6,7 +6,10 @@ operations and three no-op static inline wait/notify helpers.  We never edit
 the Release asset: a corrected copy is written into the build directory and a
 clang VFS overlay maps the original path to it.
 
-Usage: make_overlay.py <path/to/WC-impl.h> <output-dir>
+With --trap-trace, TRAP() is also redirected to log the generated C source line
+of every wasm trap.  This keeps O3 builds fast while making trap PCs readable.
+
+Usage: make_overlay.py <path/to/WC-impl.h> <output-dir> [--trap-trace]
 Prints the path of the overlay JSON file.
 """
 
@@ -37,19 +40,35 @@ u32 weblox_atomic_wait64(wasm_rt_shared_memory_t* mem, u32 address, u64 value, u
   weblox_atomic_wait64(&g_mem, (address), (expected), (timeout))
 """
 
+TRAP_TRACE = b"""
+/* Diagnostic: report the generated C source line of every wasm trap. */
+#include <stdio.h>
+static inline void weblox_trap_site(const char* file, int line, int code) {
+  fprintf(stderr, "[trapsite] %s:%d code=%d\\n", file, line, code);
+  wasm_rt_trap((wasm_rt_trap_t)code);
+}
+#undef TRAP
+#define TRAP(x) (weblox_trap_site(__FILE__, __LINE__, WASM_RT_TRAP_##x), 0)
+"""
+
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print("usage: make_overlay.py WC-impl.h OUTPUT_DIR", file=sys.stderr)
+    args = [a for a in sys.argv[1:] if a != "--trap-trace"]
+    trap_trace = "--trap-trace" in sys.argv[1:]
+    if len(args) != 2:
+        print("usage: make_overlay.py WC-impl.h OUTPUT_DIR [--trap-trace]",
+              file=sys.stderr)
         return 2
-    source = Path(sys.argv[1]).resolve()
-    out_dir = Path(sys.argv[2]).resolve()
+    source = Path(args[0]).resolve()
+    out_dir = Path(args[1]).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     data, count = NONATOMIC_ALIAS.subn(b"", source.read_bytes())
     if count == 0:
         raise SystemExit(f"no non-atomic aliases found in {source}")
     data = data.rstrip() + b"\n" + REDIRECTS
+    if trap_trace:
+        data += b"\n" + TRAP_TRACE
 
     corrected = out_dir / "WC-impl-atomic.h"
     corrected.write_bytes(data)
