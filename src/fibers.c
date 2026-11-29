@@ -632,3 +632,13 @@ void w2c_env_emscripten_unwind_to_js_event_loop(struct w2c_env* env) {
     mco_yield(self->co);
   }
 }
+
+// Emscripten leaves wasm through this import.  The Rust oracle throws an
+// "unwind" here; a no-op lets main() keep running in a state the engine
+// considers finished, which later falls into an `unreachable` trap.  Hand
+// control back to the host event loop instead, exactly like the other unwind
+// import.
+void w2c_env_emscripten_exit_with_live_runtime(struct w2c_env* env) {
+  fprintf(stderr, "[fib] exit_with_live_runtime\n");
+  w2c_env_emscripten_unwind_to_js_event_loop(env);
+}

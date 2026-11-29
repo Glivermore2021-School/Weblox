@@ -125,6 +125,7 @@ if(SDL3_FOUND)
     "0x5Femscripten_notify_mailbox_postmessage\n"
     "emscripten_async_call\n"
     "emscripten_unwind_to_js_event_loop\n"
+    "emscripten_exit_with_live_runtime\n"
     "schedule_main_loop\n")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/implemented-host2.txt"
     "${IMPLEMENTED_TEXT2}${FIBER_IMPORTS}")
