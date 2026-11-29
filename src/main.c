@@ -174,6 +174,10 @@ int main(void) {
 #endif
   }
 
+#ifdef WEBLOX_IMPORT_TRACE
+  extern void weblox_import_trace_dump(void);
+  weblox_import_trace_dump();
+#endif
   fprintf(stderr, "[exit] freeing instance\n");
   wasm2c_WebClient_free(&inst);
   fprintf(stderr, "[exit] freeing memory\n");

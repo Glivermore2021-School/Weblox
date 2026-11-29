@@ -305,7 +305,8 @@ u32 weblox_atomic_notify(wasm_rt_shared_memory_t* memory, u32 address,
   }
   SDL_UnlockMutex(g_lock);
   if (woken)
-    fprintf(stderr, "[atom] notify addr=%u woke=%u\n", address, woken);
+    if (getenv("WC_ATOM_LOG"))
+      fprintf(stderr, "[atom] notify addr=%u woke=%u\n", address, woken);
   return woken;
 }
 

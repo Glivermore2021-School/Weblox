@@ -157,6 +157,9 @@ void w2c_env_0x5Femscripten_init_main_thread_js(struct w2c_env* env, u32 ptr) {
       "w2c_env_0x5Femscripten_init_main_thread_js", (u64)(uintptr_t)env, (u64)ptr);
   (void)env;
   weblox_mailbox_set_main(ptr);
+  // The Rust oracle sets the pthread "ready" flag so the guest's mailbox
+  // poll loop can start draining posted messages.
+  guest_put_u32(ptr + 112, 1);
   // The browser installs the main thread before the module's static
   // constructors run.  By the time this import fires wasm_call_ctors has a
   // live instance (host.cpp publishes it right after instantiate), so perform

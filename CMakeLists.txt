@@ -51,9 +51,31 @@ include(cmake/Dependencies.cmake)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(WABT_DIR "${CMAKE_CURRENT_LIST_DIR}/deps/wabt")
 
-# HTTP uses the pinned libcurl from cmake/Dependencies.cmake.
-set(HTTP_SOURCES "")
+# OPFS cache imports: implemented in opfs.c and must be excluded from stubs.
+set(HTTP_SOURCES src/opfs.c)
 set(IMPLEMENTED_FILE "${CMAKE_CURRENT_LIST_DIR}/tools/implemented.txt")
+file(READ "${IMPLEMENTED_FILE}" IMPLEMENTED_TEXT0)
+string(CONCAT OPFS_IMPORTS
+  "0x5F_asyncjs_0x5Frbx_opfs_clear\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_contains\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_file_size\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_get\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_get_buffer\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_get_buffer_offset\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_get_offset\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_list\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_list_sized\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_open\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_remove\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_remove_batch\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_set\n"
+  "rbx_opfs_close\n"
+  "rbx_opfs_free\n"
+  "rbx_opfs_install_helpers\n"
+  "rbx_opfs_read_sync_if_cached\n")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/implemented-opfs.txt"
+  "${IMPLEMENTED_TEXT0}${OPFS_IMPORTS}")
+set(IMPLEMENTED_FILE "${CMAKE_CURRENT_BINARY_DIR}/implemented-opfs.txt")
 if(CURL_FOUND)
   list(APPEND HTTP_SOURCES src/http.c src/fetch.c src/fs.c)
   file(READ "${IMPLEMENTED_FILE}" IMPLEMENTED_TEXT)

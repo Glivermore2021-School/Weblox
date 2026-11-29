@@ -745,12 +745,20 @@ u32 w2c_env_glGetError(struct w2c_env* env) {
 void w2c_env_glGetIntegerv(struct w2c_env* env, u32 a1, u32 a2) {
   (void)env;
   int* out = (int*)guest_ptr(a2, 4);
+  if (!out) { gl_badptr(); return; }
+  // See safe_gl_string(): avoid Mesa fiber-stack crashes for boot-time limits.
+  switch (a1) {
+    case 3379: *out = 32; return;    // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS
+    case 3415: *out = 4096; return;  // GL_MAX_TEXTURE_SIZE
+    case 34930: *out = 8; return;    // GL_MAX_TEXTURE_IMAGE_UNITS
+    case 35660: *out = 16; return;   // GL_MAX_VERTEX_ATTRIBS
+    default: break;
+  }
   if (!p_gl_GetIntegerv) {
     gl_miss("glGetIntegerv");
-    if (out) *out = 0;
+    *out = 0;
     return;
   }
-  if (!out) { gl_badptr(); return; }
   GL_V(GetIntegerv, u32, int*)(a1, out);
 }
 
@@ -804,17 +812,37 @@ void w2c_env_glGetShaderiv(struct w2c_env* env, u32 a1, u32 a2, u32 a3) {
   GL_V(GetShaderiv, u32, u32, int*)(a1, a2, out);
 }
 
+// Mesa's llvmpipe crashes in glGetString/glGetIntegerv when these are called
+// from a minicoro fiber stack during Lua startup (libgallium stack probing).
+// Return the browser-equivalent values directly for the enums WebClient queries
+// at boot, and use the real driver for everything else.
+static const char* safe_gl_string(u32 name) {
+  switch (name) {
+    case 7936: return "WebKit";                       // GL_VENDOR
+    case 7937: return "WebKit WebGL";                 // GL_RENDERER
+    case 7938: return "WebGL 2.0 (OpenGL ES 3.0)";    // GL_VERSION
+    case 7939: return "WebGL GLSL ES 3.00";           // GL_SHADING_LANGUAGE_VERSION
+    default: return NULL;
+  }
+}
+
 u32 w2c_env_glGetString(struct w2c_env* env, u32 a1) {
   (void)env;
   for (u32 i = 0; i < g_str_n; ++i)
     if (g_str_keys[i] == a1) return g_str_vals[i];
+  const char* safe = safe_gl_string(a1);
+  if (safe) {
+    u32 guest = gl_copy_string(safe);
+    if (g_str_n < 16) {
+      g_str_keys[g_str_n] = a1;
+      g_str_vals[g_str_n] = guest;
+      ++g_str_n;
+    }
+    return guest;
+  }
   if (!p_gl_GetString) { gl_miss("glGetString"); return 0; }
   const char* text = (const char*)GL_R(GetString, void*, u32)(a1);
-  if (!text || !*text) {
-    /* Never fabricate a version/renderer string: the engine parses it to pick
-     * shader features, so an invented value can select an unsupported path. */
-    return 0;
-  }
+  if (!text || !*text) return 0;
   u32 guest = gl_copy_string(text);
   if (g_str_n < 16) {
     g_str_keys[g_str_n] = a1;

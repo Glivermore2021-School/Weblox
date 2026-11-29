@@ -100,9 +100,20 @@ u32 w2c_wasi__snapshot__preview1_clock_time_get(
   (void)env; (void)precision;
   u64 ns;
   if (clock_id == 0) {
-    ns = (u64)time(NULL) * 1000000000ull;
+    // WASI realtime == Date.now(): wall clock since the Unix epoch.
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ns = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+  } else if (clock_id == 1 || clock_id == 2 || clock_id == 3) {
+    // performance.timeOrigin + performance.now().  The Rust oracle returns
+    // 1000 ms + process-relative elapsed time; an absolute CLOCK_MONOTONIC
+    // value (time since boot) overflows the guest's timer math and produces
+    // absurd dates (1899/9999) in its log formatting.
+    f64 perf_ms = w2c_env_emscripten_get_now((struct w2c_env*)env);
+    double ns_d = (perf_ms + 1000.0) * 1000000.0;
+    ns = ns_d > 0 ? (u64)ns_d : 0;
   } else {
-    ns = (u64)clock() * 1000000000ull / CLOCKS_PER_SEC;
+    ns = 0;
   }
   guest_put_u64(out_ptr, ns);
   return 0;

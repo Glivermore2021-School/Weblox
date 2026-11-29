@@ -23,6 +23,7 @@ int weblox_deferred_service(w2c_WebClient* inst, wasm_rt_trap_t* trap);
 // units of work performed.  Intended to be called from main.c's loop.
 int weblox_deferred_pump(w2c_WebClient* inst);
 
+
 // A worker posted to the main thread's mailbox: drain it on the next pump.
 void weblox_deferred_mailbox(void);
 

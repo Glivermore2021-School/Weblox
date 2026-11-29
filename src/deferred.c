@@ -188,7 +188,7 @@ typedef struct {
 
 static void turn_root(void* arg) {
   turn_ctx* ctx = (turn_ctx*)arg;
-  fprintf(stderr, "[def] root fn=main_loop_iteration\n");
+  if (getenv("WC_DEF_LOG")) fprintf(stderr, "[def] root fn=main_loop_iteration\n");
   weblox_runtime_state saved;
   weblox_runtime_capture(&saved);
   wasm_rt_trap_t caught = wasm_rt_impl_try();
@@ -279,6 +279,20 @@ int weblox_deferred_pump(w2c_WebClient* inst) {
   // Resume any woken/expired waiters before running the next engine turn.
   weblox_atomic_pump();
   reap_roots();
+
+  // The Rust oracle drains the mailbox on every turn (its pump_mailbox).
+  // Emscripten's message ring lives in guest memory and may be appended
+  // without a fresh postmessage notification, so a deferred callback alone
+  // can miss it.  Running the guest's check export here is harmless when the
+  // queue is empty and keeps proxy calls (HTTP, CORS) flowing.
+  if (weblox_fiber_on_main_thread()) {
+    weblox_runtime_state saved;
+    weblox_runtime_capture(&saved);
+    wasm_rt_trap_t caught = wasm_rt_impl_try();
+    if (caught == WASM_RT_TRAP_NONE)
+      w2c_WebClient_0x5Femscripten_check_mailbox(inst);
+    weblox_runtime_restore(&saved);
+  }
 
   int ran = 0;
   // A callback may legitimately queue another one (or re-arm a futex).  Bound

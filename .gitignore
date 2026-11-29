@@ -11,3 +11,6 @@ build-*/
 
 # Local content mirror for join experiments (not committed)
 data/content/
+
+# Runtime OPFS cache (not committed)
+data/opfs/

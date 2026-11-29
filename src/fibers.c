@@ -609,7 +609,7 @@ void w2c_env_fiber_destroy_js(struct w2c_env* env, u32 h) {
     fprintf(stderr, "[fib] invalid continuation to destroy %u\n", h);
     return;
   }
-  fprintf(stderr, "[fib] destroy key=%u\n", h);
+  if (getenv("WC_FIB_LOG")) fprintf(stderr, "[fib] destroy key=%u\n", h);
   unlink_fiber(fiber);
   if (fiber->co) {
     mco_destroy(fiber->co);

@@ -200,6 +200,9 @@ static double eval(u32 key, u32 sigp, u32 argbuf) {
               n > 2 ? guest_str(a[2].v.p) : "",
               n > 3 ? arg_int(&a[3]) : -1,
               n > 4 ? arg_int(&a[4]) : -1);
+#ifdef WEBLOX_IMPORT_TRACE
+      weblox_import_trace_dump();
+#endif
       return 0.0;
     }
     case 8667386:                                   /* join failed */
