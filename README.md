@@ -52,6 +52,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `tools/wasm2c/` | FetchContent project that builds the pinned, patched generator |
 | `tools/apply_patches.py` | idempotent `tools/patches/*.patch` application |
 | `tools/fsindex_to_meta.py` | converts the client index to the list `vfs.c` registers |
+| `tools/wasm_imports.py` | audits the wasm import section against `WC.h` |
 | `data/` | `WebClient.fsindex.txt` and the generated `meta.json` asset list |
 | `.github/workflows/` | `build-engine.yml`, `generate-c.yml`, `host-smoke.yml`, `host-smoke-macos.yml` |
 | `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
