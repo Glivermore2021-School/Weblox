@@ -390,8 +390,18 @@ That last fact is why the switch mattered: `workflow_dispatch` only appears for
 a workflow that Actions has indexed, which means one that exists on the default
 branch. While `main` was the default, **none** of the four workflows here could
 be dispatched manually — including `generate-c.yml`. After the flip all four
-are listed by `gh api repos/kingdudely/Weblox/actions/workflows`. `main` stays
-as the older Isolated Web App host; it is not built and nothing targets it.
+are listed by `gh api repos/kingdudely/Weblox/actions/workflows`, and a
+standalone `generate-c.yml` dispatch on `3978cc3` (run `46509506298`) finished
+in **11 s** with `generated-c.tar.zst is already published; nothing to do`.
+`main` stays as the older Isolated Web App host; it is not built and nothing
+targets it.
+
+Two behaviours of the push triggers, measured on the same push. A docs-only
+commit created **no runs at all**: every `push:` trigger also has a `paths:`
+filter, and none of them match `README.md` or `docs/**`. And a `build-engine`
+push run shares the `build-engine` concurrency group with a dispatched run, so
+it sat `pending` (not cancelled) until the in-flight dispatch finished
+(`cancel-in-progress: false`).
 
 The name was deliberately not changed to `main`. Three workflows trigger on
 `push: branches: [host-c]` (`build-engine.yml:38`, `host-smoke.yml:15`,
