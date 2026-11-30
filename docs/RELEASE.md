@@ -91,9 +91,13 @@ Step 3 is the gate that matters: a host that compiles is not a host that runs.
 
 ## Current state
 
-- Branch `host-c` restored and building; `host-smoke` green on Linux and macOS,
-  Windows blocked on the `wasm_rt_*` export gap (see `ENGINE.md`).
-- No static libraries have been published yet. The existing release assets are
-  shared libraries from the previous builder.
-- `opt` default is `O3` in the workflow and must be passed as `O0` explicitly
-  until the first static set exists.
+- Branch `host-c` restored and building; `host-smoke` green on Linux and macOS.
+- `build-engine.yml` is now **static only** and publishes
+  `engine-<platform>-static.tar.zst`. Its default `opt` is `O0` while the port
+  settles; pass `O3` explicitly for anything published to users.
+- The host still consumes the legacy shared assets, because its pins point at
+  them. Switching requires: publish the static set → record each SHA-256 in
+  `deps/pins.env` → point CMake at `libwebloxengine.a` → drop the Windows
+  `source` fallback from `host-smoke.yml`.
+- Until that switch, the legacy shared assets **must not be deleted** — they are
+  the only engine the host can link.

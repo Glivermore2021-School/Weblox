@@ -1,17 +1,21 @@
 name: build-engine
 
-# Manual builder for the prebuilt engine bundles consumed by the C host.
-# It compiles the pinned generated C (plus the vendored WABT runtime) into one
-# shared library per platform, packs it together with WC.h, and publishes the
-# bundle to the Release named in deps/pins.env.
+# Static-only builder.
+#
+# A `.a`/`.lib` has no export table, so the PE 65,535-symbol export ceiling does
+# not exist here, no `.def` is generated, no import library is produced, and
+# every platform takes the same code path: compile objects, archive them.
+#
+# Assets are published as `engine-<platform>-static.tar.zst` so the older
+# shared-library assets keep working for hosts that still consume them.
 
 on:
   workflow_dispatch:
     inputs:
       opt:
-        description: 'Optimisation level used for the generated C (e.g. O3, O0, Os)'
+        description: 'Optimisation level for the generated C (e.g. O3, O0, Os)'
         required: false
-        default: 'O3'
+        default: 'O0'
         type: string
       force:
         description: 'Overwrite assets that already exist in the Release'
@@ -102,6 +106,8 @@ jobs:
           for tool in gh python3 clang zstd tar curl; do
             command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 1; }
           done
+          command -v llvm-ar >/dev/null 2>&1 || command -v ar >/dev/null 2>&1 \
+            || { echo "no archiver (llvm-ar/ar)" >&2; exit 1; }
           clang --version | head -1
           zstd --version
 
@@ -134,31 +140,24 @@ jobs:
           [ -f "$gen/WC.h" ] || { echo "WC.h missing from generated sources" >&2; exit 1; }
           echo "generated translation units: $(find "$gen" -maxdepth 1 -name 'WC_*.c' | wc -l)"
 
-      - name: Compile engine library
+      - name: Compile engine objects
         env:
-          OPT: ${{ inputs.opt || 'O3' }}
+          OPT: ${{ inputs.opt || 'O0' }}
           DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
-          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           root=$PWD
           gen=$root/build-ci/generated
           obj=$root/build-ci/obj
-          out=$root/build-ci/out
           simde=$root/build-ci/simde
-          mkdir -p "$obj" "$out"
+          mkdir -p "$obj"
 
-          # Diagnostic builds stay at O3 (fast) but embed the generated C
-          # source line into every trap call via the VFS overlay.
-          if [ "$DEBUG" = true ]; then
-            opt="-${OPT#-}"
-            extra="-DWASM_RT_MAX_CALL_STACK_DEPTH=4096"
-            overlay_args="--trap-trace"
-          else
-            opt="-${OPT#-}"
-            extra="-DWASM_RT_MAX_CALL_STACK_DEPTH=4096"
-            overlay_args=""
-          fi
+          # Diagnostic builds stay at the same optimisation but embed the
+          # generated C source line into every trap call via the VFS overlay.
+          opt="-${OPT#-}"
+          extra="-DWASM_RT_MAX_CALL_STACK_DEPTH=4096"
+          overlay_args=""
+          if [ "$DEBUG" = true ]; then overlay_args="--trap-trace"; fi
           cc=$(command -v clang || command -v cc)
           [ -n "$cc" ] || { echo "clang not found" >&2; exit 1; }
 
@@ -180,42 +179,38 @@ jobs:
             "$root/build-ci/overlay" $overlay_args 2>/dev/null | tail -1)
           [ -f "$overlay" ] || { echo "atomic overlay not created" >&2; exit 1; }
 
+          # Static only: no -fPIC, so no GOT indirection and no PLT for the
+          # 169k intra-engine calls.
           flags="-w $opt $extra -fno-stack-protector -pipe -ivfsoverlay $overlay \
             -I$gen -I$root/deps/wabt -I$simde"
-          case "$PLATFORM" in windows-x64) ;; *) flags="$flags -fPIC" ;; esac
           for f in "$gen"/WC_*.c; do
             [ -f "$f" ] || continue
             "$cc" $flags -c "$f" -o "$obj/$(basename "$f" .c).o"
           done
-          # The host links the prebuilt library only, so it must carry the
-          # WABT runtime itself.
+          # The host links the archive only, so it must carry the WABT runtime.
           for f in "$root"/deps/wabt/wasm-rt-*.c; do
             "$cc" $flags -c "$f" -o "$obj/rt-$(basename "$f" .c).o"
           done
 
+      - name: Archive
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          root=$PWD
+          obj=$root/build-ci/obj
+          out=$root/build-ci/out
+          mkdir -p "$out"
+          ar_tool=$(command -v llvm-ar || command -v ar)
           case "$PLATFORM" in
-            linux-x64)
-              "$cc" -shared -o "$out/engine-linux-x64.so" "$obj"/*.o -lm -lpthread
-              ;;
-            macos-arm64)
-              "$cc" -dynamiclib -Wl,-undefined,dynamic_lookup \
-                -o "$out/engine-macos-arm64.dylib" "$obj"/*.o -lm -lpthread
-              ;;
-            windows-x64)
-              # Host imports live in the executable; export only the WC.h ABI.
-              printf 'EXPORTS\n' > "$out/exports.def"
-              grep -oE '\b(w2c_WebClient_[A-Za-z0-9_]+|wasm2c_WebClient_[A-Za-z0-9_]+)\b' \
-                "$gen/WC.h" | sort -u >> "$out/exports.def"
-              "$cc" -shared -fuse-ld=lld -Wl,-FORCE -Wl,-DEF:"$out/exports.def" \
-                -Wl,-IMPLIB:"$out/engine-windows-x64.lib" \
-                -o "$out/engine-windows-x64.dll" "$obj"/*.o
-              ;;
-            *)
-              echo "unsupported platform: $PLATFORM" >&2
-              exit 1
-              ;;
+            linux-x64|macos-arm64) lib="$out/libwebloxengine.a" ;;
+            windows-x64)           lib="$out/webloxengine.lib" ;;
+            *) echo "unsupported platform: $PLATFORM" >&2; exit 1 ;;
           esac
-          cp "$gen/WC.h" "$out/WC.h"
+          "$ar_tool" rcs "$lib" "$obj"/*.o
+          cp "$root/build-ci/generated/WC.h" "$out/WC.h"
+          echo "archived $(ls "$obj"/*.o | wc -l) objects"
+          ls -l "$lib" "$out/WC.h"
 
       - name: Package bundle
         env:
@@ -227,22 +222,14 @@ jobs:
           if [ "$DEBUG" = true ]; then suffix="-debug"; fi
           cd "$PWD/build-ci/out"
           case "$PLATFORM" in
-            linux-x64)
-              tar -cf - engine-linux-x64.so WC.h | zstd -T0 -19 -q > "engine-linux-x64$suffix.tar.zst"
-              ;;
-            macos-arm64)
-              tar -cf - engine-macos-arm64.dylib WC.h | zstd -T0 -19 -q > engine-macos-arm64.tar.zst
-              ;;
-            windows-x64)
-              tar -cf - engine-windows-x64.dll engine-windows-x64.lib WC.h \
-                | zstd -T0 -19 -q > engine-windows-x64.tar.zst
-              ;;
-            *)
-              echo "unsupported platform: $PLATFORM" >&2
-              exit 1
-              ;;
+            linux-x64|macos-arm64) lib=libwebloxengine.a ;;
+            windows-x64)           lib=webloxengine.lib ;;
           esac
-          ls -l engine-*.tar.zst
+          mkdir -p stage/lib stage/include
+          cp "$lib" stage/lib/
+          cp WC.h stage/include/
+          tar -C stage -cf - . | zstd -T0 -19 -q > "engine-$PLATFORM-static$suffix.tar.zst"
+          ls -l engine-*-static*.tar.zst
 
       - name: Publish asset
         env:
@@ -255,7 +242,7 @@ jobs:
           set -euo pipefail
           suffix=""
           if [ "$DEBUG" = true ]; then suffix="-debug"; fi
-          asset="engine-$PLATFORM$suffix.tar.zst"
+          asset="engine-$PLATFORM-static$suffix.tar.zst"
           path="$PWD/build-ci/out/$asset"
           upload_with_retry() {
             for attempt in 1 2 3; do

@@ -43,9 +43,14 @@ One Release per client version, tagged exactly `WASM_VERSION`:
 
 | Asset | What |
 | --- | --- |
-| `engine-linux-x64.tar.zst` | `.so` + `WC.h` |
-| `engine-macos-arm64.tar.zst` | `.dylib` + `WC.h` |
-| `engine-windows-x64.tar.zst` | `.dll` + `.lib` + `WC.h` |
+| `engine-<platform>-static.tar.zst` | **the current target**: `.a`/`.lib` + `WC.h` |
+| `engine-linux-x64.tar.zst` | `.so` + `WC.h` (legacy, shared) |
+| `engine-macos-arm64.tar.zst` | `.dylib` + `WC.h` (legacy, shared) |
+| `engine-windows-x64.tar.zst` | `.dll` + `.lib` + `WC.h` (legacy, shared) |
+
+The legacy shared assets stay until the host is switched to the static pins;
+they are what `host-c` downloads today. The builder only produces `-static`
+now, and the suffix names the linkage so the two can never be confused.
 | `engine-linux-x64-debug.tar.zst` | Linux build with trap-site tracing |
 | `generated-c.tar.zst` | `WC*.c`, `WC.h`, `WC-impl.h` — source mode and rebuilds |
 | `WC.h` | the header alone |
