@@ -183,7 +183,9 @@ each asset, verify its SHA-256, and fill in the static pins.
 Every leg uploads `timings-<platform>` with `<seconds> <bytes> <file>` per
 translation unit plus the runtime objects. Read it before accepting a slow
 build: it names the TU that sets the wall clock and lets size be compared with
-codegen time. The job log prints the same slowest-ten list.
+codegen time. The job log prints the same slowest-ten list. To collect that
+measurement without replacing a pinned asset, dispatch with `publish=false`;
+the compile still runs and uploads its timings, but the Release is untouched.
 
 If you are iterating, `opt=O0` is for development only. Never ship it: the
 measured linux-x64 executable is 962 MB at O0.

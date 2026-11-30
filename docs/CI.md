@@ -94,6 +94,16 @@ Manual (`workflow_dispatch`) builder for the prebuilt engine bundles. Inputs:
 - `opt` — optimisation level for the generated C (default `O0`; dispatch
   `O3` for a release asset).
 - `force` — overwrite assets that already exist on the Release (default false).
+- `debug` — embed generated-C line tracing in a Linux bundle.
+- `publish` — upload the bundle (default true). Set `publish=false` to compile
+  and time a bundle without touching the pinned asset; this is the measurement
+  mode for `opt=O3`.
+
+Before the toolchain step, each matrix leg resolves the target asset name and
+looks it up on the Release. If it is already published and `force` is not set,
+all compile, archive and package steps are skipped. Without that check a
+push-triggered run recompiled the whole engine (17 min at O0, 4 h at O3) only
+to skip the upload at the end.
 
 A `generate_c` job calls `generate-c.yml` first (`needs:`), so a missing
 `generated-c.tar.zst` is generated and verified before the matrix starts. There

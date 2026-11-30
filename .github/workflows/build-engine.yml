@@ -27,6 +27,11 @@ on:
         required: false
         default: false
         type: boolean
+      publish:
+        description: 'Upload the bundle; false compiles without touching the pinned asset'
+        required: false
+        default: true
+        type: boolean
   # This workflow lives only on host-c, so the dispatch API on the default
   # branch cannot see it.  Editing this file on host-c triggers a forced build.
   push:
@@ -79,7 +84,41 @@ jobs:
       - id: release
         uses: ./.github/actions/engine-release
 
+      # The compile is the whole cost.  A push-triggered run must not spend
+      # hours rebuilding an asset that is already published and pinned, so the
+      # asset name and its existence are resolved once, before the toolchain.
+      - name: Check for an existing asset
+        id: asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+          OPT: ${{ inputs.opt || 'O0' }}
+          DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
+          FORCE: ${{ inputs.force || 'false' }}
+          PUBLISH: ${{ inputs.publish || 'true' }}
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [ "$DEBUG" = true ]; then suffix="-debug"; fi
+          opt=$(echo "${OPT#-}" | tr '[:upper:]' '[:lower:]')
+          asset="engine-$PLATFORM-static-$opt$suffix.tar.zst"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          existing=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" \
+            --jq '.assets[].name' 2>/dev/null || true)
+          # publish=false is the measurement mode: compile even when the asset
+          # exists, and never upload it.
+          if [ "$PUBLISH" = true ] && [ "$FORCE" != true ] \
+             && printf '%s\n' "$existing" | grep -qx "$asset"; then
+            echo "$asset is already published; skipping compile"
+            echo "Dispatch with force=true to rebuild it."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Toolchain
+        if: steps.asset.outputs.skip != 'true'
         run: |
           set -euo pipefail
           install_zstd() {
@@ -103,6 +142,7 @@ jobs:
           zstd --version
 
       - name: Fetch generated sources
+        if: steps.asset.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -134,6 +174,7 @@ jobs:
           echo "generated translation units: $(find "$gen" -maxdepth 1 -name 'WC_*.c' | wc -l)"
 
       - name: Compile engine objects
+        if: steps.asset.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPT: ${{ inputs.opt || 'O0' }}
@@ -250,7 +291,7 @@ jobs:
           echo "compiled $(ls "$obj"/*.o | wc -l) objects"
 
       - name: Upload compile timings
-        if: always()
+        if: always() && steps.asset.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: timings-${{ matrix.platform }}
@@ -258,6 +299,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Archive
+        if: steps.asset.outputs.skip != 'true'
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
@@ -281,18 +323,12 @@ jobs:
           ls -l "$lib" "$out/WC.h"
 
       - name: Package bundle
+        if: steps.asset.outputs.skip != 'true'
         env:
           PLATFORM: ${{ matrix.platform }}
-          OPT: ${{ inputs.opt || 'O0' }}
-          DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
+          ASSET: ${{ steps.asset.outputs.asset }}
         run: |
           set -euo pipefail
-          suffix=""
-          if [ "$DEBUG" = true ]; then suffix="-debug"; fi
-          # The opt level is part of the asset name.  Without it a rebuild at a
-          # different opt silently replaces an asset whose SHA-256 is pinned in
-          # deps/pins.env, and every consumer fails hash verification.
-          opt=$(echo "${OPT#-}" | tr '[:upper:]' '[:lower:]')
           cd "$PWD/build-ci/out"
           case "$PLATFORM" in
             linux-x64|macos-arm64) lib=libwebloxengine.a ;;
@@ -301,27 +337,20 @@ jobs:
           mkdir -p stage/lib stage/include
           cp "$lib" stage/lib/
           cp WC.h stage/include/
-          tar -C stage -cf - . | zstd -T0 -19 -q \
-            > "engine-$PLATFORM-static-$opt$suffix.tar.zst"
-          ls -l engine-*-static-*.tar.zst
+          # The opt level is part of the name resolved by the check step, so a
+          # rebuild cannot silently replace an asset pinned at another opt.
+          tar -C stage -cf - . | zstd -T0 -19 -q > "$ASSET"
+          ls -l "$ASSET"
 
       - name: Publish asset
+        if: steps.asset.outputs.skip != 'true' && inputs.publish != false
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release.outputs.tag }}
-          PLATFORM: ${{ matrix.platform }}
-          OPT: ${{ inputs.opt || 'O0' }}
-          DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
-          # A push-triggered rebuild must never clobber a pinned asset; only an
-          # explicit dispatch with force can replace one.
-          FORCE: ${{ inputs.force }}
+          ASSET: ${{ steps.asset.outputs.asset }}
         run: |
           set -euo pipefail
-          suffix=""
-          if [ "$DEBUG" = true ]; then suffix="-debug"; fi
-          opt=$(echo "${OPT#-}" | tr '[:upper:]' '[:lower:]')
-          asset="engine-$PLATFORM-static-$opt$suffix.tar.zst"
-          path="$PWD/build-ci/out/$asset"
+          path="$PWD/build-ci/out/$ASSET"
           upload_with_retry() {
             for attempt in 1 2 3; do
               if gh release upload "$TAG" "$path" --repo "${{ github.repository }}" --clobber; then
@@ -332,10 +361,4 @@ jobs:
             done
             return 1
           }
-          existing=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" \
-            --jq '.assets[].name' 2>/dev/null || true)
-          if [ "$FORCE" = true ] || ! printf '%s\n' "$existing" | grep -qx "$asset"; then
-            upload_with_retry
-          else
-            echo "asset $asset already published; skipping"
-          fi
+          upload_with_retry
