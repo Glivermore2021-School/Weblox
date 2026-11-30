@@ -114,7 +114,8 @@ Windows, and that run recorded no per-TU timing. Measuring that before the next
 client update is the open question; see [`docs/ENGINE.md`](docs/ENGINE.md).
 
 The **O0** run for `1ef` (46494254684, commit `7d7dc20`) now records per-TU
-time and size. Linux measured **17 m 05 s** and Windows **16 m 55 s**;
+time and size. A rerun skips the compile entirely when the target asset is
+already published, and `publish=false` measures without replacing a pin. Linux measured **17 m 05 s** and Windows **16 m 55 s**;
 `WC_0.c` was the slowest unit at **174 s** (Linux) and **158 s** (Windows), and
 four-job Linux spent 2,231 CPU-seconds on 35 objects. With four jobs the floor
 is `max(174, 2231/4 ≈ 558)`, so **O0 is balanced, not one-TU-bound**. macOS was

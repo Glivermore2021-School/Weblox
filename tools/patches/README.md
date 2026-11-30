@@ -93,11 +93,13 @@ macro redirect.  `tools/make_overlay.py` keeps the redirect only for the old
 
 `0001` (wait/notify) and `0003` (`_default32`) are proposed upstream against
 WABT `main` in [WebAssembly/wabt#2925](https://github.com/WebAssembly/wabt/pull/2925)
-(a draft at time of writing; the PR carries ports of the changes, not these
-files). `0002` (shared-memory SIMD) is **not** upstreamed: `main` has rewritten
-the SIMD template and it needs a separate port. On `main` today, shared-memory
-SIMD generates `v128_load_shared` / `v128_store_shared` calls that its template
-does not define.
+and `0002` (shared-memory SIMD) in
+[WebAssembly/wabt#2926](https://github.com/WebAssembly/wabt/pull/2926); both are
+drafts and carry ports of the changes, not these files. Until they merge, the
+pinned 1.0.42 plus these patches is the only generator that produces `1ef`:
+`main` still aborts in the shared `UNIMPLEMENTED` case for
+`AtomicWait`/`AtomicNotify`/`CallRef`/`ReturnCallRef`
+(`src/c-writer.cc:4429` at `2cefeba`).
 
 Keep the provenance below if the patches are submitted upstream.
 
