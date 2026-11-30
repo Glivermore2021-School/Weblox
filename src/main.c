@@ -47,9 +47,12 @@ static long long wall_ms(void) {
 #endif
 }
 
-#ifdef _WIN32
-// WC.h declares these module constants without __declspec(dllimport), so
-// clang-cl reads the import table instead of the DLL's data.  Resolve by name.
+#if defined(_WIN32) && defined(WEBLOX_ENGINE_DLL)
+// A shared engine DLL exports these module constants as data addresses, and
+// WC.h declares them without __declspec(dllimport), so clang-cl would read the
+// import table instead of the DLL's data.  Resolve by name.  Static and source
+// builds link the symbols directly and must not take this path: there is no
+// DLL to look them up in.
 static const void* dll_constant(const char* name) {
   HMODULE module = GetModuleHandleA("engine-windows-x64.dll");
   FARPROC address = module ? GetProcAddress(module, name) : NULL;
@@ -62,17 +65,11 @@ static const void* dll_constant(const char* name) {
 #endif
 
 static void allocate_memory(void) {
-#ifdef _WIN32
-#ifdef WEBLOX_SOURCE_MODE
-  const u64 max_pages = wasm2c_WebClient_max_env_memory;
-  const u64 page_size = wasm2c_WebClient_pagesize_env_memory;
-  const u8 is64 = wasm2c_WebClient_is64_env_memory;
-#else
+#if defined(_WIN32) && defined(WEBLOX_ENGINE_DLL)
   const u64 max_pages = *(const u64*)dll_constant("wasm2c_WebClient_max_env_memory");
   const u64 page_size =
       *(const u32*)dll_constant("wasm2c_WebClient_pagesize_env_memory");
   const u8 is64 = *(const u8*)dll_constant("wasm2c_WebClient_is64_env_memory");
-#endif
 #else
   const u64 max_pages = wasm2c_WebClient_max_env_memory;
   const u64 page_size = wasm2c_WebClient_pagesize_env_memory;

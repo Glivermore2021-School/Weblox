@@ -390,6 +390,9 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   endif()
 elseif(WIN32)
   target_link_options(weblox PRIVATE "-Wl,/STACK:8388608")
+  # Only a shared Windows engine needs name-based constant lookup (WC.h does not
+  # declare __declspec(dllimport)); static and source builds link them directly.
+  target_compile_definitions(weblox PRIVATE WEBLOX_ENGINE_DLL=1)
   add_library(weblox_engine_lib SHARED IMPORTED)
   set_target_properties(weblox_engine_lib PROPERTIES
     IMPORTED_LOCATION "${ENGINE_SRC}/${ENGINE_SHARED}"
