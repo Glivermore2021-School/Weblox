@@ -106,8 +106,9 @@ u32 w2c_wasi__snapshot__preview1_clock_time_get(
   u64 ns;
   if (clock_id == 0) {
     // WASI realtime == Date.now(): wall clock since the Unix epoch.
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    // timespec_get is C11 and present in MSVC; clock_gettime is not.
+    struct timespec ts = {0, 0};
+    timespec_get(&ts, TIME_UTC);
     ns = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
   } else if (clock_id == 1 || clock_id == 2 || clock_id == 3) {
     // performance.timeOrigin + performance.now().  The Rust oracle returns
