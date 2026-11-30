@@ -6,8 +6,8 @@ name: build-engine
 # not exist here, no `.def` is generated, no import library is produced, and
 # every platform takes the same code path: compile objects, archive them.
 #
-# Assets are published as `engine-<platform>-static.tar.zst` so the older
-# shared-library assets keep working for hosts that still consume them.
+# Assets are published as `engine-<platform>-static-<opt>.tar.zst`.  The opt
+# level is part of the name so a rebuild cannot silently replace a pinned asset.
 
 on:
   workflow_dispatch:
@@ -162,10 +162,15 @@ jobs:
           [ -n "$cc" ] || { echo "clang not found" >&2; exit 1; }
 
           # SIMDE supplies the wasm SIMD intrinsics used by the generated C.
+          # Download the mirrored tarball: GitHub's archive endpoint reset the
+          # connection on every hosted runner twice on 2026-11-30, while the
+          # identical bytes served from the engine Release downloaded cleanly.
           if [ ! -f "$simde/simde/wasm/simd128.h" ]; then
             mkdir -p "$simde"
-            curl -fL --retry 3 -o "$root/build-ci/simde.tar.gz" \
-              https://github.com/simd-everywhere/simde/archive/refs/tags/v0.8.2.tar.gz
+            tag=$(grep '^WASM_VERSION=' "$root/deps/pins.env" | cut -d= -f2)
+            asset=$(grep '^SIMDE_ASSET=' "$root/deps/pins.env" | cut -d= -f2)
+            curl -fL --retry 3 --http1.1 -o "$root/build-ci/simde.tar.gz" \
+              "https://github.com/${{ github.repository }}/releases/download/$tag/$asset"
             sha=$(grep '^SIMDE_SHA256=' "$root/deps/pins.env" | cut -d= -f2)
             got=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' \
               "$root/build-ci/simde.tar.gz")
@@ -173,8 +178,10 @@ jobs:
             tar -xzf "$root/build-ci/simde.tar.gz" -C "$simde" --strip-components=1
           fi
 
-          # Never edit the released WC-impl.h: fix its no-op atomic stubs via
-          # a clang VFS overlay created in the build directory.
+          # Never edit the released WC-impl.h.  The old f807 header needs the
+          # overlay's no-op atomic redirect; the new 1ef header declares the
+          # functions and needs no redirect (the overlay still handles debug
+          # trap tracing).
           overlay=$(python3 "$root/tools/make_overlay.py" "$gen/WC-impl.h" \
             "$root/build-ci/overlay" $overlay_args 2>/dev/null | tail -1)
           [ -f "$overlay" ] || { echo "atomic overlay not created" >&2; exit 1; }
