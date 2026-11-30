@@ -16,7 +16,10 @@ name: host-smoke-macos
 on:
   workflow_dispatch:
   push:
-    branches: [host-c]
+    # engine-1ef is temporary: a workflow becomes dispatchable from any ref
+    # only after it has run once, and GitHub exposes workflow_dispatch refs
+    # that exist on the default branch.  Removed in the next commit.
+    branches: [host-c, engine-1ef]
     paths:
       - 'CMakeLists.txt'
       - 'cmake/**'
