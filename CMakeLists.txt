@@ -307,6 +307,10 @@ add_executable(weblox
 target_include_directories(weblox PRIVATE
   "${ENGINE_SRC}" "${WABT_DIR}" "${CMAKE_CURRENT_LIST_DIR}/src"
   "${CMAKE_CURRENT_LIST_DIR}/deps/minicoro")
+# Dev builds find the committed asset list (data/meta.json) from any cwd,
+# including ctest in the build directory.  Only used as a VFS fallback.
+target_compile_definitions(weblox PRIVATE
+  "WEBLOX_SOURCE_DIR=\"${CMAKE_CURRENT_LIST_DIR}\"")
 target_link_libraries(weblox PRIVATE wc_stubs Threads::Threads yyjson)
 if(NOT WIN32)
   target_link_libraries(weblox PRIVATE m)

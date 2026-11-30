@@ -3,7 +3,8 @@
  * parser), file IO uses the portable stdio helpers in fs.h, and everything is
  * handed to the engine through the generated exports in WC.h.
  *
- * The metadata file is the official `data/meta.json` asset list:
+ * The metadata file is the asset list derived from the client's own
+ * `WebClient.fsindex.txt` (see tools/fsindex_to_meta.py):
  *   [{"path":"/ExtraContent/...","size":1234}, ...]
  * A small embedded manifest is used when the file is absent so the engine's
  * VFS still contains the directories it probes during boot.
@@ -28,21 +29,26 @@
 #define WEBLOX_EMBEDDED_META                                                  \
   "[{\"path\":\"/content/.keep\",\"size\":1},"                               \
   "{\"path\":\"/ExtraContent/.keep\",\"size\":1},"                           \
-  "{\"path\":\"/models/InExperience/InExperience.rbxm\",\"size\":1},"         \
-  "{\"path\":\"/models/InExperience/InExperience_checksum\",\"size\":1}]"
+  "{\"path\":\"/ExtraContent/models/InExperience/InExperience.rbxm\","       \
+  "\"size\":1},"                                                              \
+  "{\"path\":\"/ExtraContent/models/InExperience/InExperience_checksum\","   \
+  "\"size\":1}]"
 
 #define WEBLOX_APP_STORAGE                                                    \
   "{\"WebLogin\":\"2\",\"RobloxLocaleId\":\"en-us\",\"GameLocaleId\":\"en-us\"}"
 
 #define WEBLOX_MAX_ASSET (256u << 20)
 
-// The official asset list lives in v3-wasm2c/data/meta.json when the host is
-// launched from the repository root; WasmPlayer.js registers every asset in
-// it.  Trying the same candidates as the proven C++/Rust hosts is essential:
-// the four-entry fallback makes the engine throw inside initialize().
+// The asset list is generated from the client's WebClient.fsindex.txt (the
+// file WasmPlayer.js feeds to rbx_fs_load_index) and committed as
+// data/meta.json.  The source-tree path lets a dev build find it from any cwd,
+// including ctest in the build directory; the four-entry fallback makes the
+// engine throw inside initialize().
 static const char* const kMetaCandidates[] = {
     "data/meta.json",
-    "v3-wasm2c/data/meta.json",
+#if defined(WEBLOX_SOURCE_DIR)
+    WEBLOX_SOURCE_DIR "/data/meta.json",
+#endif
 };
 
 static const char* content_root(void) {
@@ -285,8 +291,8 @@ static int preload_asset(w2c_WebClient* inst, const char* rel) {
 
 static void preload_models(w2c_WebClient* inst) {
   static const char* const rels[] = {
-      "/models/InExperience/InExperience.rbxm",
-      "/models/InExperience/InExperience_checksum"};
+      "/ExtraContent/models/InExperience/InExperience.rbxm",
+      "/ExtraContent/models/InExperience/InExperience_checksum"};
   for (size_t i = 0; i < sizeof rels / sizeof rels[0]; ++i)
     (void)preload_asset(inst, rels[i]);
 }
