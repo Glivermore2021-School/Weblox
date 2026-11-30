@@ -340,6 +340,32 @@ static int wt_recv_datagram(ngtcp2_conn* conn, uint32_t flags,
   return 0;
 }
 
+/* DATAGRAM fate is per-frame: ngtcp2 reports the id handed to
+ * ngtcp2_conn_writev_datagram once the packet carrying it is acknowledged, or
+ * once it is declared lost.  That id is the guest's (hi, lo) pair, so the
+ * signal can be rebuilt without a bookkeeping table. */
+static int wt_ack_datagram(ngtcp2_conn* conn, uint64_t dgram_id,
+                           void* user_data) {
+  (void)conn;
+  wt_conn* c = (wt_conn*)user_data;
+  if (c) {
+    u32 args[3] = {c->id, (u32)(dgram_id >> 32), (u32)dgram_id};
+    wt_signal("rbx_wasm_rna_on_datagram_acked", args, 3);
+  }
+  return 0;
+}
+
+static int wt_lost_datagram(ngtcp2_conn* conn, uint64_t dgram_id,
+                            void* user_data) {
+  (void)conn;
+  wt_conn* c = (wt_conn*)user_data;
+  if (c) {
+    u32 args[3] = {c->id, (u32)(dgram_id >> 32), (u32)dgram_id};
+    wt_signal("rbx_wasm_rna_on_datagram_lost", args, 3);
+  }
+  return 0;
+}
+
 static int wt_acked_stream_data(ngtcp2_conn* conn, int64_t stream_id,
                                 uint64_t offset, uint64_t datalen,
                                 void* user_data, void* stream_user_data) {
@@ -769,6 +795,8 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
   callbacks.recv_stream_data = wt_recv_stream_data;
   callbacks.acked_stream_data_offset = wt_acked_stream_data;
   callbacks.recv_datagram = wt_recv_datagram;
+  callbacks.ack_datagram = wt_ack_datagram;
+  callbacks.lost_datagram = wt_lost_datagram;
 
   ngtcp2_cid dcid, scid;
   if (RAND_bytes(dcid.data, NGTCP2_MIN_INITIAL_DCIDLEN) != 1 ||
@@ -895,7 +923,11 @@ void w2c_env_rbx_wasm_rna_send_datagram_js(struct w2c_env* env, u32 id, u32 ptr,
         wt_now_us());
     if (nwrite > 0) {
       wt_send_packet(conn, conn->pkt, (size_t)nwrite);
-      wt_signal("rbx_wasm_rna_on_datagram_acked", args, 3);
+      /* Not an ack: the ack_datagram/lost_datagram callbacks report the
+       * frame's fate once the peer acknowledges or the packet is declared
+       * lost.  Only report loss here if the frame did not fit this packet. */
+      if (!accepted)
+        wt_signal("rbx_wasm_rna_on_datagram_lost", args, 3);
       return;
     }
     if (nwrite < 0)

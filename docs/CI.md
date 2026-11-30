@@ -91,12 +91,14 @@ guarded platform socket headers.
 
 The CONNECT response is validated: `:status` is captured by `recv_header` and
 must be 2xx, otherwise `rbx_wasm_rna_on_connect_error` fires with code `-4` and
-the status is logged. Remaining `WT_TODO` items: unsolicited engine stream IDs
-are tracked but not mapped to new QUIC bidi streams; partial DATAGRAM acks are
-reported as immediate acks. Neither affects transport setup or the smoke test.
-The whole QUIC/h3 path only compiles when the pinned ngtcp2/nghttp3 archives are
-fetched, so a default build does not cover it — verify changes against
-`build-static`, which has them.
+the status is logged. DATAGRAM completion comes from ngtcp2's
+`ack_datagram`/`lost_datagram` callbacks, keyed by the guest's `(hi, lo)` id, so
+`on_datagram_acked` no longer fires merely because the packet was written.
+Remaining `WT_TODO` item: unsolicited engine stream IDs are tracked but not
+mapped to new QUIC bidi streams. It does not affect transport setup or the smoke
+test. The whole QUIC/h3 path only compiles when the pinned ngtcp2/nghttp3
+archives are fetched, so a default build does not cover it — verify changes
+against `build-static`, which has them.
 
 GLES dispatch resolves every imported `gl*` symbol through
 `SDL_GL_GetProcAddress` (or GLAD when built), queries real context attributes,
