@@ -383,12 +383,15 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     # the whole string as an input file and fails to open it.
     target_link_options(weblox PRIVATE "-Wl,/WHOLEARCHIVE:${ENGINE_LIB}")
   elseif(APPLE)
-    target_link_libraries(weblox PRIVATE -Wl,-force_load,"${ENGINE_LIB}")
-    # The 1ef archive puts ~370 MB in __TEXT, so the distance from host code to
-    # the import stubs at the end of the segment exceeds the arm64 BL range of
-    # +/-128 MB.  ld-prime fails the link with "fixup error (kind=arm64_b26)"
-    # instead of inserting a branch island; the classic linker inserts them.
-    target_link_options(weblox PRIVATE "-Wl,-ld_classic")
+    # Order, not a linker switch.  The 1ef archive puts ~370 MB in __TEXT, and
+    # arm64 BL reaches only +/-128 MB, so host code must not sit 370 MB away
+    # from the import stubs at the end of the segment: that is the "fixup error
+    # (kind=arm64_b26)" _main+0x34 produces when the archive is linked after the
+    # objects.  Link options are emitted before the objects, so -force_load here
+    # lays the engine text out first and leaves the host objects next to the
+    # stubs.  The classic linker's branch islands also solve it but took over 28
+    # minutes on this archive (run 46440957062, cancelled).
+    target_link_options(weblox PRIVATE "-Wl,-force_load,${ENGINE_LIB}")
   else()
     target_link_libraries(weblox PRIVATE
       "-Wl,--whole-archive" "${ENGINE_LIB}" "-Wl,--no-whole-archive")
