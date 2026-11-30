@@ -16,9 +16,9 @@ name: host-smoke-macos
 on:
   workflow_dispatch:
   push:
-    # A workflow only becomes dispatchable from other refs after it has run
-    # once (workflow_dispatch itself requires the file on the default branch).
-    # Keeping it on host-c is enough: that push trigger is the registration.
+    # workflow_dispatch only indexes a workflow that exists on the default
+    # branch.  host-c is the default, so this file is dispatchable from any
+    # ref without a prior run, and this push trigger is the smoke run itself.
     branches: [host-c]
     paths:
       - 'CMakeLists.txt'

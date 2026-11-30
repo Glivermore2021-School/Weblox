@@ -32,8 +32,10 @@ on:
         required: false
         default: true
         type: boolean
-  # This workflow lives only on host-c, so the dispatch API on the default
-  # branch cannot see it.  Editing this file on host-c triggers a forced build.
+  # host-c is the default branch, so this file is indexed for
+  # workflow_dispatch from any ref.  A push that touches this file, the
+  # generator or the patches starts a run with no inputs, so force is false
+  # and an already-published asset is skipped instead of rebuilt.
   push:
     branches: [host-c]
     paths:
