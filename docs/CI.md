@@ -1,60 +1,60 @@
 # CI
 
-Four GitHub Actions workflows cover the clean C host. All use only stock
-CMake (3.20+), Python 3, `zstd` and a C11 compiler; `generate-c.yml` also needs
-a C++17 compiler because WABT is C++.
+Three GitHub Actions workflows cover the clean C host. All use only stock
+CMake (3.20+), Python 3, `zstd` and a C11 compiler; the macOS leg also needs
+`ld64.lld`, and `generate-c.yml` needs a C++17 compiler because WABT is C++.
 
 ## `host-smoke.yml`
 
-Portability gate for the platforms that can always get a runner. Runs on
-`workflow_dispatch`, `workflow_call`, and pushes to `host-c` that touch CMake
-sources, `cmake/`, `deps/`, `src/`, `tools/`, `.github/actions/` or the workflow
-itself. Permissions are read-only and runs for the same ref are serialized
-without cancelling a running matrix: new pushes queue instead of killing the
-current run.
+Portability gate for Linux, Windows and macOS. Runs on `workflow_dispatch`,
+`workflow_call`, and pushes to `host-c` that touch CMake sources, `cmake/`,
+`data/`, `deps/`, `src/`, `tools/`, `.github/actions/` or the workflow itself.
+Permissions are read-only and runs for the same ref are serialized without
+cancelling a running matrix: new pushes queue instead of killing the current
+run.
 
-A Linux/Windows matrix (`fail-fast: false`, `bash` shell) verifies the
-toolchain, then runs configure, build and `ctest` as separate steps. The check
-lives in `.github/actions/verify-toolchain` and is shared with the macOS
-workflow, so a new tool requirement is added once; it installs `zstd` only when
-absent and requires CMake >= 3.20. No distro packages are installed for
+A three-leg matrix (`fail-fast: false`, `bash` shell) verifies the toolchain,
+then runs configure, build and `ctest` as separate steps. The check lives in
+`.github/actions/verify-toolchain` and is shared by every leg, so a new tool
+requirement is added once; it installs `zstd` only when absent and requires
+CMake >= 3.20. The macOS leg passes `install-lld: 'true'` because the static
+link needs `ld64.lld`; see [`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for
+why. No distro packages are installed for
 libraries: `cmake/Dependencies.cmake` builds pinned curl and SDL3 source
 tarballs when system packages are unavailable. Each step tees its output into
-`ci-logs/`; the logs are uploaded as an artifact on failure. Both platforms
-consume the same prebuilt static archive; no leg compiles the engine.
+`ci-logs/`; the logs are uploaded as an artifact on failure. Before configuring,
+the job regenerates `data/meta.json` from `data/WebClient.fsindex.txt` and fails
+if the committed file differs, so a stale asset size fails the change that made
+it stale instead of surfacing at boot. Every leg consumes the same prebuilt
+static archive; no leg compiles the engine.
 Source mode (`-DWEBLOX_ENGINE_MODE=source`) remains the validation path for
 generated-C changes and compiles at `WEBLOX_ENGINE_OPT=O0` (default); shipped
 bundles are built at O3 by `build-engine.yml`. A passing test prints
 `SMOKE_OK`. No leg sets `continue-on-error`: a green run means Linux and
 Windows passed.
 
-## `host-smoke-macos.yml`
+### macOS runner acquisition
 
-The macOS leg: same triggers and the same configure/build/test shape, one
-`macos-latest` job. It passes `install-lld: 'true'` to the shared toolchain
-check because the static link needs `ld64.lld` (`brew install lld`); see
-[`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for why. The toolchain check
-prints `ld64.lld --version`, because the thunk reserve is sized against LLD's
-own semantics. The leg links and passes the smoke test with the current
-reserve (run 46476201055, job 3 m 42 s).
+The macOS leg is in the same matrix. Between 2026-11-02 and 2026-11-05 GitHub
+cancelled hosted macOS jobs after the scheduler's **15-minute assignment
+timeout**, before any step ran (`actions/runner#4833`, community discussion
+#211885; annotations "The job was not acquired by Runner of type hosted" and
+"Due to capacity constraints, jobs targeting macOS arm64 runners may
+experience longer queue times"). It hit arm64 and Intel labels alike, so
+changing the label did not move a job to a healthy pool. Run 46462624951 is the
+in-repo example: job `142002685353` was queued at 16:30:16 with an empty
+`runner_name`, cancelled at 16:45:16, and the run concluded `failure` while
+Linux (1 m 41 s) and Windows (3 m 57 s) had passed.
 
-It is a **separate workflow** because of a measured infrastructure limit, not
-a code difference. GitHub cancels a hosted macOS job whose assigned arm64
-machine never comes online after **15 minutes**, before any step runs. Run
-46462624951 is the example: job `142002685353` was queued at 16:30:16,
-reported an empty `runner_name` with zero steps, and was cancelled at 16:45:16;
-the run concluded `failure` while Linux (1 m 41 s) and Windows (3 m 57 s) had
-passed. In the shared matrix that cancellation reds the portability gate for
-something no commit caused. Upstream confirms the cause: a macOS arm64 machine
-is assigned but never comes online, the job is re-queued and cancelled after
-~15 minutes, and a re-run usually gets a working machine
-(`actions/runner-images#15291`).
+That was a capacity outage, not a property of a shared matrix — splitting the
+leg into `host-smoke-macos.yml` moved the red run, it did not prevent it. A
+fresh three-leg probe on 2026-11-30 23:09Z (run `46533923261`) acquired all
+three runners within a second and passed, so the legs are one matrix again.
 
-So a red `host-smoke-macos` with an empty `runner_name` and no steps is
-infrastructure; re-run it with `gh run rerun <run-id> --failed`. Do **not** move
-this leg back into `host-smoke.yml`, and do **not** silence it with
-`continue-on-error` — the platform is supported, its queue just is not a code
-signal.
+A macOS leg cancelled with an empty `runner_name` and zero steps is
+infrastructure: re-run it with `gh run rerun <run-id> --failed`. Do **not**
+silence it with `continue-on-error` — the platform is supported, and a genuine
+macOS regression must red the gate.
 
 ## `generate-c.yml`
 
@@ -104,8 +104,13 @@ Manual (`workflow_dispatch`) builder for the prebuilt engine bundles. Inputs:
 Before the toolchain step, each matrix leg resolves the target asset name and
 looks it up on the Release. If it is already published and `force` is not set,
 all compile, archive and package steps are skipped. Without that check a
-push-triggered run recompiled the whole engine (17 min at O0, 4 h at O3) only
-to skip the upload at the end.
+re-dispatch at an already-published opt recompiled the whole engine (17 min at
+O0, 4 h at O3) only to skip the upload at the end.
+
+There is no `push` trigger. A push run carries no inputs, so it would default
+to `opt=O0` and `publish=true` and could publish a development bundle; the
+three push runs measured on 2026-11-30 were also all `cancelled` with zero jobs
+while queued behind an in-flight dispatch. Use `workflow_dispatch`.
 
 A `generate_c` job calls `generate-c.yml` first (`needs:`), so a missing
 `generated-c.tar.zst` is generated and verified before the matrix starts. There

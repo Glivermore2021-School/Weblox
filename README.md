@@ -55,7 +55,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `tools/fsindex_to_meta.py` | converts the client index to the list `vfs.c` registers |
 | `tools/wasm_imports.py` | audits the wasm import section against `WC.h` |
 | `data/` | `WebClient.fsindex.txt` and the generated `meta.json` asset list |
-| `.github/workflows/` | `build-engine.yml`, `generate-c.yml`, `host-smoke.yml`, `host-smoke-macos.yml` |
+| `.github/workflows/` | `build-engine.yml`, `generate-c.yml`, `host-smoke.yml` |
 | `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
 | `.github/actions/engine-release/` | the Release resolver both engine workflows share |
 
@@ -165,15 +165,17 @@ the time goes. Details and the open measurement in
 [`docs/ENGINE.md`](docs/ENGINE.md#linking-on-macos).
 
 **A macOS job that never gets a runner is cancelled at 15 m 00 s and drags the
-run down with it.** In run 46462624951 the macOS job (`142002685353`) was queued
-at 16:30:16, never acquired a runner (`runner_name` empty, zero steps) and was
-cancelled at 16:45:16; the run concluded `failure` even though Linux (1 m 41 s)
-and Windows (3 m 57 s) had passed. Upstream documents the cause: a macOS arm64
-machine is assigned but never comes online, so the job is re-queued and
-cancelled after ~15 minutes, and a re-run usually gets a working machine
-(`actions/runner-images#15291`). macOS therefore runs in its own workflow,
-`host-smoke-macos.yml`, so an acquisition failure cannot red the
-Linux/Windows gate. See [`docs/CI.md`](docs/CI.md#host-smoke-macosyml).
+run down with it — but that was an outage, not the matrix.** In run 46462624951
+the macOS job (`142002685353`) was queued at 16:30:16, never acquired a runner
+(`runner_name` empty, zero steps) and was cancelled at 16:45:16; the run
+concluded `failure` even though Linux (1 m 41 s) and Windows (3 m 57 s) had
+passed. That is the scheduler's 15-minute assignment timeout under a capacity
+incident (2026-11-02…05; `actions/runner#4833`, community #211885), and it hit
+arm64 and Intel labels alike. Splitting the leg into `host-smoke-macos.yml` did
+not prevent the red run, only relocated it, so the split was removed: a
+three-leg probe on 2026-11-30 23:09Z (run `46533923261`) acquired ubuntu,
+windows and macos runners within a second and passed. See
+[`docs/CI.md`](docs/CI.md#macos-runner-acquisition).
 
 ### `1ef` changed one import signature
 
@@ -388,27 +390,52 @@ carried no `.github` directory at all.
 
 That last fact is why the switch mattered: `workflow_dispatch` only appears for
 a workflow that Actions has indexed, which means one that exists on the default
-branch. While `main` was the default, **none** of the four workflows here could
-be dispatched manually — including `generate-c.yml`. After the flip all four
+branch. While `main` was the default, **none** of the four workflows that
+existed then could be dispatched manually — including `generate-c.yml`. After the flip all four
 are listed by `gh api repos/kingdudely/Weblox/actions/workflows`, and a
 standalone `generate-c.yml` dispatch on `3978cc3` (run `46509506298`) finished
 in **11 s** with `generated-c.tar.zst is already published; nothing to do`.
 `main` stays as the older Isolated Web App host; it is not built and nothing
 targets it.
 
-Two behaviours of the push triggers, measured on the same push. A docs-only
-commit created **no runs at all**: every `push:` trigger also has a `paths:`
-filter, and none of them match `README.md` or `docs/**`. And a `build-engine`
-push run shares the `build-engine` concurrency group with a dispatched run, so
-it sat `pending` (not cancelled) until the in-flight dispatch finished
-(`cancel-in-progress: false`).
+One push-trigger behaviour, measured on the same push. A docs-only commit
+created **no runs at all**: every `push:` trigger also has a `paths:` filter,
+and none of them match `README.md` or `docs/**`.
 
-The name was deliberately not changed to `main`. Three workflows trigger on
-`push: branches: [host-c]` (`build-engine.yml:38`, `host-smoke.yml:15`,
-`host-smoke-macos.yml:22`), and renaming the branch would make those filters
-stop matching silently — with the filter fix impossible to land in the same
-push as the rename, since the filter change must already be in the branch being
-renamed.
+The `build-engine` push trigger was removed on 2026-11-30; it is dispatch-only
+now (see below).
+
+The name was deliberately not changed to `main` — `main` already holds the
+older IWA host, so a rename would collide with it. At the time, three workflows
+triggered on `push: branches: [host-c]`; after the 2026-11-30 cleanup only
+`host-smoke.yml` does, so a future rename is a one-file change plus the
+server-side default-branch switch.
+
+### `build-engine` is dispatch-only
+
+Removed 2026-11-30. A push run carries no `workflow_dispatch` inputs, so it
+defaults to `opt=O0` and `publish=true`: with `generated-c.tar.zst` absent it
+would have published `engine-<platform>-static-o0` for all three platforms — a
+development bundle, not the pinned O3 asset. It also never got to run. Two
+push runs (`46497703508`, `46498086963`) concluded `cancelled` with **zero
+jobs**, superseded while queued in the `build-engine` concurrency group, and
+the third (`46509507247`) was still `pending`. Nothing was lost: the
+already-published check that motivated the trigger still runs on every
+dispatch.
+
+`generate-c.yml` stays a reusable callee (`workflow_call`) so it can be
+dispatched alone, and its unused `generated` output is gone. `debug` now
+applies only to `linux-x64`, which is what the input description and
+`docs/CI.md` always said; before this change a `debug=true` dispatch would have
+published `-debug` bundles for macOS and Windows too.
+
+### `data/meta.json` is checked against the fsindex in CI
+
+`host-smoke.yml` regenerates `meta.json` from `data/WebClient.fsindex.txt` and
+`cmp`s the result before configuring. The committed pair reproduces
+byte-identically (measured: `2,913 assets, 129,098,078 B`). A stale size used to
+surface only at boot as `No verified patch could be loaded`; now it fails the
+change that made it stale.
 
 ## Known constraints
 

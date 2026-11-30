@@ -263,8 +263,8 @@ smoke test. Do not delete the new Release; mark it bad in the release notes.
 - [ ] engine built at O3 on all three platforms
 - [ ] named exports re-checked; zero `f<number>` hooks
 - [ ] InExperience and Luau checks re-run
-- [ ] `SMOKE_OK` locally, then `host-smoke` green on Linux/Windows and
-      `host-smoke-macos` green. A macOS `createThunk: FIXME: thunk range
+- [ ] `SMOKE_OK` locally, then `host-smoke` green on Linux, Windows and macOS.
+      A macOS `createThunk: FIXME: thunk range
       overrun` means the archive grew: read the largest `__text` input
       section and raise `--slop_scale` above section_size / 12 in
       `CMakeLists.txt`

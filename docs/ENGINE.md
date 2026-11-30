@@ -196,15 +196,13 @@ the bottleneck.
 
 Worse, a queued macOS job can die before it starts. Run 46462624951 queued job
 `142002685353` at 16:30:16 with an empty `runner_name` and zero steps, then
-cancelled it at 16:45:16 — **15 m 00 s, no code involved**. GitHub's 15-minute
-runner-acquisition timeout is the cause: the assigned arm64 machine never comes
-online, so the job is re-queued and cancelled, and a re-run usually gets a
-working machine (`actions/runner-images#15291`). That is why macOS lives in
-`host-smoke-macos.yml` instead of the `host-smoke` matrix: an acquisition
-failure must not read as a code regression on Linux or Windows. Retry a
-cancelled macOS job with `gh run rerun <run-id> --failed`. The split stays
-even though the leg is green with the new reserve: the queue failure is
-independent of the link.
+cancelled it at 16:45:16 — **15 m 00 s, no code involved**. That is the
+scheduler's 15-minute runner-acquisition timeout under a capacity incident
+(2026-11-02…05; `actions/runner#4833`, community #211885), not a property of
+the matrix, and a re-run usually gets a working machine. macOS is back in the
+`host-smoke` matrix; a three-leg probe on 2026-11-30 23:09Z (run
+`46533923261`) acquired all three runners within a second. Retry a cancelled
+macOS job with `gh run rerun <run-id> --failed`.
 
 **Long term.** Upstream is replacing fixed slop with a multipass island/thunk
 planner ([RFC, 2026-10-15](https://discourse.llvm.org/t/lld-mach-o-rfc-a-flexible-multipass-algorithm-for-branch-range-extension/92527));
@@ -227,8 +225,8 @@ The short version:
 5. update every pin in one commit
 6. build the engine at O3 on all three platforms
 7. re-check the 19 named exports (there are no `f<number>` hooks)
-8. run `host-smoke` (Linux, Windows) and `host-smoke-macos`; all three legs
-   must pass, re-running the macOS job if it is cancelled before it starts
+8. run `host-smoke` (Linux, Windows, macOS); all three legs must pass,
+   re-running the macOS job if it is cancelled before it starts
 
 ## Resolved questions
 

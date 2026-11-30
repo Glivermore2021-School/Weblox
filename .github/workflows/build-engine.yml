@@ -32,21 +32,6 @@ on:
         required: false
         default: true
         type: boolean
-  # host-c is the default branch, so this file is indexed for
-  # workflow_dispatch from any ref.  A push that touches this file, the
-  # generator or the patches starts a run with no inputs, so force is false
-  # and an already-published asset is skipped instead of rebuilt.
-  push:
-    branches: [host-c]
-    paths:
-      - '.github/workflows/build-engine.yml'
-      - '.github/workflows/generate-c.yml'
-      - '.github/actions/engine-release/**'
-      - 'tools/wasm2c/**'
-      - 'tools/patches/*.patch'
-      - 'tools/apply_patches.py'
-      - 'tools/gen_engine.sh'
-
 permissions:
   contents: write
 
@@ -95,10 +80,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release.outputs.tag }}
           PLATFORM: ${{ matrix.platform }}
-          OPT: ${{ inputs.opt || 'O0' }}
-          DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
-          FORCE: ${{ inputs.force || 'false' }}
-          PUBLISH: ${{ inputs.publish || 'true' }}
+          OPT: ${{ inputs.opt }}
+          # Trap tracing is a Linux diagnostic; every other leg builds normally.
+          DEBUG: ${{ inputs.debug && matrix.platform == 'linux-x64' }}
+          FORCE: ${{ inputs.force }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           suffix=""
@@ -165,7 +151,7 @@ jobs:
               -o "$PWD/build-ci/generated-c.tar"
             tar -xf "$PWD/build-ci/generated-c.tar" -C "$gen"
           else
-            echo "generated-c.tar.zst is missing after generate-c; refusing the unpinned ci-local fallback" >&2
+            echo "generated-c.tar.zst could not be downloaded; generate-c publishes it before the matrix starts" >&2
             exit 1
           fi
           [ -f "$gen/WC.h" ] || { echo "WC.h missing from generated sources" >&2; exit 1; }
@@ -179,8 +165,8 @@ jobs:
         if: steps.asset.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OPT: ${{ inputs.opt || 'O0' }}
-          DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
+          OPT: ${{ inputs.opt }}
+          DEBUG: ${{ inputs.debug && matrix.platform == 'linux-x64' }}
         run: |
           set -euo pipefail
           root=$PWD

@@ -1,12 +1,14 @@
 name: host-smoke
 
-# Portability gate for the clean C host.  Both runners build the stock CMake
-# project against the pinned Release assets and run the smoke test.
+# Portability gate for the clean C host.  Every leg builds the stock CMake
+# project against the pinned Release assets and runs the smoke test.
 #
-# macOS is deliberately NOT in this matrix.  A hosted macOS job whose arm64
-# machine never comes online is cancelled after 15 minutes (empty runner_name,
-# zero steps), which would red this gate while Linux and Windows are green.
-# Run .github/workflows/host-smoke-macos.yml for that leg.
+# macOS is one of the three legs.  Between 2026-11-02 and 2026-11-05 hosted
+# macOS jobs were cancelled after the scheduler's 15-minute assignment timeout
+# (a capacity incident, not this matrix).  A separate workflow only moved the
+# red run; it did not prevent it.  A probe on 2026-11-30 23:09Z acquired all
+# three runners within a second.  If a macOS leg is cancelled with an empty
+# runner_name and zero steps, re-run it: `gh run rerun <run-id> --failed`.
 
 on:
   workflow_dispatch:
@@ -16,6 +18,7 @@ on:
     paths:
       - 'CMakeLists.txt'
       - 'cmake/**'
+      - 'data/**'
       - 'deps/**'
       - 'src/**'
       - 'tools/**'
@@ -38,14 +41,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            install-lld: 'false'
+          - os: windows-latest
+            install-lld: 'false'
+          - os: macos-latest
+            install-lld: 'true'
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
 
+      # macOS links the static engine through ld64.lld: ~370 MB of arm64 text
+      # sits past the +/-128 MB b/bl reach and ld-prime will not insert thunks.
       - uses: ./.github/actions/verify-toolchain
+        with:
+          install-lld: ${{ matrix.install-lld }}
+
+      # The committed asset list must be exactly what the committed fsindex
+      # generates: a stale size only shows up at boot as
+      # "No verified patch could be loaded".
+      - name: Verify the asset index
+        run: |-
+          set -euo pipefail
+          python3 tools/fsindex_to_meta.py data/WebClient.fsindex.txt "$RUNNER_TEMP/meta.json"
+          cmp -s data/meta.json "$RUNNER_TEMP/meta.json" \
+            || { echo "data/meta.json is stale: regenerate it from data/WebClient.fsindex.txt" >&2; exit 1; }
 
       - name: Configure
         run: |-

@@ -181,4 +181,4 @@ update runbook records the generator, patch hashes and command.
 Do not improvise. Follow [`ENGINE-UPDATE.md`](ENGINE-UPDATE.md): resolve the
 version, download and hash the wasm and JS, audit imports with
 `tools/wasm_imports.py`, update every pin in one commit, rebuild the engine,
-then run `host-smoke` on Linux and Windows plus `host-smoke-macos`.
+then run `host-smoke` on Linux, Windows and macOS.

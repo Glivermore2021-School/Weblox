@@ -74,8 +74,7 @@ during development is minutes, not two hours; O3 is only ever for something
 someone will download.
 
 Step 3 is the gate that matters: a host that compiles is not a host that runs.
-`host-smoke` must print `SMOKE_OK` on Linux and Windows, and
-`host-smoke-macos` on macOS, before step 4.
+`host-smoke` must print `SMOKE_OK` on Linux, Windows and macOS before step 4.
 
 ## Rules
 
