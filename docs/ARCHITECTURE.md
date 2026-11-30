@@ -79,10 +79,39 @@ any engine logic runs. Consequences:
   min/max pages; the host reads them from `WC.h` rather than guessing
 - every host-visible address is an offset in that memory, never a pointer
 
+## Transport and rendering (decided)
+
+**Transport: WebTransport.** RakNet is compiled into the engine and reachable
+with `FFlagUseRbxTransportClient3=False`, but that path costs strictly more
+work: it needs the **same** native-`User-Agent` override **plus** a patched wasm
+module. The module's scripts are signed, so every patch is a re-port on each
+client update.
+
+WebTransport is host-side work only:
+
+1. craft `gameFqdn` for the join
+2. send the native `User-Agent` (`Roblox/WinInet`) — required on both paths,
+   because the session the join server hands back depends on the client
+   identity that asked for it
+3. provide the `rbx_wasm_rna_*` / `emscripten_websocket_*` WebTransport imports
+
+No module patching, so a new client version is a rebuild, not a re-port. That
+is why QUIC is a hard dependency here, not an optional backend: `ngtcp2` +
+`nghttp3` are the only non-experimental HTTP/3 stack in curl, and curl is
+already linked for assets.
+
+**Rendering: both.** GL ES (`gl.c`, through SDL3) and WebGPU (`webgpu.c`,
+through Dawn) are both supported, and both are required for a full build. The
+build-time `WEBLOX_HAVE_*` switches exist so a broken dependency can be
+bisected out during development — they do not describe a usable client.
+
 ## Optional backends
 
-Everything that needs a heavy library is optional and detected at configure
-time; when absent, the imports remain stubs and `SMOKE_OK` still prints.
+These are detected at configure time. When absent, the imports remain stubs and
+`SMOKE_OK` still prints — that is a development convenience so a missing
+library does not block unrelated work. It is **not** a supported configuration:
+without SDL3 there is no window, without curl there are no assets, without
+ngtcp2/nghttp3 there is no transport, and without Dawn there is no WebGPU path.
 
 | Backend | Library | Provides |
 | --- | --- | --- |

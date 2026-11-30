@@ -56,6 +56,7 @@ Linux and macOS shared libraries export the runtime (31 symbols) and work.
 | --- | --- |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | the two blocks, import surface, fibers, threads, memory |
 | [`docs/ENGINE.md`](docs/ENGINE.md) | engine pins, how it is built, symbol limits, update procedure |
+| [`docs/RELEASE.md`](docs/RELEASE.md) | release streams, artifact set, build order |
 | [`docs/CI.md`](docs/CI.md) | both workflows in detail, dependency pinning |
 | [`AGENTS.md`](AGENTS.md) | rules for AI agents — documentation duty, hard constraints |
 
@@ -106,6 +107,21 @@ https://clientsettings.roblox.com/v2/client-version/WebClientApp
 **Not** `WindowsPlayer` — it reports a different hash (`version-2c6fd5e09aaf4cfa`
 at the same client version) and every `webclient/` asset on that hash returns
 403. Do not scrape `play.roblox.com` either; its HTML carries no version.
+
+### Decisions: WebTransport, and both renderers
+
+- **Transport is WebTransport, not RakNet.** RakNet needs the same native
+  `User-Agent` override **and** a patched wasm module; the module's scripts are
+  signed, so every client update becomes a re-port. WebTransport needs host work
+  only: craft `gameFqdn`, send the native `User-Agent` on the join, and
+  implement the `rbx_wasm_rna_*` WebTransport imports. QUIC is therefore a
+  required dependency, and `ngtcp2` + `nghttp3` is curl's only non-experimental
+  HTTP/3 stack.
+- **Both GL ES and WebGPU are supported**, so SDL3 and Dawn are both required
+  for a full build. The `WEBLOX_HAVE_*` switches are for bisecting a broken
+  dependency, not for shipping a crippled client.
+- Chromium does **not** use Cloudflare's `quiche` (Rust); it uses Google's
+  **QUICHE** (C++, little-endian only). Not a fit for a C11 host.
 
 ### Assets at the CDN root
 
