@@ -397,7 +397,7 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
       # text the default reservation runs out ("createThunk: FIXME: thunk range
       # overrun"), so reserve more.
       target_link_options(weblox PRIVATE
-        "-fuse-ld=${WEBLOX_LD64_LLD}" "-Wl,--slop-scale=100")
+        "-fuse-ld=${WEBLOX_LD64_LLD}" "-Wl,--slop_scale=100")
     else()
       message(WARNING
         "ld64.lld not found; falling back to -ld_classic. If the link fails "
