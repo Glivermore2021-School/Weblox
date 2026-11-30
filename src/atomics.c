@@ -212,6 +212,26 @@ u32 weblox_atomic_wait64(wasm_rt_shared_memory_t* memory, u32 address,
   return wait_for_value(memory, address, expected, (s64)timeout, 8, 0);
 }
 
+// wasm2c runtime hooks.  The generated C passes the shared-memory pointer and
+// a u64 address; guest addresses are u32 offsets into that one memory.  These
+// are ordinary host functions, not macros over generated code.
+u32 wasm_rt_atomic_wait32(void* memory, u64 address, u32 expected,
+                          s64 timeout_ns) {
+  return weblox_atomic_wait32((wasm_rt_shared_memory_t*)memory, (u32)address,
+                              expected, (u64)timeout_ns);
+}
+
+u32 wasm_rt_atomic_wait64(void* memory, u64 address, u64 expected,
+                          s64 timeout_ns) {
+  return weblox_atomic_wait64((wasm_rt_shared_memory_t*)memory, (u32)address,
+                              expected, (u64)timeout_ns);
+}
+
+u32 wasm_rt_atomic_notify(void* memory, u64 address, u32 count) {
+  return weblox_atomic_notify((wasm_rt_shared_memory_t*)memory, (u32)address,
+                              count);
+}
+
 // Main-thread JSPI wait.  The guest stack is parked, so the host event loop
 // keeps running while the wait is outstanding.  Return codes match JS: 0 woken,
 // 1 not-equal at entry, 2 timed out.

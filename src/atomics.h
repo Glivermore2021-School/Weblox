@@ -16,6 +16,15 @@ u32 weblox_atomic_wait64(wasm_rt_shared_memory_t* memory, u32 address,
 u32 weblox_atomic_notify(wasm_rt_shared_memory_t* memory, u32 address,
                          u32 count);
 
+// wasm2c runtime hooks.  Generated C built with tools/patches/0001 declares
+// these and calls them for memory.atomic.wait/notify; the host implements
+// them here, so the new bundle needs no build-time redirect.
+u32 wasm_rt_atomic_wait32(void* memory, u64 address, u32 expected,
+                          s64 timeout_ns);
+u32 wasm_rt_atomic_wait64(void* memory, u64 address, u64 expected,
+                          s64 timeout_ns);
+u32 wasm_rt_atomic_notify(void* memory, u64 address, u32 count);
+
 // JSPI bridge: f64 milliseconds (NaN/negative-clamped, like Atomics.waitAsync)
 // converted to nanoseconds.  The main thread pumps SDL events and runs the
 // deferred queue inline on this very fiber while it waits.
