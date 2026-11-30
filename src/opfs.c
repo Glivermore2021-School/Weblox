@@ -10,14 +10,9 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#ifdef _WIN32
-#include <direct.h>
-#include <windows.h>
-#define mkdir_p(p) _mkdir(p)
-#else
-#include <sys/types.h>
-#define mkdir_p(p) mkdir((p), 0777)
-#endif
+/* SDL_CreateDirectory makes the directory and any missing parents on every
+   platform, so no mkdir/_mkdir pair is needed. */
+#include <SDL3/SDL.h>
 
 static const char* opfs_root(void) {
   const char* e = getenv("WC_OPFS");
@@ -32,7 +27,7 @@ static int opfs_path(const char* name, char* out, size_t cap) {
   return n > 0 && (size_t)n < cap;
 }
 
-static void ensure_root(void) { mkdir_p(opfs_root()); }
+static void ensure_root(void) { (void)SDL_CreateDirectory(opfs_root()); }
 
 static unsigned char* load(const char* name, size_t* len) {
   char path[1024];

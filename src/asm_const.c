@@ -16,17 +16,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#elif defined(__linux__)
-#include <sys/random.h>
-#include <sys/types.h>
-#endif
+/* SDL3 is a required dependency and already provides the portability layer:
+   SDL_GetTicksNS is monotonic on every platform, so no clock_gettime /
+   QueryPerformanceCounter pair is needed here. */
+#include <SDL3/SDL.h>
+
+
 
 enum { A_I32 = 'i', A_F32 = 'f', A_F64 = 'd', A_I64 = 'j', A_PTR = 'p' };
 
@@ -45,54 +41,24 @@ typedef struct {
 /* ---------------------------------------------------------------- clock -- */
 
 static int g_clock_ready;
-#if defined(_WIN32)
-static LARGE_INTEGER g_freq;
-static LARGE_INTEGER g_start;
-#else
-static struct timespec g_start;
-#endif
+static Uint64 g_start_ns;
 
 void weblox_asm_const_init(void) {
   if (g_clock_ready) return;
   g_clock_ready = 1;
-#if defined(_WIN32)
-  if (!QueryPerformanceFrequency(&g_freq)) g_freq.QuadPart = 0;
-  QueryPerformanceCounter(&g_start);
-#else
-  clock_gettime(CLOCK_MONOTONIC, &g_start);
-#endif
+  g_start_ns = SDL_GetTicksNS();
 }
 
 /* performance.now(): milliseconds since process start, monotonic. */
 static double now_ms(void) {
   if (!g_clock_ready) weblox_asm_const_init();
-#if defined(_WIN32)
-  LARGE_INTEGER now;
-  if (g_freq.QuadPart > 0 && QueryPerformanceCounter(&now))
-    return (double)(now.QuadPart - g_start.QuadPart) * 1000.0 /
-           (double)g_freq.QuadPart;
-  return (double)GetTickCount64();
-#else
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)(ts.tv_sec - g_start.tv_sec) * 1000.0 +
-         (double)(ts.tv_nsec - g_start.tv_nsec) / 1e6;
-#endif
+  return (double)(SDL_GetTicksNS() - g_start_ns) / 1000000.0;
 }
 
 /* getRandomValue: OS entropy where available, C11 rand() as fallback. */
 static u32 random_u32(void) {
-#if defined(__linux__)
-  u32 v;
-  ssize_t n = getrandom(&v, sizeof v, 0);
-  if (n == (ssize_t)sizeof v) return v;
-#endif
-  static int seeded;
-  if (!seeded) {
-    seeded = 1;
-    srand((unsigned)now_ms());
-  }
-  return ((u32)rand() << 16) ^ (u32)rand();
+  /* SDL_rand_bits is seeded from the OS on first use on every platform. */
+  return (u32)SDL_rand_bits();
 }
 
 /* --------------------------------------------------------------- decoding -- */

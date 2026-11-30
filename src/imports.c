@@ -16,9 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
+
+/* SDL_GetTicksNS is the portability layer for the monotonic clock. */
+#include <SDL3/SDL.h>
 
 void w2c_env_emscripten_console_log(struct w2c_env* env, u32 ptr) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_emscripten_console_log", (u64)(uintptr_t)env, (u64)ptr);
@@ -46,20 +46,10 @@ f64 w2c_env_emscripten_get_now(struct w2c_env* env) {
   // mailbox here so completions posted by other threads can run.
   weblox_worker_pump_mailbox();
   // performance.now() is monotonic time since process start, not CPU time.
-  static long long start_ms;
-  long long now_ms;
-#if defined(_WIN32)
-  LARGE_INTEGER frequency, counter;
-  QueryPerformanceFrequency(&frequency);
-  QueryPerformanceCounter(&counter);
-  now_ms = (long long)(counter.QuadPart * 1000 / frequency.QuadPart);
-#else
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  now_ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-#endif
-  if (!start_ms) start_ms = now_ms;
-  return (f64)(now_ms - start_ms);
+  static Uint64 start_ns;
+  Uint64 now_ns = SDL_GetTicksNS();
+  if (!start_ns) start_ns = now_ns;
+  return (f64)(now_ns - start_ns) / 1000000.0;
 }
 
 f64 w2c_env_emscripten_date_now(struct w2c_env* env) {

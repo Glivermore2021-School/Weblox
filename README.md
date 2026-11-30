@@ -108,6 +108,18 @@ https://clientsettings.roblox.com/v2/client-version/WebClientApp
 at the same client version) and every `webclient/` asset on that hash returns
 403. Do not scrape `play.roblox.com` either; its HTML carries no version.
 
+### SDL3 is the portability layer
+
+The host does not carry its own `#ifdef` shims where SDL3 already solves the
+problem. Monotonic time is `SDL_GetTicksNS`, directory creation is
+`SDL_CreateDirectory`, randomness is `SDL_rand_bits`. That removed every
+`windows.h` include from `asm_const.c`, `imports.c` and `opfs.c`, and with them
+the `clock_gettime` / `QueryPerformanceCounter` and `mkdir` / `_mkdir` pairs —
+the exact code that broke the Windows gate twice.
+
+Remaining platform `#ifdef`s are only where no linked library covers the case:
+raw UDP sockets in `webtransport.c` (ngtcp2 takes I/O callbacks, not sockets).
+
 ### Decisions: WebTransport, and both renderers
 
 - **Transport is WebTransport, not RakNet.** RakNet needs the same native
