@@ -36,15 +36,15 @@ set_property(CACHE WEBLOX_ENGINE_LINKAGE PROPERTY STRINGS static shared)
 
 if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   if(WIN32)
-    set(BUNDLE engine-windows-x64-static.tar.zst)
+    set(BUNDLE engine-windows-x64-static-o3.tar.zst)
     set(BUNDLE_SHA ${PIN_ENGINE_WINDOWS_STATIC_SHA256})
     set(ENGINE_ARCHIVE lib/webloxengine.lib)
   elseif(APPLE)
-    set(BUNDLE engine-macos-arm64-static.tar.zst)
+    set(BUNDLE engine-macos-arm64-static-o3.tar.zst)
     set(BUNDLE_SHA ${PIN_ENGINE_MACOS_STATIC_SHA256})
     set(ENGINE_ARCHIVE lib/libwebloxengine.a)
   else()
-    set(BUNDLE engine-linux-x64-static.tar.zst)
+    set(BUNDLE engine-linux-x64-static-o3.tar.zst)
     set(BUNDLE_SHA ${PIN_ENGINE_LINUX_STATIC_SHA256})
     set(ENGINE_ARCHIVE lib/libwebloxengine.a)
   endif()
@@ -229,10 +229,10 @@ else()
   message(FATAL_ERROR "WEBLOX_ENGINE_MODE must be prebuilt or source")
 endif()
 
-# The published WC-impl.h has no-op atomic wait/notify stubs.  In source mode
-# we compile the generated C ourselves, so a build-directory VFS overlay can
-# fix it without touching the Release asset.  A prebuilt .so/.dylib/.dll has
-# the stubs baked in and must be rebuilt with this overlay by build-engine.yml.
+# The old f807 WC-impl.h has no-op atomic wait/notify stubs; the overlay
+# redirects them to src/atomics.c without touching the Release asset.  The new
+# 1ef header declares wasm_rt_atomic_* and atomics.c implements them, so the
+# overlay is a no-op for the new shape (it still provides --trap-trace).
 if(WEBLOX_ENGINE_MODE STREQUAL "source")
   set(WC_IMPL "${ENGINE_SRC}/WC-impl.h")
   if(NOT EXISTS "${WC_IMPL}")
