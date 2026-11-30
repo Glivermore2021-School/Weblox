@@ -146,7 +146,7 @@ jobs:
           OPT: ${{ inputs.opt || 'O0' }}
           DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           root=$PWD
           gen=$root/build-ci/generated
           obj=$root/build-ci/obj
@@ -169,16 +169,25 @@ jobs:
           # asset redirect and authentication the same way as generated-C.
           if [ ! -f "$simde/simde/wasm/simd128.h" ]; then
             mkdir -p "$simde"
-            tag=$(grep '^WASM_VERSION=' "$root/deps/pins.env" | cut -d= -f2)
-            asset=$(grep '^SIMDE_ASSET=' "$root/deps/pins.env" | cut -d= -f2)
+            tag=$(grep '^WASM_VERSION=' "$root/deps/pins.env" | cut -d= -f2) \
+              || { echo "WASM_VERSION missing" >&2; exit 1; }
+            asset=$(grep '^SIMDE_ASSET=' "$root/deps/pins.env" | cut -d= -f2) \
+              || { echo "SIMDE_ASSET missing" >&2; exit 1; }
+            echo "SIMDE asset: $tag/$asset"
             gh release download "$tag" --repo "${{ github.repository }}" \
-              --dir "$root/build-ci" --pattern "$asset" --clobber
-            mv "$root/build-ci/$asset" "$root/build-ci/simde.tar.gz"
-            sha=$(grep '^SIMDE_SHA256=' "$root/deps/pins.env" | cut -d= -f2)
+              --dir "$root/build-ci" --pattern "$asset" --clobber \
+              || { echo "SIMDE download failed" >&2; exit 1; }
+            mv "$root/build-ci/$asset" "$root/build-ci/simde.tar.gz" \
+              || { echo "SIMDE rename failed" >&2; exit 1; }
+            sha=$(grep '^SIMDE_SHA256=' "$root/deps/pins.env" | cut -d= -f2) \
+              || { echo "SIMDE_SHA256 missing" >&2; exit 1; }
             got=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' \
-              "$root/build-ci/simde.tar.gz")
+              "$root/build-ci/simde.tar.gz") \
+              || { echo "SIMDE hash read failed" >&2; exit 1; }
             [ "$got" = "$sha" ] || { echo "SIMDE hash mismatch" >&2; exit 1; }
-            tar -xzf "$root/build-ci/simde.tar.gz" -C "$simde" --strip-components=1
+            tar -xzf "$root/build-ci/simde.tar.gz" -C "$simde" --strip-components=1 \
+              || { echo "SIMDE extract failed" >&2; exit 1; }
+            echo "SIMDE ready"
           fi
 
           # Never edit the released WC-impl.h.  The old f807 header needs the
@@ -186,8 +195,10 @@ jobs:
           # functions and needs no redirect (the overlay still handles debug
           # trap tracing).
           overlay=$(python3 "$root/tools/make_overlay.py" "$gen/WC-impl.h" \
-            "$root/build-ci/overlay" $overlay_args 2>/dev/null | tail -1)
+            "$root/build-ci/overlay" $overlay_args 2>/dev/null | tail -1) \
+            || { echo "overlay generator failed" >&2; exit 1; }
           [ -f "$overlay" ] || { echo "atomic overlay not created" >&2; exit 1; }
+          echo "overlay ready: $overlay"
 
           # Static only: no -fPIC, so no GOT indirection and no PLT for the
           # 169k intra-engine calls.
