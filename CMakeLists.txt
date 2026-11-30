@@ -387,18 +387,20 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     # The 1ef archive puts ~370 MB of arm64 code in one __TEXT, past the
     # +/-128 MB reach of b/bl, so the link needs thunks.  Apple's ld-prime
     # refuses instead ("fixup error (kind=arm64_b26)", host-smoke 46439081510).
-    # ld64.lld inserts them, but only within the budget set by --slop_scale,
-    # and fails with "createThunk: FIXME: thunk range overrun" when that runs
-    # out (run 46448289779, which used 100).  LLD's default is 256, so that
-    # value reserved *less* than stock.  The host objects link before the
-    # archive, so _main's 370 MB jump is forward -- exactly the case the
-    # budget covers.  32768 thunks * 12 B is under 0.5 MB reserved out of
-    # 128 MB.  Re-check on LLVM upgrades: upstream is replacing fixed slop
-    # with a multipass island/thunk planner.
+    # ld64.lld inserts them, but only within the budget set by --slop_scale.
+    # The budget is not padding (LLVM 23.1.6: it is only the reserve compared
+    # against the next input section's end in TextOutputSection::finalize).
+    # 100 and 32768 both failed with "createThunk: FIXME: thunk range
+    # overrun" (runs 46448289779, 46474528579) because slop*12 B was 393 KB
+    # at most, while one input section here is 27,242,984 B: when the section
+    # end advances by that much, pending call-site windows are already behind
+    # it.  The reserve therefore has to exceed the largest input section:
+    # 4,000,000 thunks * 12 B = 48 MB.  Re-check on LLVM upgrades: upstream is
+    # replacing fixed slop with a multipass island/thunk planner.
     find_program(WEBLOX_LD64_LLD NAMES ld64.lld)
     if(WEBLOX_LD64_LLD)
       target_link_options(weblox PRIVATE
-        "-fuse-ld=${WEBLOX_LD64_LLD}" "-Wl,--slop_scale=32768")
+        "-fuse-ld=${WEBLOX_LD64_LLD}" "-Wl,--slop_scale=4000000")
     else()
       message(WARNING
         "ld64.lld not found; falling back to -ld_classic. If the link fails "
