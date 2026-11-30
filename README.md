@@ -3,8 +3,9 @@
 A clean, portable C11 host for the wasm2c-generated Roblox WebClient engine.
 No browser, no C++, no Rust, no generated-source edits.
 
-This branch (`host-c`) is the C host. `main` holds the older Isolated Web App
-build, which is a separate, working artifact — this branch does not replace it.
+`host-c` is the default branch and the C host. `main` holds the older Isolated
+Web App build under an unrelated history (root `7a9000c`, no merge base with
+this one); it is no longer the default and CI does not build it.
 
 ## Build
 
@@ -376,6 +377,28 @@ raw UDP sockets in `webtransport.c` (ngtcp2 takes I/O callbacks, not sockets).
 builds the `importObject`, so it is the authoritative description of what each
 `w2c_env_*` hook must do. `WasmLoader.js` and `worker-prelude.js` do not exist
 there (403).
+
+### The default branch is `host-c`
+
+Changed 2026-11-30, from `main`. The two branches share no history: `main`'s
+root is `7a9000c` ("Engine boots as a RakNet client…"), `host-c`'s is `60ec3da`
+("host-c: clean C11 host skeleton with hash-verified engine fetch"). At the
+switch `host-c` was 89 commits ahead of `main` and 28 behind it, and `main`
+carried no `.github` directory at all.
+
+That last fact is why the switch mattered: `workflow_dispatch` only appears for
+a workflow that Actions has indexed, which means one that exists on the default
+branch. While `main` was the default, **none** of the four workflows here could
+be dispatched manually — including `generate-c.yml`. After the flip all four
+are listed by `gh api repos/kingdudely/Weblox/actions/workflows`. `main` stays
+as the older Isolated Web App host; it is not built and nothing targets it.
+
+The name was deliberately not changed to `main`. Three workflows trigger on
+`push: branches: [host-c]` (`build-engine.yml:38`, `host-smoke.yml:15`,
+`host-smoke-macos.yml:22`), and renaming the branch would make those filters
+stop matching silently — with the filter fix impossible to land in the same
+push as the rename, since the filter change must already be in the branch being
+renamed.
 
 ## Known constraints
 

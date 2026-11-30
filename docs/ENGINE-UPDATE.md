@@ -120,8 +120,9 @@ tools/gen_engine.sh /tmp/WebClient.wasm
 Or run `build-engine.yml` with `generated-c.tar.zst` absent; its `generate_c`
 job does the same in CI and refuses to publish a bundle whose `WC.h` differs
 from `WC_H_SHA256` or whose compressed bytes differ from `GENERATED_C_SHA256`.
-(A standalone `generate-c.yml` dispatch only exists where Actions has indexed
-the file, which is the repository default branch, `main`.) The invocation is
+(A standalone `generate-c.yml` dispatch is available because the file is on the
+repository default branch, `host-c`; it was not dispatchable while `main` was
+the default.) The invocation is
 part of the CMake project (`--enable-threads --no-debug-names
 --module-name=WebClient --num-outputs=32`); no `--enable-exceptions`, because
 1.0.42 enables exception handling by default.

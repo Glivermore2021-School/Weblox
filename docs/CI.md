@@ -71,11 +71,13 @@ the job is a no-op. Otherwise it:
 4. packages, checks the compressed bundle against `GENERATED_C_SHA256`, and
    uploads `generated-c.tar.zst`.
 
-A standalone `workflow_dispatch` of this file only exists where Actions has
-indexed the workflow, which is the repository's default branch (`main` here,
-not `host-c`). Regenerate from `host-c` by deleting `generated-c.tar.zst` from
-the Release and running `build-engine.yml`; its `generate_c` job recreates it
-before the matrix starts.
+`workflow_dispatch` only appears for a workflow Actions has indexed, which means
+one that exists on the default branch. Since 2026-11-30 that is `host-c`, so a
+standalone dispatch of this file works. Before the flip it did not: the default
+was `main`, which has no `.github` directory at all. The other route still
+works — delete `generated-c.tar.zst` from the Release and run
+`build-engine.yml`, whose `generate_c` job recreates it before the matrix
+starts.
 
 The `WC.h` check is the gate: a generator, patch or pin mismatch changes the
 header, and the job fails instead of publishing a bundle that cannot link
