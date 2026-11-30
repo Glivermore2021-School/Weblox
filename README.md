@@ -174,7 +174,10 @@ incident (2026-11-02…05; `actions/runner#4833`, community #211885), and it hit
 arm64 and Intel labels alike. Splitting the leg into `host-smoke-macos.yml` did
 not prevent the red run, only relocated it, so the split was removed: a
 three-leg probe on 2026-11-30 23:09Z (run `46533923261`) acquired ubuntu,
-windows and macos runners within a second and passed. See
+windows and macos runners within a second and passed. The merged matrix then ran
+on the push of `a373789` itself (run `46539471592`): ubuntu **1 m 16 s**, macOS
+**1 m 47 s**, windows **3 m 45 s**, all green, 3 m 49 s wall clock; in that run
+macOS finished before Windows. See
 [`docs/CI.md`](docs/CI.md#macos-runner-acquisition).
 
 ### `1ef` changed one import signature

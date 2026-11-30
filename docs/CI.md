@@ -49,7 +49,14 @@ Linux (1 m 41 s) and Windows (3 m 57 s) had passed.
 That was a capacity outage, not a property of a shared matrix — splitting the
 leg into `host-smoke-macos.yml` moved the red run, it did not prevent it. A
 fresh three-leg probe on 2026-11-30 23:09Z (run `46533923261`) acquired all
-three runners within a second and passed, so the legs are one matrix again.
+three runners within a second and passed, so the legs are one matrix again. The
+merged matrix's first push run (`46539471592`, `a373789`, 2026-11-30 23:45:50Z)
+acquired all three immediately and finished in 3 m 49 s: ubuntu 1 m 16 s, macOS
+1 m 47 s (ahead of Windows), windows 3 m 45 s.
+
+The `test-macos-matrix` probe was a temporary branch workflow. Its file is on no
+branch now, but the Actions registration outlived the branch and still appears
+in the API; it is disabled (`disabled_manually`) and is not a live workflow.
 
 A macOS leg cancelled with an empty `runner_name` and zero steps is
 infrastructure: re-run it with `gh run rerun <run-id> --failed`. Do **not**
