@@ -1,0 +1,33 @@
+name: engine-release
+description: >-
+  Resolve the Release tag named by WASM_VERSION in deps/pins.env and create it
+  when absent.  One implementation for every workflow that publishes an engine
+  asset.
+
+outputs:
+  tag:
+    description: The Release tag, e.g. version-1ef59424f70d4932-RobloxWebClient.
+    value: ${{ steps.release.outputs.tag }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Release
+      id: release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        tag=$(grep '^WASM_VERSION=' deps/pins.env | cut -d= -f2)
+        case "$tag" in
+          version-*) ;;
+          *) tag="version-$tag-RobloxWebClient" ;;
+        esac
+        if ! gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          gh release create "$tag" --repo "${{ github.repository }}" \
+            --title "Engine $tag" \
+            --notes "Prebuilt wasm2c engine libraries for the C host." \
+            --target "${{ github.sha }}"
+        fi
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"

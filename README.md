@@ -49,8 +49,13 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `tools/gen_stubs.py` | generates no-op imports from `WC.h` |
 | `tools/make_overlay.py` | old-bundle atomic redirect + trap tracing; the new bundle needs no redirect |
 | `tools/patches/` | pinned wasm2c patches for `1ef` generation |
-| `.github/workflows/` | `build-engine.yml`, `host-smoke.yml`, `host-smoke-macos.yml` |
+| `tools/wasm2c/` | FetchContent project that builds the pinned, patched generator |
+| `tools/apply_patches.py` | idempotent `tools/patches/*.patch` application |
+| `tools/fsindex_to_meta.py` | converts the client index to the list `vfs.c` registers |
+| `data/` | `WebClient.fsindex.txt` and the generated `meta.json` asset list |
+| `.github/workflows/` | `build-engine.yml`, `generate-c.yml`, `host-smoke.yml`, `host-smoke-macos.yml` |
 | `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
+| `.github/actions/engine-release/` | the Release resolver both engine workflows share |
 
 ## Documentation
 
@@ -62,6 +67,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/CI.md`](docs/CI.md) | all three workflows in detail, dependency pinning |
 | [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md) | what is inside the wasm, the JS loader contract, the WebGPU discrepancy |
 | [`docs/ENGINE-UPDATE.md`](docs/ENGINE-UPDATE.md) | the per-client engine update runbook |
+| [`data/README.md`](data/README.md) | the client asset index and how to regenerate it |
 | [`docs/INEXPERIENCE.md`](docs/INEXPERIENCE.md) | `InExperience.rbxm` contents, bytecode layout, signatures |
 | [`docs/ENGINE-ARTIFACTS.md`](docs/ENGINE-ARTIFACTS.md) | static-only decision, CI matrix, cross-platform gaps |
 | [`docs/REFERENCE-BUILDS.md`](docs/REFERENCE-BUILDS.md) | builder history and its non-obvious decisions |
@@ -173,14 +179,81 @@ now matches, and `docs/ENGINE-UPDATE.md` has the check as a checklist item.
 
 ### Engine generation is measured
 
-WABT 1.0.42 plus `tools/patches/0001..0003` generated the `1ef` bundle in
-**93 s**: 32 `WC_*.c`, ~2.3 GB; `WC.h` 288,369 B; `WC-impl.h` 8,596,155 B. It
+WABT 1.0.42 plus `tools/patches/0001..0003` generated the published `1ef`
+bundle in **93 s** on the build machine: 32 `WC_*.c`, ~2.3 GB; `WC.h` 288,369 B; `WC-impl.h` 8,596,155 B. It
 has **342 imports, 336 declared, 0 missing**, and `WC_16.c` (52 MB) compiles
 with clang in **18 s, 0 errors**. The pinned O3 archives are now the `1ef`
 bundle: linux 96,054,944 B, macos 146,919,770 B, windows 101,579,008 B, and the
 linux archive's `include/WC.h` hashes to the pinned `d44188d6…`. That header
 check is what proves an archive is the `1ef` build and not a stale upload. See
 `docs/ENGINE-PRIOR-ART.md`.
+
+### The asset list is `WebClient.fsindex.txt`, not `data/meta.json`
+
+The `1ef` deployment serves **no** `data/meta.json` (403 at the CDN root and
+under `data/`). The page loads this instead:
+
+```
+https://setup.rbxcdn.com/webclient/version-1ef59424f70d4932-RobloxWebClient/WebClient.fsindex.txt
+```
+
+HTTP **200**, **56,239 B**, SHA-256
+`8c3b185cddafd21d556105829aac1b04eef1d68ca09172bf5c599293fe14ab93`, header
+`rbxfsindex 1`; `WasmPlayer.js` hands it to `rbx_fs_load_index`.
+
+It is a prefix-compressed list, so the host converts it to the flat
+`[{"path","size"}]` array `vfs.c` registers
+(`tools/fsindex_to_meta.py`). Measured: **2,913 assets, 129,098,078 B total**,
+against 2,869 entries in the stale `v3-wasm2c/data/meta.json`. Only **6 sizes
+changed**, but one was fatal:
+`/ExtraContent/models/InExperience/InExperience.rbxm` was **14,812,602** and
+`1ef` serves **15,401,092** — exactly the `want=14812602` in
+`No verified patch could be loaded`. The stale duplicate `/models/...` paths
+are gone from the index, and `vfs.c` now preloads the `/ExtraContent/...`
+paths.
+
+With the regenerated list the host boots: `[vfs] meta=data/meta.json`,
+`[vfs] registered 2913 asset paths`, `bootstrap ok`, `[prep] failures=0`, and a
+4,000 ms run reaches `stage:UGCGame` and `LIFECYCLE ugcGameLuaWillStart`
+(49,959 turns).
+
+### The generator is built from the pinned WABT tarball
+
+`tools/wasm2c/` is a separate CMake project. FetchContent downloads the
+**WABT 1.0.42 release tarball** (`wabt-1.0.42.tar.xz`, 7,568,944 B, SHA-256
+`a76cda3c…` — already the `deps/wabt/` pin; GitHub's codeload tag archive is a
+different file and hash), applies `tools/patches/*.patch` through
+`PATCH_COMMAND`, and builds only the `wasm2c` target.
+
+Measured on this Linux x86-64 machine: generator build **39 s**, translation
+**47 s**, 32 TUs, ~2.3 GB, and the generated `WC.h` hashes to
+`d44188d60b9ecf829fbf96209e7b40f47fd48de449ea5c75e97f3d04210b9f80` —
+**byte-identical to the pinned header**. That equality is the proof that the
+FetchContent path and the published bundle come from the same generator
+invocation.
+
+`generate-c.yml` repeats it in CI when `generated-c.tar.zst` is missing. It
+runs the same `tools/gen_engine.sh`, then fails unless `WC.h` matches
+`WC_H_SHA256` **and** the compressed bundle matches `GENERATED_C_SHA256`.
+`build-engine.yml` calls it as a `needs:` job; the unpinned
+`ci-local-wasm2c-generated` fallback is gone. The per-TU compile timings are
+uploaded as `timings-<platform>` so the next client bump can answer "which TU
+is the floor" without a second 4 h run.
+
+### Upstream
+
+The wait/notify change is a draft PR:
+[WebAssembly/wabt#2925](https://github.com/WebAssembly/wabt/pull/2925). It
+ports the emit code and declarations to WABT `main`, documents the embedder
+contract in `wasm2c/README.md`, and carries the shared-memory `_default32`
+suffix fix there. Verified on the port: the same module translates with 2
+`wasm_rt_atomic_wait32` and 3 `wasm_rt_atomic_notify` call sites, and the
+generated `WC.h` is still `d44188d6…`.
+
+The shared-memory SIMD patch (`0002`) is **not** upstreamed: `main` rewrote
+the SIMD template and it needs a separate port. On `main` today, shared-memory
+SIMD generates `v128_load_shared` / `v128_store_shared` calls that its template
+does not define.
 
 ### Engine size and symbol surface
 
@@ -195,7 +268,7 @@ check is what proves an archive is the `1ef` build and not a stale upload. See
 
 ### The old bundle omitted WebGPU; the new generation does not
 
-Measured on the pinned old `f807` build:
+Measured on the retired `f807` build:
 
 - `WebClient.wasm`: 342 import entries — 336 from `env` (335 functions +
   memory) and 6 from `wasi_snapshot_preview1`. Of the env functions, **59 are
@@ -214,17 +287,19 @@ Measured on the pinned old `f807` build:
   `js_web_client_wasm_cache_state`.
 
 So the client is built with both renderers and selects at runtime
-(`preinitializedWebGPUDevice`), but the old `f807` bundle has the whole WebGPU
-surface stripped and predates two client hooks. `src/webgpu.c` is a complete
-Dawn facade with no caller until that bundle is replaced.
+(`preinitializedWebGPUDevice`). The retired `f807` bundle had the whole WebGPU
+surface stripped and predated two client hooks; the pinned `1ef` bundle does
+not. `src/webgpu.c` is a complete Dawn facade with a real import surface behind
+it.
 
 The new `1ef` generation does not have that gap. WABT 1.0.42 plus
 `tools/patches/0001..0003` produced a `WC.h` with **336 declared imports and 0
 missing**; generation took 93 s and `WC_16.c` (52 MB) compiles in 18 s with 0
-errors. See `docs/ENGINE-PRIOR-ART.md`. The O3 archives are still the old
-`f807` bundle, so the shipped engine remains GL-only until they are rebuilt and
-re-pinned. Do not say "the engine imports no WebGPU": that was true only of the
-old generated C.
+errors. See `docs/ENGINE-PRIOR-ART.md`. The pinned O3 archives are the `1ef`
+build: the linux archive's `include/WC.h` hashes to `d44188d6…`, the same
+header the host compiles against, so the shipped engine has the full
+336-import surface. Do not say "the engine imports no WebGPU": that was true
+only of the retired `f807` shared bundle.
 
 ### Version resolution
 
@@ -260,11 +335,11 @@ raw UDP sockets in `webtransport.c` (ngtcp2 takes I/O callbacks, not sockets).
   implement the `rbx_wasm_rna_*` WebTransport imports. QUIC is therefore a
   required dependency, and `ngtcp2` + `nghttp3` is curl's only non-experimental
   HTTP/3 stack.
-- **The wasm supports GL and WebGPU; the generated C is GL-only.** The pinned
-  wasm imports 59 GPU symbols and the loader provides them, but every shipped
-  `WC.h` omits the whole GPU surface. `webgpu.c` is a complete Dawn facade with
-  no caller until the C is regenerated. See the finding below and
-  `docs/ENGINE-SOURCE.md`. SDL3 is required, Dawn is optional
+- **The wasm supports GL and WebGPU; the generated C does too.** The wasm
+  imports 59 GPU symbols and the loader provides them. The `1ef` `WC.h` declares
+  all of them; the retired `f807` bundle was the one that omitted the GPU
+  surface. `webgpu.c` is the Dawn facade for those imports. See the finding
+  below and `docs/ENGINE-SOURCE.md`. SDL3 is required, Dawn is optional
   (`-DWEBLOX_DAWN_LIBRARY`).
 - Chromium does **not** use Cloudflare's `quiche` (Rust); it uses Google's
   **QUICHE** (C++, little-endian only). Not a fit for a C11 host.
@@ -284,12 +359,12 @@ there (403).
   C11 `timespec_get(&ts, TIME_UTC)`. `src/opfs.c` used `_mkdir` without
   `<direct.h>` (run 46328475841) — include added. Both are the same class:
   POSIX-only names reached through an unguarded path.
-- **Generator provenance is pinned; the old bundle is not.** `deps/wabt/` is
-  1.0.42. The new `1ef` generation uses WABT 1.0.42 plus
-  `tools/patches/0001..0003`; it measures 342 imports, 336 declared, 0 missing.
-  The pinned O3 archives and `WC.h` still come from the old `f807` bundle, whose
-  exact generator is unknown. Do not mix the new `WC.h` with the old archive;
-  publish and re-pin the new bundle together.
+- **Generator provenance is pinned.** `deps/wabt/` is 1.0.42, and the generator
+  is built from the same release tarball (`WABT_VERSION` +
+  `WABT_SOURCE_SHA256`) with `tools/patches/0001..0003`; it measures 342
+  imports, 336 declared, 0 missing. The pinned O3 archives and `WC.h` are the
+  `1ef` output: the archive's `include/WC.h` hashes to `WC_H_SHA256`. Only the
+  retired `f807` shared bundle's generator is unknown.
 - **Windows engine-constant lookup was broken by the static switch (fixed).**
   `dll_constant()` in `src/main.c` called `GetModuleHandleA(
   "engine-windows-x64.dll")`, but a static build has no DLL, so every Windows

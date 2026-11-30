@@ -1,7 +1,8 @@
 # CI
 
-Three GitHub Actions workflows cover the clean C host. All use only stock
-CMake (3.20+), Python 3, `zstd` and a C11 compiler.
+Four GitHub Actions workflows cover the clean C host. All use only stock
+CMake (3.20+), Python 3, `zstd` and a C11 compiler; `generate-c.yml` also needs
+a C++17 compiler because WABT is C++.
 
 ## `host-smoke.yml`
 
@@ -55,6 +56,31 @@ this leg back into `host-smoke.yml`, and do **not** silence it with
 `continue-on-error` — the platform is supported, its queue just is not a code
 signal.
 
+## `generate-c.yml`
+
+Reusable (`workflow_call`) and manual (`workflow_dispatch`). It checks whether
+`generated-c.tar.zst` exists on the Release named by `WASM_VERSION`; if it does,
+the job is a no-op. Otherwise it:
+
+1. downloads `WebClient.wasm` from the CDN and verifies `WASM_SHA256`;
+2. runs `tools/gen_engine.sh`, the same one command a maintainer runs. It
+   configures `tools/wasm2c/CMakeLists.txt`, whose FetchContent verifies
+   `WABT_SOURCE_SHA256` and applies `tools/patches/*.patch`;
+3. translates it, then **fails unless the generated `WC.h` hashes to
+   `WC_H_SHA256`** and exactly 32 translation units were produced;
+4. packages, checks the compressed bundle against `GENERATED_C_SHA256`, and
+   uploads `generated-c.tar.zst`.
+
+The `WC.h` check is the gate: a generator, patch or pin mismatch changes the
+header, and the job fails instead of publishing a bundle that cannot link
+against the pinned header. The bundle check is a second, narrower gate: the
+compressed hash is what CMake verifies for `WEBLOX_ENGINE_MODE=source`, so a
+changed zstd build fails here with the new hash named instead of breaking every
+consumer later. `force` regenerates an existing asset. `tools/gen_engine.sh`
+prints configure, generator-build and translation times separately, so a
+runner run records all three. Measured on a Linux x86-64 dev machine: 39 s to
+build the generator, 47 s to translate, 32 TUs, ~2.3 GB.
+
 ## `build-engine.yml`
 
 Manual (`workflow_dispatch`) builder for the prebuilt engine bundles. Inputs:
@@ -63,15 +89,29 @@ Manual (`workflow_dispatch`) builder for the prebuilt engine bundles. Inputs:
   `O3` for a release asset).
 - `force` — overwrite assets that already exist on the Release (default false).
 
-The same three-platform matrix fetches the pinned `generated-c.tar.zst`
-(falling back to the `ci-local-wasm2c-generated` Release), compiles the
-generated `WC_*.c` together with the vendored WABT runtime and pinned SIMDE
-headers in parallel, then archives them into `engine-<platform>-static-<opt>.tar.zst`.
-The opt level is part of the name so a rebuild cannot silently replace a pinned
-asset. The bundle is uploaded to the Release named by `WASM_VERSION` with three
-retries and an idempotent skip when the asset already exists (unless `force` is
-set). A concurrency group prevents two runs from racing on the Release asset
-endpoints.
+A `generate_c` job calls `generate-c.yml` first (`needs:`), so a missing
+`generated-c.tar.zst` is generated and verified before the matrix starts. There
+is no separate `prepare` job: each job resolves the Release through the shared
+`.github/actions/engine-release` action, so the tag logic exists once and a
+missing Release is created idempotently. The three-platform matrix then
+downloads the asset, verifies its compressed hash and **re-checks the extracted
+`WC.h` against `WC_H_SHA256`**; there is no unpinned `ci-local-wasm2c-generated`
+fallback any more. It compiles the generated `WC_*.c` together with the
+vendored WABT runtime and pinned SIMDE headers in parallel, then archives them
+into `engine-<platform>-static-<opt>.tar.zst`. The opt level is part of the name
+so a rebuild cannot silently replace a pinned asset. The bundle is uploaded to
+the Release named by `WASM_VERSION` with three retries and an idempotent skip
+when the asset already exists (unless `force` is set). A concurrency group
+prevents two runs from racing on the Release asset endpoints.
+
+Each compile is timed individually. The step prints the ten slowest translation
+units and the total CPU-seconds, and uploads the full list as
+`timings-<platform>` (retained with the run even when the build fails). A bare
+`wait` returns success when a parallel child fails, so the loop waits on every
+pid explicitly and the job fails on the first bad TU instead of archiving an
+incomplete object set. The archive step checks that `rt-wasm-rt-impl.o` is in
+the library, because the host links the archive only and the runtime has no
+other carrier.
 
 If `force` is used, the new archive bytes change: update the corresponding
 `ENGINE_*_SHA256` value in `deps/pins.env` in the same commit, otherwise host
@@ -82,7 +122,7 @@ downloads will fail hash verification.
 `deps/pins.env` is the single source of truth for every download. CMake reads
 `WASM_VERSION`, `ENGINE_LINUX_STATIC_SHA256`, `ENGINE_MACOS_STATIC_SHA256`,
 `ENGINE_WINDOWS_STATIC_SHA256`, `WC_H_SHA256`, `GENERATED_C_SHA256`,
-`SIMDE_SHA256` and `WABT_SOURCE_SHA256`, `CURL_SHA256`, `SDL3_SHA256`,
+`SIMDE_SHA256`, `WABT_VERSION` and `WABT_SOURCE_SHA256`, `CURL_SHA256`, `SDL3_SHA256`,
 `YYJSON_SHA256` and `MINICORO_SHA256`, plus the new
 `DAWN_VERSION`/`DAWN_SHA256`,
 `NGTCP2_VERSION`/`NGTCP2_SHA256`, `NGHTTP3_VERSION`/`NGHTTP3_SHA256` and

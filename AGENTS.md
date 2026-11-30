@@ -32,7 +32,9 @@ count next to it. A limit is only a limit once a build actually hit it.
 | Topic | File |
 | --- | --- |
 | Host structure, guest boundary, fibers, optional backends | `docs/ARCHITECTURE.md` |
-| Engine pins, build, symbol limits, update procedure | `docs/ENGINE.md` |
+| Engine pins, build, symbol limits | `docs/ENGINE.md` |
+| **Per-client update procedure — read before an engine bump** | `docs/ENGINE-UPDATE.md` |
+| What is inside the wasm and the JS loader contract | `docs/ENGINE-SOURCE.md` |
 | Workflows and dependency pinning | `docs/CI.md` |
 
 ## Hard constraints
@@ -48,5 +50,9 @@ count next to it. A limit is only a limit once a build actually hit it.
   scrape `play.roblox.com`. See `docs/ENGINE.md`.
 - **Do not commit secrets, session cookies or captured traffic.** The
   authenticated cookie used for manual inspection lives outside the repo.
-- **Keep `source` mode working.** It is the only engine path on Windows today
-  and the validation gate for every generated-C change.
+- **Keep `source` mode working.** It is the validation gate for every
+  generated-C change and for the VFS overlay. Windows uses the static archive
+  now; source is no longer the only Windows path.
+- **Read `WebClient.js` before changing an import.** It builds the
+  `importObject` and is the only description of a hook that cannot drift from
+  the client.

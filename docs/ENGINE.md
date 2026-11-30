@@ -64,10 +64,21 @@ because unoptimised generated C plus whole-archive is ~1.1 GB of object code.
 
 ## How it is built
 
-The workflow does **not** run `wasm2c`. It downloads the pinned
-`generated-c.tar.zst`, verifies it, and compiles it — generation happens once
-and is cached as an asset, not repeated per platform. The generator invocation
-is therefore a manual step in [`ENGINE-UPDATE.md`](ENGINE-UPDATE.md).
+Generation runs once per client version and is cached as a Release asset, not
+repeated per platform. `generate-c.yml` builds the generator from
+`tools/wasm2c/CMakeLists.txt`: FetchContent downloads the pinned **WABT release
+tarball** (`WABT_VERSION` + `WABT_SOURCE_SHA256`, the same 1.0.42 tarball as
+`deps/wabt/`), `PATCH_COMMAND` applies `tools/patches/*.patch`, and only
+`wasm2c` is built. It then translates `WebClient.wasm` and checks the generated
+`WC.h` against `WC_H_SHA256`. If the asset already exists the job is a no-op;
+`build-engine.yml` calls it as `needs:` before the matrix. Locally,
+`tools/gen_engine.sh <WebClient.wasm>` is the same path.
+
+Measured on a Linux x86-64 dev machine: generator build **39 s**, translation
+**47 s**, 32 TUs, ~2.3 GB, and the generated `WC.h` is byte-identical to the
+pin (`d44188d6…`). The 93 s generation figure elsewhere in these docs is from
+the slower machine that produced the published bundle; the invocation is the
+same.
 
 Per translation unit:
 
@@ -213,12 +224,14 @@ The short version:
 
 ## Resolved questions
 
-- **Generator.** The old `f807` bundle's generator is unknown; the new `1ef`
-  bundle is WABT **1.0.42** plus `tools/patches/0001..0003`, the same 1.0.42
-  version vendored in `deps/wabt/`. Do not mix generator and runtime versions.
+- **Generator.** The retired `f807` shared bundle's generator is unknown. The
+  `1ef` bundle is WABT **1.0.42** plus `tools/patches/0001..0003`, built by
+  FetchContent from the same 1.0.42 release tarball vendored in `deps/wabt/`.
+  Do not mix generator and runtime versions.
 - **Imports.** The old `f807` `WC.h` misses 63 imports. The new `1ef` `WC.h`
   declares **336 of 342** and has **0 missing**, including the 61-import WebGPU
-  surface and the two web-client hooks. The O3 archives are still the old
-  bundle; publish the new one and rebuild before claiming WebGPU. See
+  surface and the two web-client hooks. The pinned O3 archives are the `1ef`
+  build — the linux archive's `include/WC.h` hashes to `d44188d6…` — so the
+  shipped engine has that surface. See
   [`ENGINE-SOURCE.md`](ENGINE-SOURCE.md) and
   [`ENGINE-PRIOR-ART.md`](ENGINE-PRIOR-ART.md).

@@ -31,7 +31,14 @@ on:
   # branch cannot see it.  Editing this file on host-c triggers a forced build.
   push:
     branches: [host-c]
-    paths: ['.github/workflows/build-engine.yml']
+    paths:
+      - '.github/workflows/build-engine.yml'
+      - '.github/workflows/generate-c.yml'
+      - '.github/actions/engine-release/**'
+      - 'tools/wasm2c/**'
+      - 'tools/patches/*.patch'
+      - 'tools/apply_patches.py'
+      - 'tools/gen_engine.sh'
 
 permissions:
   contents: write
@@ -42,34 +49,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.release.outputs.tag }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Resolve Release
-        id: release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tag=$(grep '^WASM_VERSION=' deps/pins.env | cut -d= -f2)
-          case "$tag" in
-            version-*) ;;
-            *) tag="version-$tag-RobloxWebClient" ;;
-          esac
-          if ! gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "${{ github.repository }}" \
-              --title "Engine $tag" \
-              --notes "Prebuilt wasm2c engine libraries for the C host." \
-              --target "${{ github.sha }}"
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  # Generate the C only when the pinned asset is missing.  A stale or missing
+  # bundle is no longer patched over with an unpinned fallback: the generator
+  # is pinned to the same WABT tarball as deps/wabt/ and its WC.h is checked
+  # against WC_H_SHA256 before the build sees it.
+  generate_c:
+    uses: ./.github/workflows/generate-c.yml
 
   build:
-    needs: prepare
+    needs: generate_c
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     strategy:
@@ -87,6 +75,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+
+      - id: release
+        uses: ./.github/actions/engine-release
 
       - name: Toolchain
         run: |
@@ -132,12 +123,14 @@ jobs:
               -o "$PWD/build-ci/generated-c.tar"
             tar -xf "$PWD/build-ci/generated-c.tar" -C "$gen"
           else
-            echo "pinned generated-c bundle unavailable; using ci-local-wasm2c-generated" >&2
-            gh release download ci-local-wasm2c-generated \
-              --repo "${{ github.repository }}" --dir "$gen" \
-              --pattern 'WC*.c' --pattern 'WC.h' --pattern 'WC-impl.h'
+            echo "generated-c.tar.zst is missing after generate-c; refusing the unpinned ci-local fallback" >&2
+            exit 1
           fi
           [ -f "$gen/WC.h" ] || { echo "WC.h missing from generated sources" >&2; exit 1; }
+          want=$(grep '^WC_H_SHA256=' deps/pins.env | cut -d= -f2)
+          got=$(verify "$gen/WC.h")
+          [ "$got" = "$want" ] || { echo "extracted WC.h does not match WC_H_SHA256" >&2; exit 1; }
+          echo "WC.h matches WC_H_SHA256: $got"
           echo "generated translation units: $(find "$gen" -maxdepth 1 -name 'WC_*.c' | wc -l)"
 
       - name: Compile engine objects
@@ -215,8 +208,13 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ] && [ "$jobs" -gt 3 ]; then jobs=3; fi
           echo "compiling with $jobs parallel jobs"
 
+          # Per-TU timing answers "which translation unit is the floor" after a
+          # client update; the run summary alone cannot.  A bare `wait` returns
+          # 0 even when a child failed, so every pid is waited on explicitly.
+          timings="$root/build-ci/timings.txt"
+          : > "$timings"
           compile_failed=0
-          running=0
+          pids=()
           # The host links the archive only, so it must carry the WABT runtime.
           for f in "$gen"/WC_*.c "$root"/deps/wabt/wasm-rt-*.c; do
             [ -f "$f" ] || continue
@@ -224,17 +222,38 @@ jobs:
               */wasm-rt-*) out="$obj/rt-$(basename "$f" .c).o" ;;
               *)           out="$obj/$(basename "$f" .c).o" ;;
             esac
-            "$cc" $flags -c "$f" -o "$out" &
-            running=$((running + 1))
-            if [ "$running" -ge "$jobs" ]; then
-              wait || compile_failed=1
-              running=0
+            (
+              start=$SECONDS
+              if "$cc" $flags -c "$f" -o "$out"; then
+                echo "$((SECONDS - start)) $(basename "$f")" >> "$timings"
+              else
+                echo "$((SECONDS - start)) $(basename "$f") FAILED" >> "$timings"
+                exit 1
+              fi
+            ) &
+            pids+=("$!")
+            if [ "${#pids[@]}" -ge "$jobs" ]; then
+              wait "${pids[0]}" || compile_failed=1
+              pids=("${pids[@]:1}")
             fi
           done
-          if [ "$running" -gt 0 ]; then wait || compile_failed=1; fi
+          for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || compile_failed=1; done
+          [ -s "$timings" ] \
+            || { echo "no translation unit was compiled" >&2; exit 1; }
+          echo "per-TU compile seconds (slowest first):"
+          sort -nr "$timings" | head -10
+          echo "CPU-seconds in compile: $(awk '{s += $1} END {print s + 0}' "$timings")"
           [ "$compile_failed" -eq 0 ] \
             || { echo "a translation unit failed to compile" >&2; exit 1; }
           echo "compiled $(ls "$obj"/*.o | wc -l) objects"
+
+      - name: Upload compile timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timings-${{ matrix.platform }}
+          path: build-ci/timings.txt
+          if-no-files-found: ignore
 
       - name: Archive
         env:
@@ -252,6 +271,9 @@ jobs:
             *) echo "unsupported platform: $PLATFORM" >&2; exit 1 ;;
           esac
           "$ar_tool" rcs "$lib" "$obj"/*.o
+          # The static archive is the only carrier of the WABT runtime.
+          "$ar_tool" t "$lib" | grep -qx 'rt-wasm-rt-impl.o' \
+            || { echo "archive is missing the WABT runtime" >&2; exit 1; }
           cp "$root/build-ci/generated/WC.h" "$out/WC.h"
           echo "archived $(ls "$obj"/*.o | wc -l) objects"
           ls -l "$lib" "$out/WC.h"
@@ -284,7 +306,7 @@ jobs:
       - name: Publish asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.prepare.outputs.tag }}
+          TAG: ${{ steps.release.outputs.tag }}
           PLATFORM: ${{ matrix.platform }}
           OPT: ${{ inputs.opt || 'O0' }}
           DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}

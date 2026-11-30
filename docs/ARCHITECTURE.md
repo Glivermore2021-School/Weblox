@@ -35,8 +35,12 @@ indices anywhere** in the host — imports are bound by name, from `WC.h`.
 
 ## The import surface
 
-`WC.h` declares every host import (317 of them for this build: `w2c_env_*` and
-`g_mem`). The host satisfies them in three tiers:
+The pinned `1ef` `WC.h` declares **336** `w2c_env_*` names and resolves all
+**342** wasm imports (**0 missing**). The retired `f807` header declared 273
+unique `w2c_env_*` names, 63 short — the 61-import WebGPU surface plus two
+web-client hooks. That omission was a generated-C provenance issue, not a
+different client build; see `docs/ENGINE-SOURCE.md`. The host satisfies the
+declared imports in three tiers:
 
 1. **Implemented for real** — listed in `tools/implemented.txt`, plus groups
    appended by CMake when a feature is compiled in (OPFS, HTTP, fibers).
@@ -57,10 +61,10 @@ browser normally provides. Here it is emulated:
 - `fibers.c` — stackful coroutines via minicoro. Each fiber saves and restores
   WABT's trap, unwind and exception state, so a trap inside a fiber does not
   corrupt the caller.
-- `atomics.c` / `futex.c` — wait/notify on SDL3 atomics. The generated C ships
-  no-op stubs for these; `tools/make_overlay.py` redirects them to real
-  implementations through a clang VFS overlay, because the published header is
-  never edited.
+- `atomics.c` / `futex.c` — wait/notify on SDL3 atomics. The old `f807`
+  generated C ships no-op stubs; `tools/make_overlay.py` redirects them through
+  a clang VFS overlay. The new `1ef` header declares the functions and
+  `atomics.c` implements them directly, so the new bundle needs no redirect.
 - `thread.c` — `pthread_create` for the engine's worker threads, each with its
   own instance, memory view and mailbox.
 - `mailbox.c` / `deferred.c` — the postMessage pump and the deferred-callback
@@ -100,10 +104,12 @@ is why QUIC is a hard dependency here, not an optional backend: `ngtcp2` +
 `nghttp3` are the only non-experimental HTTP/3 stack in curl, and curl is
 already linked for assets.
 
-**Rendering: both.** GL ES (`gl.c`, through SDL3) and WebGPU (`webgpu.c`,
-through Dawn) are both supported, and both are required for a full build. The
-build-time `WEBLOX_HAVE_*` switches exist so a broken dependency can be
-bisected out during development — they do not describe a usable client.
+**Rendering: GL ES and WebGPU, both in the pinned engine.** The wasm imports 59
+GPU hooks and `WebClient.js` provides them. The `1ef` `WC.h` declares all of
+them, and the shipped static archives are the `1ef` build (each archive's
+`include/WC.h` hashes to `WC_H_SHA256`), so `webgpu.c` is reachable. The
+retired `f807` bundle was the artifact that omitted the GPU surface; do not
+describe it as a property of the current engine. See `docs/ENGINE-SOURCE.md`.
 
 ## Optional backends
 

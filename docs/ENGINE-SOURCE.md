@@ -85,6 +85,12 @@ that are served from the same object. The JS does not provide extra GPU hooks:
 a `grep` over the whole file reports ~90 `wgpu`-looking names because it also
 counts wasm exports and internal helpers. Count the object keys, not the file.
 
+The page also fetches `WebClient.fsindex.txt` from the same base URL (HTTP
+**200**, **56,239 B**, SHA-256 `8c3b185c…`, header `rbxfsindex 1`) and passes
+it to `rbx_fs_load_index`. That file, not `data/meta.json` (403 on this
+deployment), is the asset list; `tools/fsindex_to_meta.py` converts its
+prefix-compressed records for the host (2,913 assets).
+
 **Read `WebClient.js` whenever you need to know what an import should do** —
 return shape, ownership, thread, async behaviour. It is the loader the browser
 runs, so it is the only description that cannot drift from the client.
@@ -95,7 +101,7 @@ The loader contains `preinitializedWebGPUDevice`, `navigator.gpu`,
 `canvas.getContext("webgpu")` in `presentBrowserFrame`, and all 59 GPU hooks.
 The client is built with both GL and WebGPU and selects at runtime.
 
-The old pinned `f807` `WC.h` has **0** GPU names and 273 unique `w2c_env_*` function
+The retired `f807` `WC.h` has **0** GPU names and 273 unique `w2c_env_*` function
 names (`memory` excluded; one name, `instance`, is not a wasm import). Diffing
 the wasm's 335 env functions against them, 272 match after undoing wasm2c's
 `0x5F` mangling. **63 are missing:**
@@ -114,8 +120,9 @@ The `1ef` generation resolves this: WABT 1.0.42 plus
 `tools/patches/0001..0003` emits a `WC.h` with 336 declared imports and 0
 missing, including the 61-import WebGPU surface and the two client hooks. The
 old bundle's omission was a pipeline/generator artefact, not a wasm2c
-limitation. The O3 archives are still the old `f807` bundle; the new one has
-not been published. See `ENGINE-PRIOR-ART.md` and `ENGINE-UPDATE.md`.
+limitation. The pinned O3 archives are the `1ef` build — the linux archive's
+`include/WC.h` hashes to `d44188d6…` — so the shipped engine has that surface.
+See `ENGINE-PRIOR-ART.md` and `ENGINE-UPDATE.md`.
 
 ## 4. Does the wasm contain a Luau compiler?
 
@@ -161,9 +168,13 @@ Provenance:
   `WC-impl.h` 8,596,155 B, 342 imports / 336 declared / 0 missing;
 - `WC_16.c` (52 MB) compiles with clang in 18 s, 0 errors.
 
-The new bundle has not been published and the O3 archives have not been
-rebuilt. Do not mix the new `WC.h` with the old archive. The update runbook
-records the generator, patch hashes and command in `meta.json`.
+The pinned bundles are the `1ef` output, and the generator that produced them is
+reproducible: `tools/wasm2c/CMakeLists.txt` fetches the pinned WABT 1.0.42
+release tarball, applies `tools/patches/*.patch`, and `generate-c.yml` refuses
+to publish a bundle whose `WC.h` differs from `WC_H_SHA256`. Do not confuse
+`data/meta.json` (the client asset index) with the engine release `meta.json`
+described in `RELEASE.md`; they are unrelated files with the same name. The
+update runbook records the generator, patch hashes and command.
 
 ## 6. Updating to a new client build
 

@@ -1,0 +1,148 @@
+name: generate-c
+
+# Reusable generator job.
+#
+# Builds wasm2c from the pinned WABT release tarball with tools/patches
+# applied, translates the pinned WebClient.wasm, verifies that WC.h matches
+# WC_H_SHA256, and publishes generated-c.tar.zst when it is absent.
+#
+# Verification is the point: if the generator, the patches and the pins
+# disagree, WC.h changes and this job fails instead of publishing a bundle
+# that cannot link against the pinned header.
+
+on:
+  workflow_call:
+    inputs:
+      force:
+        description: 'Regenerate even when the asset already exists'
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      generated:
+        description: "'true' when this run produced the asset"
+        value: ${{ jobs.generate.outputs.generated }}
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Regenerate even when the asset already exists'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      generated: ${{ steps.check.outputs.generated }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: release
+        uses: ./.github/actions/engine-release
+
+      - name: Check for the pinned bundle
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$FORCE" != true ] && gh release view "$TAG" \
+               --repo "${{ github.repository }}" --json assets \
+               --jq '.assets[].name' | grep -qx 'generated-c.tar.zst'; then
+            echo "generated-c.tar.zst is already published; nothing to do"
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download and verify the wasm
+        if: steps.check.outputs.generated == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          want=$(grep '^WASM_SHA256=' deps/pins.env | cut -d= -f2)
+          url="https://setup.rbxcdn.com/webclient/$TAG/WebClient.wasm"
+          curl -fsSL --retry 5 --retry-all-errors -o WebClient.wasm "$url"
+          got=$(sha256sum WebClient.wasm | cut -d' ' -f1)
+          [ "$got" = "$want" ] || {
+            echo "WebClient.wasm hash mismatch: want $want got $got" >&2
+            exit 1
+          }
+          echo "wasm: $(stat -c %s WebClient.wasm) bytes, sha256 $got"
+
+      - name: Build wasm2c and generate
+        if: steps.check.outputs.generated == 'true'
+        run: |
+          set -euo pipefail
+          # One command, one code path: the same script a maintainer runs.
+          # FetchContent verifies WABT_SOURCE_SHA256 and applies tools/patches.
+          tools/gen_engine.sh "$PWD/WebClient.wasm"
+
+          gen=build-wasm2c/generated
+          [ -f "$gen/WC.h" ] || { echo "WC.h was not generated" >&2; exit 1; }
+          tus=$(find "$gen" -maxdepth 1 -name 'WC_*.c' | wc -l)
+          [ "$tus" -eq 32 ] || {
+            echo "--num-outputs=32 produced $tus translation units" >&2
+            exit 1
+          }
+          want=$(grep '^WC_H_SHA256=' deps/pins.env | cut -d= -f2)
+          got=$(sha256sum "$gen/WC.h" | cut -d' ' -f1)
+          if [ "$got" != "$want" ]; then
+            echo "WC.h mismatch: generator and pins are inconsistent" >&2
+            echo "  want $want" >&2
+            echo "  got  $got" >&2
+            exit 1
+          fi
+          echo "WC.h matches the pin: $got"
+
+      - name: Package
+        if: steps.check.outputs.generated == 'true'
+        run: |
+          set -euo pipefail
+          start=$SECONDS
+          tar -C build-wasm2c/generated -cf - . | zstd -T0 -19 -q > generated-c.tar.zst
+          echo "packaging: $((SECONDS - start)) s"
+          ls -l generated-c.tar.zst
+          echo "sha256 $(sha256sum generated-c.tar.zst | cut -d' ' -f1)"
+
+      - name: Verify the bundle pin
+        if: steps.check.outputs.generated == 'true'
+        run: |
+          set -euo pipefail
+          want=$(grep '^GENERATED_C_SHA256=' deps/pins.env | cut -d= -f2)
+          got=$(sha256sum generated-c.tar.zst | cut -d' ' -f1)
+          if [ "$got" != "$want" ]; then
+            echo "generated-c.tar.zst does not match GENERATED_C_SHA256" >&2
+            echo "  want $want" >&2
+            echo "  got  $got" >&2
+            echo "WC.h already passed its own gate, so the generated code is the" >&2
+            echo "pinned code.  A different compressed hash means the zstd build" >&2
+            echo "changed; record the hash above in deps/pins.env in the same commit." >&2
+            exit 1
+          fi
+          echo "generated-c.tar.zst matches GENERATED_C_SHA256"
+
+      - name: Publish
+        if: steps.check.outputs.generated == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" generated-c.tar.zst \
+                 --repo "${{ github.repository }}" --clobber; then
+              exit 0
+            fi
+            echo "upload failed (attempt $attempt); retrying in 5s" >&2
+            sleep 5
+          done
+          exit 1
