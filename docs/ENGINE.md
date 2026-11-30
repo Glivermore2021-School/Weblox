@@ -162,8 +162,14 @@ The host objects link before the archive, which puts `_main` early and makes the
 370 MB jump a *forward* branch — the case the budget exists for.
 
 A macOS link attempt is cheap: the leg downloads the pinned archive and links,
-so job 1,419,622,611,167 took **2 m 19 s** end to end. The 4 h figure above is
-the engine compile, not the link.
+so job 1,419,622,611,167 took **2 m 19 s**. The 4 h figure above is the engine
+compile, not the link.
+
+The wait is the cost. That run was created at 15:15:54 and the macOS job only
+started at 15:41:33: **25 m 39 s of `macos-latest` queueing** before a 2 m 19 s
+link. Run 46462624951 had Linux and Windows green in 1 m 41 s / 3 m 57 s while
+macOS was still queued at 10 m. Budget ~30 min wall clock per macOS answer and
+do not treat the link as the bottleneck.
 
 **Long term.** Upstream is replacing fixed slop with a multipass island/thunk
 planner ([RFC, 2026-10-15](https://discourse.llvm.org/t/lld-mach-o-rfc-a-flexible-multipass-algorithm-for-branch-range-extension/92527));

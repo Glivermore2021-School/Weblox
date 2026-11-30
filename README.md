@@ -123,9 +123,16 @@ outright (`fixup error (kind=arm64_b26)` at `_main`+0x34, displacement
 370,445,196 — run 46439081510). `ld64.lld` inserts the thunks, but only within
 its `--slop_scale` budget, and the first pinned value of **100 was below LLD's
 default of 256**, so it failed too (`createThunk: FIXME: thunk range overrun`,
-run 46448289779). A failed macOS link costs **2 m 19 s**, not the 4 h engine
-build: that leg downloads the pinned archive and only links. Details and the
-open measurement in [`docs/ENGINE.md`](docs/ENGINE.md#linking-on-macos).
+run 46448289779). A macOS link costs **2 m 19 s**, not the 4 h engine build:
+that leg downloads the pinned archive and only links.
+
+**The queue is the expensive part, not the link.** Run 46448289779 was created
+at 15:15:54 and its macOS job did not start until 15:41:33 — **25 m 39 s of
+`macos-latest` queueing** for a 2 m 19 s link. Run 46462624951 had Linux and
+Windows green in 1 m 41 s and 3 m 57 s while macOS was still queued at 10 m.
+A macOS answer therefore costs ~30 min of *waiting*; optimising the link is not
+where the time goes. Details and the open measurement in
+[`docs/ENGINE.md`](docs/ENGINE.md#linking-on-macos).
 
 ### `1ef` changed one import signature
 
