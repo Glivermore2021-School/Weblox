@@ -395,8 +395,9 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     # at most, while one input section here is 27,242,984 B: when the section
     # end advances by that much, pending call-site windows are already behind
     # it.  The reserve therefore has to exceed the largest input section:
-    # 4,000,000 thunks * 12 B = 48 MB.  Re-check on LLVM upgrades: upstream is
-    # replacing fixed slop with a multipass island/thunk planner.
+    # 4,000,000 thunks * 12 B = 48 MB.  Measured: links and passes the smoke
+    # test (run 46476201055).  Re-check on LLVM upgrades: upstream is replacing
+    # fixed slop with a multipass island/thunk planner.
     find_program(WEBLOX_LD64_LLD NAMES ld64.lld)
     if(WEBLOX_LD64_LLD)
       target_link_options(weblox PRIVATE

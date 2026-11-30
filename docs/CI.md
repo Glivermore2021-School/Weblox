@@ -32,7 +32,10 @@ Windows passed.
 The macOS leg: same triggers and the same configure/build/test shape, one
 `macos-latest` job. It passes `install-lld: 'true'` to the shared toolchain
 check because the static link needs `ld64.lld` (`brew install lld`); see
-[`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for why.
+[`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for why. The toolchain check
+prints `ld64.lld --version`, because the thunk reserve is sized against LLD's
+own semantics. The leg links and passes the smoke test with the current
+reserve (run 46476201055, job 3 m 42 s).
 
 It is a **separate workflow** because of a measured infrastructure limit, not
 a code difference. GitHub cancels a hosted macOS job whose assigned arm64

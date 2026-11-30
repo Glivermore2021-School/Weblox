@@ -9,17 +9,17 @@ name: host-smoke-macos
 # A red run with an empty runner_name and no steps is infrastructure, not code:
 # re-run it with `gh run rerun <run-id> --failed`.
 #
-# The link needs ld64.lld: ~370 MB of arm64 code sits past the +/-128 MB b/bl
-# reach and Apple's ld-prime refuses to insert thunks.  See
-# docs/ENGINE.md#linking-on-macos.
+# The link needs ld64.lld with a thunk reserve above one input section:
+# ~370 MB of arm64 code sits past the +/-128 MB b/bl reach and Apple's
+# ld-prime refuses to insert thunks.  See docs/ENGINE.md#linking-on-macos.
 
 on:
   workflow_dispatch:
   push:
-    # engine-1ef is temporary: a workflow becomes dispatchable from any ref
-    # only after it has run once, and GitHub exposes workflow_dispatch refs
-    # that exist on the default branch.  Removed in the next commit.
-    branches: [host-c, engine-1ef]
+    # A workflow only becomes dispatchable from other refs after it has run
+    # once (workflow_dispatch itself requires the file on the default branch).
+    # Keeping it on host-c is enough: that push trigger is the registration.
+    branches: [host-c]
     paths:
       - 'CMakeLists.txt'
       - 'cmake/**'

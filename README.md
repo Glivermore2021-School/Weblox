@@ -121,13 +121,21 @@ replace the macOS ARM64 leg. Codegen time on this module is unmeasured. See
 `__TEXT` is `0x16ab0000` (380,043,264 B) and `__text` is `0x16147848`
 (370,444,360 B), past arm64's ±128 MB `b`/`bl` reach. Apple's ld-prime fails
 outright (`fixup error (kind=arm64_b26)` at `_main`+0x34, displacement
-370,445,196 — run 46439081510). `ld64.lld` inserts the thunks, but only within
-its `--slop_scale` budget, and the first pinned value of **100 was below LLD's
-default of 256**, so it failed too (`createThunk: FIXME: thunk range overrun`,
-run 46448289779). A macOS link costs **2 m 19 s**, not the 4 h engine build:
-that leg downloads the pinned archive and only links. The **32768** budget now
-set in `CMakeLists.txt` is *not yet exercised*: the next macOS job that would
-have tested it never acquired a runner (run 46462624951).
+370,445,196 — run 46439081510) and refuses to insert thunks. `ld64.lld` does
+insert them, but 100 and 32768 both failed with `createThunk: FIXME: thunk
+range overrun` (runs 46448289779, 46474528579).
+
+The reserve is the lever, and it must be sized from the input, not from LLD's
+default of 256. In LLVM 23.1.6 `--slop_scale` is not padding: it is only the
+reserve compared with the next input section's end in
+`TextOutputSection::finalize`, while `createThunk` appends to the section end
+and aborts once that end is 128 MB past the call site. The largest input
+section in the pinned archive is **27,242,984 B**, so 32768 × 12 B = 393 KB
+could never cover that step. **4,000,000 × 12 B = 48 MB** links and the smoke
+test passes: `1/1 smoke` in 2.84 s, job 3 m 42 s (run 46476201055).
+
+A macOS link attempt is minutes, not the 4 h engine build: that leg downloads
+the pinned archive and only links.
 
 **The queue is the expensive part, not the link.** Run 46448289779 was created
 at 15:15:54 and its macOS job did not start until 15:41:33 — **25 m 39 s of

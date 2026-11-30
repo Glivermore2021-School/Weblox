@@ -152,14 +152,19 @@ Measured on `macos-26-arm64`:
 | --- | --- |
 | Apple ld-prime (default) | fails: `fixup error (kind=arm64_b26)` at `_main`+0x34, `displacement=370445196` (run 46439081510) |
 | `ld64.lld --slop_scale=100` | fails: `createThunk: FIXME: thunk range overrun` (run 46448289779) |
-| `ld64.lld --slop_scale=32768` | **not yet measured** |
+| `ld64.lld --slop_scale=32768` | fails the same way (run 46474528579, lld 23.1.6) |
+| `ld64.lld --slop_scale=4000000` | **links; smoke passes** (run 46476201055, job 3 m 42 s) |
 | `-ld_classic` | still linking after 28 min; removed in Xcode 27 |
 
-LLD's `--slop_scale` reserves room for thunks (12 B each) at each layout
-boundary; its documented default is **256**. The first pinned value was 100, so
-the change that was meant to reserve more actually reserved less than stock.
-The host objects link before the archive, which puts `_main` early and makes the
-370 MB jump a *forward* branch — the case the budget exists for.
+LLD's `--slop_scale` counts thunks of 12 B, and in 23.1.6 it is **not
+padding**: `TextOutputSection::finalize` uses `slopScale * 12` only as the
+reserve it compares with the next input section's end before deferring a
+thunk, while `createThunk` appends to the end of the section and aborts once
+that end is more than 128 MB past the call site. The largest input section in
+the pinned archive is **27,242,984 B**, so 32768 (393 KB) was two orders of
+magnitude short; 4,000,000 (48 MB) covers a full section step. LLD's default
+is **256**. The host objects link before the archive, which puts `_main` early
+and makes the 370 MB jump a *forward* branch — the case the budget exists for.
 
 A macOS link attempt is cheap: the leg downloads the pinned archive and links,
 so job 1,419,622,611,167 took **2 m 19 s**. The 4 h figure above is the engine
@@ -178,7 +183,9 @@ online, so the job is re-queued and cancelled, and a re-run usually gets a
 working machine (`actions/runner-images#15291`). That is why macOS lives in
 `host-smoke-macos.yml` instead of the `host-smoke` matrix: an acquisition
 failure must not read as a code regression on Linux or Windows. Retry a
-cancelled macOS job with `gh run rerun <run-id> --failed`.
+cancelled macOS job with `gh run rerun <run-id> --failed`. The split stays
+even though the leg is green with the new reserve: the queue failure is
+independent of the link.
 
 **Long term.** Upstream is replacing fixed slop with a multipass island/thunk
 planner ([RFC, 2026-10-15](https://discourse.llvm.org/t/lld-mach-o-rfc-a-flexible-multipass-algorithm-for-branch-range-extension/92527));

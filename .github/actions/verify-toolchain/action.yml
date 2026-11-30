@@ -49,6 +49,12 @@ runs:
         # no distro package installation is needed here.
         mkdir -p ci-logs
         cmake --version | head -1
+        # The thunk reserve in CMakeLists.txt is sized against LLD's own
+        # semantics (it is a reserve, not padding, in LLVM 23.x).  Record the
+        # version so a future "thunk range overrun" names the linker.
+        if command -v ld64.lld >/dev/null 2>&1; then
+          ld64.lld --version | head -1
+        fi
         python3 --version
         clang --version | head -1
         zstd --version
