@@ -235,4 +235,5 @@ smoke test. Do not delete the new Release; mark it bad in the release notes.
 - [ ] engine built at O3 on all three platforms
 - [ ] named exports re-checked; zero `f<number>` hooks
 - [ ] InExperience and Luau checks re-run
-- [ ] `SMOKE_OK` locally, then `host-smoke` green on Linux/macOS/Windows
+- [ ] `SMOKE_OK` locally, then `host-smoke` green on Linux/Windows and
+      `host-smoke-macos` green

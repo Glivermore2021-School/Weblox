@@ -49,7 +49,8 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `tools/gen_stubs.py` | generates no-op imports from `WC.h` |
 | `tools/make_overlay.py` | old-bundle atomic redirect + trap tracing; the new bundle needs no redirect |
 | `tools/patches/` | pinned wasm2c patches for `1ef` generation |
-| `.github/workflows/` | `build-engine.yml`, `host-smoke.yml` |
+| `.github/workflows/` | `build-engine.yml`, `host-smoke.yml`, `host-smoke-macos.yml` |
+| `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
 
 ## Documentation
 
@@ -58,7 +59,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | the two blocks, import surface, fibers, threads, memory |
 | [`docs/ENGINE.md`](docs/ENGINE.md) | engine pins, how it is built, symbol limits, update procedure |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | release streams, artifact set, build order |
-| [`docs/CI.md`](docs/CI.md) | both workflows in detail, dependency pinning |
+| [`docs/CI.md`](docs/CI.md) | all three workflows in detail, dependency pinning |
 | [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md) | what is inside the wasm, the JS loader contract, the WebGPU discrepancy |
 | [`docs/ENGINE-UPDATE.md`](docs/ENGINE-UPDATE.md) | the per-client engine update runbook |
 | [`docs/INEXPERIENCE.md`](docs/INEXPERIENCE.md) | `InExperience.rbxm` contents, bytecode layout, signatures |
@@ -124,15 +125,26 @@ outright (`fixup error (kind=arm64_b26)` at `_main`+0x34, displacement
 its `--slop_scale` budget, and the first pinned value of **100 was below LLD's
 default of 256**, so it failed too (`createThunk: FIXME: thunk range overrun`,
 run 46448289779). A macOS link costs **2 m 19 s**, not the 4 h engine build:
-that leg downloads the pinned archive and only links.
+that leg downloads the pinned archive and only links. The **32768** budget now
+set in `CMakeLists.txt` is *not yet exercised*: the next macOS job that would
+have tested it never acquired a runner (run 46462624951).
 
 **The queue is the expensive part, not the link.** Run 46448289779 was created
 at 15:15:54 and its macOS job did not start until 15:41:33 — **25 m 39 s of
-`macos-latest` queueing** for a 2 m 19 s link. Run 46462624951 had Linux and
-Windows green in 1 m 41 s and 3 m 57 s while macOS was still queued at 10 m.
-A macOS answer therefore costs ~30 min of *waiting*; optimising the link is not
-where the time goes. Details and the open measurement in
+`macos-latest` queueing** for a 2 m 19 s link. Optimising the link is not where
+the time goes. Details and the open measurement in
 [`docs/ENGINE.md`](docs/ENGINE.md#linking-on-macos).
+
+**A macOS job that never gets a runner is cancelled at 15 m 00 s and drags the
+run down with it.** In run 46462624951 the macOS job (`142002685353`) was queued
+at 16:30:16, never acquired a runner (`runner_name` empty, zero steps) and was
+cancelled at 16:45:16; the run concluded `failure` even though Linux (1 m 41 s)
+and Windows (3 m 57 s) had passed. Upstream documents the cause: a macOS arm64
+machine is assigned but never comes online, so the job is re-queued and
+cancelled after ~15 minutes, and a re-run usually gets a working machine
+(`actions/runner-images#15291`). macOS therefore runs in its own workflow,
+`host-smoke-macos.yml`, so an acquisition failure cannot red the
+Linux/Windows gate. See [`docs/CI.md`](docs/CI.md#host-smoke-macosyml).
 
 ### `1ef` changed one import signature
 

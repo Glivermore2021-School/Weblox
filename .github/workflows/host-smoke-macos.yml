@@ -1,0 +1,73 @@
+name: host-smoke-macos
+
+# macOS leg of the host portability gate, kept out of host-smoke.yml on purpose:
+# GitHub cancels a queued macOS job after 15 minutes when the assigned arm64
+# machine never comes online (run 46462624951, job 142002685353: queued
+# 16:30:16, empty runner_name, zero steps, cancelled 16:45:16).  In a shared
+# matrix that is a red gate for something no commit caused.
+#
+# A red run with an empty runner_name and no steps is infrastructure, not code:
+# re-run it with `gh run rerun <run-id> --failed`.
+#
+# The link needs ld64.lld: ~370 MB of arm64 code sits past the +/-128 MB b/bl
+# reach and Apple's ld-prime refuses to insert thunks.  See
+# docs/ENGINE.md#linking-on-macos.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [host-c]
+    paths:
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'deps/**'
+      - 'src/**'
+      - 'tools/**'
+      - '.github/actions/**'
+      - '.github/workflows/host-smoke-macos.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-smoke-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/verify-toolchain
+        with:
+          install-lld: 'true'
+
+      - name: Configure
+        run: |-
+          set -euo pipefail
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 \
+            | tee ci-logs/configure.log
+
+      - name: Build
+        run: |-
+          set -euo pipefail
+          cmake --build build --config Release 2>&1 | tee ci-logs/build.log
+
+      - name: Test
+        run: |-
+          set -euo pipefail
+          ctest --test-dir build -C Release --output-on-failure 2>&1 \
+            | tee ci-logs/test.log
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-smoke-macos-logs
+          path: ci-logs/
+          if-no-files-found: warn

@@ -1,43 +1,74 @@
 # CI
 
-Two GitHub Actions workflows cover the clean C host. Both use only stock
+Three GitHub Actions workflows cover the clean C host. All use only stock
 CMake (3.20+), Python 3, `zstd` and a C11 compiler.
 
 ## `host-smoke.yml`
 
-Portability gate for the host. Runs on `workflow_dispatch`, `workflow_call`,
-and pushes to `host-c` that touch CMake sources, `cmake/`, `deps/`, `src/`,
-`tools/` or the workflow itself. Permissions are read-only and runs for the
-same ref are serialized without cancelling a running matrix: new pushes queue
-instead of killing the current run.
+Portability gate for the platforms that can always get a runner. Runs on
+`workflow_dispatch`, `workflow_call`, and pushes to `host-c` that touch CMake
+sources, `cmake/`, `deps/`, `src/`, `tools/`, `.github/actions/` or the workflow
+itself. Permissions are read-only and runs for the same ref are serialized
+without cancelling a running matrix: new pushes queue instead of killing the
+current run.
 
-A Linux/macOS/Windows matrix (`fail-fast: false`, `bash` shell) verifies the
-toolchain (installing `zstd` only when absent, checking CMake >= 3.20), then
-runs configure, build and `ctest` as separate steps. No distro packages are
-installed for libraries: `cmake/Dependencies.cmake` builds pinned curl and SDL3
-source tarballs when system packages are unavailable. Each step tees its output into
-`ci-logs/`; the logs are uploaded as an artifact on failure. Windows configures
-with `-DWEBLOX_ENGINE_MODE=source`, because the Windows DLL has no `wasm_rt_*`
-exports; Linux and macOS consume the prebuilt engine bundle. Source mode
-compiles the generated C at `WEBLOX_ENGINE_OPT=O0` (default) so the validation
-build stays fast; shipped bundles are built at O3 by `build-engine.yml`. A
-passing test prints `SMOKE_OK`.
+A Linux/Windows matrix (`fail-fast: false`, `bash` shell) verifies the
+toolchain, then runs configure, build and `ctest` as separate steps. The check
+lives in `.github/actions/verify-toolchain` and is shared with the macOS
+workflow, so a new tool requirement is added once; it installs `zstd` only when
+absent and requires CMake >= 3.20. No distro packages are installed for
+libraries: `cmake/Dependencies.cmake` builds pinned curl and SDL3 source
+tarballs when system packages are unavailable. Each step tees its output into
+`ci-logs/`; the logs are uploaded as an artifact on failure. Both platforms
+consume the same prebuilt static archive; no leg compiles the engine.
+Source mode (`-DWEBLOX_ENGINE_MODE=source`) remains the validation path for
+generated-C changes and compiles at `WEBLOX_ENGINE_OPT=O0` (default); shipped
+bundles are built at O3 by `build-engine.yml`. A passing test prints
+`SMOKE_OK`. No leg sets `continue-on-error`: a green run means Linux and
+Windows passed.
+
+## `host-smoke-macos.yml`
+
+The macOS leg: same triggers and the same configure/build/test shape, one
+`macos-latest` job. It passes `install-lld: 'true'` to the shared toolchain
+check because the static link needs `ld64.lld` (`brew install lld`); see
+[`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for why.
+
+It is a **separate workflow** because of a measured infrastructure limit, not
+a code difference. GitHub cancels a hosted macOS job whose assigned arm64
+machine never comes online after **15 minutes**, before any step runs. Run
+46462624951 is the example: job `142002685353` was queued at 16:30:16,
+reported an empty `runner_name` with zero steps, and was cancelled at 16:45:16;
+the run concluded `failure` while Linux (1 m 41 s) and Windows (3 m 57 s) had
+passed. In the shared matrix that cancellation reds the portability gate for
+something no commit caused. Upstream confirms the cause: a macOS arm64 machine
+is assigned but never comes online, the job is re-queued and cancelled after
+~15 minutes, and a re-run usually gets a working machine
+(`actions/runner-images#15291`).
+
+So a red `host-smoke-macos` with an empty `runner_name` and no steps is
+infrastructure; re-run it with `gh run rerun <run-id> --failed`. Do **not** move
+this leg back into `host-smoke.yml`, and do **not** silence it with
+`continue-on-error` — the platform is supported, its queue just is not a code
+signal.
 
 ## `build-engine.yml`
 
 Manual (`workflow_dispatch`) builder for the prebuilt engine bundles. Inputs:
 
-- `opt` — optimisation level for the generated C (default `O3`).
+- `opt` — optimisation level for the generated C (default `O0`; dispatch
+  `O3` for a release asset).
 - `force` — overwrite assets that already exist on the Release (default false).
 
 The same three-platform matrix fetches the pinned `generated-c.tar.zst`
 (falling back to the `ci-local-wasm2c-generated` Release), compiles the
 generated `WC_*.c` together with the vendored WABT runtime and pinned SIMDE
-headers into one shared library, then packs the library and `WC.h` into
-`engine-<platform>.tar.zst`. The bundle is uploaded to the Release named by
-`WASM_VERSION` with three retries and an idempotent skip when the asset
-already exists (unless `force` is set). A concurrency group prevents two runs
-from racing on the Release asset endpoints.
+headers in parallel, then archives them into `engine-<platform>-static-<opt>.tar.zst`.
+The opt level is part of the name so a rebuild cannot silently replace a pinned
+asset. The bundle is uploaded to the Release named by `WASM_VERSION` with three
+retries and an idempotent skip when the asset already exists (unless `force` is
+set). A concurrency group prevents two runs from racing on the Release asset
+endpoints.
 
 If `force` is used, the new archive bytes change: update the corresponding
 `ENGINE_*_SHA256` value in `deps/pins.env` in the same commit, otherwise host
@@ -46,10 +77,11 @@ downloads will fail hash verification.
 ## Hash pinning
 
 `deps/pins.env` is the single source of truth for every download. CMake reads
-`WASM_VERSION`, `ENGINE_LINUX_SHA256`, `ENGINE_MACOS_SHA256`,
-`ENGINE_WINDOWS_SHA256`, `WC_H_SHA256`, `GENERATED_C_SHA256`, `SIMDE_SHA256`
-and `WABT_SOURCE_SHA256`, `CURL_SHA256`, `SDL3_SHA256`, `YYJSON_SHA256` and
-`MINICORO_SHA256`, plus the new `DAWN_VERSION`/`DAWN_SHA256`,
+`WASM_VERSION`, `ENGINE_LINUX_STATIC_SHA256`, `ENGINE_MACOS_STATIC_SHA256`,
+`ENGINE_WINDOWS_STATIC_SHA256`, `WC_H_SHA256`, `GENERATED_C_SHA256`,
+`SIMDE_SHA256` and `WABT_SOURCE_SHA256`, `CURL_SHA256`, `SDL3_SHA256`,
+`YYJSON_SHA256` and `MINICORO_SHA256`, plus the new
+`DAWN_VERSION`/`DAWN_SHA256`,
 `NGTCP2_VERSION`/`NGTCP2_SHA256`, `NGHTTP3_VERSION`/`NGHTTP3_SHA256` and
 `SFPARSE_VERSION`/`SFPARSE_SHA256` (nghttp3's git submodule).
 `cmake/FetchAsset.cmake` passes each hash to

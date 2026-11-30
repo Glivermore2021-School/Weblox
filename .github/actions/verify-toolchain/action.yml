@@ -1,0 +1,56 @@
+name: verify-toolchain
+description: >-
+  Check that the host build tools are present, installing zstd (and ld64.lld on
+  macOS when asked) only when missing.
+
+inputs:
+  install-lld:
+    description: 'Install ld64.lld on macOS; required to link the static engine.'
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Verify toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        install_zstd() {
+          case "${RUNNER_OS}" in
+            Linux)   sudo apt-get update -qq && sudo apt-get install -y -qq zstd ;;
+            macOS)   brew install zstd ;;
+            Windows) choco install zstd -y ;;
+            *) echo "unsupported runner OS: ${RUNNER_OS}" >&2; exit 1 ;;
+          esac
+        }
+        if ! command -v zstd >/dev/null 2>&1; then
+          echo "zstd not found; installing"
+          install_zstd
+        fi
+        # ld-prime cannot link the static engine on arm64: ~370 MB of __TEXT
+        # puts every far caller outside the +/-128 MB BL range and it refuses
+        # to insert branch islands.  ld64.lld does insert them; CMake prefers
+        # it when present and otherwise falls back to -ld_classic.
+        if [ "${RUNNER_OS}" = "macOS" ] && [ "${{ inputs.install-lld }}" = "true" ] \
+           && ! command -v ld64.lld >/dev/null 2>&1; then
+          echo "ld64.lld not found; installing lld"
+          brew install lld
+        fi
+        for tool in cmake python3 clang zstd ninja curl; do
+          command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 1; }
+        done
+        cmake_ver=$(cmake --version | head -1 | awk '{print $3}')
+        if ! printf '%s\n' "$cmake_ver" | awk -F. '{exit !($1 > 3 || ($1 == 3 && $2 >= 20))}'; then
+          echo "cmake >= 3.20 required, found $cmake_ver" >&2
+          exit 1
+        fi
+        # libcurl and SDL3 are fetched and pinned by cmake/Dependencies.cmake;
+        # no distro package installation is needed here.
+        mkdir -p ci-logs
+        cmake --version | head -1
+        python3 --version
+        clang --version | head -1
+        zstd --version
+        # WABT 1.0.42 headers use C11 _Atomic; MSVC cannot parse them.
+        echo "CC=clang" >> "$GITHUB_ENV"

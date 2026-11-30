@@ -167,9 +167,18 @@ compile, not the link.
 
 The wait is the cost. That run was created at 15:15:54 and the macOS job only
 started at 15:41:33: **25 m 39 s of `macos-latest` queueing** before a 2 m 19 s
-link. Run 46462624951 had Linux and Windows green in 1 m 41 s / 3 m 57 s while
-macOS was still queued at 10 m. Budget ~30 min wall clock per macOS answer and
-do not treat the link as the bottleneck.
+link. Budget ~30 min wall clock per macOS answer and do not treat the link as
+the bottleneck.
+
+Worse, a queued macOS job can die before it starts. Run 46462624951 queued job
+`142002685353` at 16:30:16 with an empty `runner_name` and zero steps, then
+cancelled it at 16:45:16 — **15 m 00 s, no code involved**. GitHub's 15-minute
+runner-acquisition timeout is the cause: the assigned arm64 machine never comes
+online, so the job is re-queued and cancelled, and a re-run usually gets a
+working machine (`actions/runner-images#15291`). That is why macOS lives in
+`host-smoke-macos.yml` instead of the `host-smoke` matrix: an acquisition
+failure must not read as a code regression on Linux or Windows. Retry a
+cancelled macOS job with `gh run rerun <run-id> --failed`.
 
 **Long term.** Upstream is replacing fixed slop with a multipass island/thunk
 planner ([RFC, 2026-10-15](https://discourse.llvm.org/t/lld-mach-o-rfc-a-flexible-multipass-algorithm-for-branch-range-extension/92527));
@@ -192,7 +201,8 @@ The short version:
 5. update every pin in one commit
 6. build the engine at O3 on all three platforms
 7. re-check the 19 named exports (there are no `f<number>` hooks)
-8. run `host-smoke`; all three legs must pass
+8. run `host-smoke` (Linux, Windows) and `host-smoke-macos`; all three legs
+   must pass, re-running the macOS job if it is cancelled before it starts
 
 ## Resolved questions
 
