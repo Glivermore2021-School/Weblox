@@ -384,6 +384,11 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     target_link_options(weblox PRIVATE "-Wl,/WHOLEARCHIVE:${ENGINE_LIB}")
   elseif(APPLE)
     target_link_libraries(weblox PRIVATE -Wl,-force_load,"${ENGINE_LIB}")
+    # The 1ef archive puts ~370 MB in __TEXT, so the distance from host code to
+    # the import stubs at the end of the segment exceeds the arm64 BL range of
+    # +/-128 MB.  ld-prime fails the link with "fixup error (kind=arm64_b26)"
+    # instead of inserting a branch island; the classic linker inserts them.
+    target_link_options(weblox PRIVATE "-Wl,-ld_classic")
   else()
     target_link_libraries(weblox PRIVATE
       "-Wl,--whole-archive" "${ENGINE_LIB}" "-Wl,--no-whole-archive")
