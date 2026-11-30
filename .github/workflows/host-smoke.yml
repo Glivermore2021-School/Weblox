@@ -26,9 +26,8 @@ concurrency:
 jobs:
   smoke:
     runs-on: ${{ matrix.os }}
-    # Linux is the required gate while the join path is being developed.
-    # macOS/Windows stay in the matrix as best-effort portability checks.
-    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+    # Every leg is a gate.  A hidden Windows failure is worse than a red run.
+    # Do not reintroduce continue-on-error: it hid three Windows failures.
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -54,6 +53,14 @@ jobs:
           if ! command -v zstd >/dev/null 2>&1; then
             echo "zstd not found; installing"
             install_zstd
+          fi
+          # ld-prime cannot link the static engine on arm64: ~370 MB of __TEXT
+          # puts every far caller outside the +/-128 MB BL range and it refuses
+          # to insert branch islands.  ld64.lld does insert them; CMake prefers
+          # it when present and otherwise falls back to -ld_classic.
+          if [ "${RUNNER_OS}" = "macOS" ] && ! command -v ld64.lld >/dev/null 2>&1; then
+            echo "ld64.lld not found; installing lld"
+            brew install lld
           fi
           for tool in cmake python3 clang zstd ninja curl; do
             command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 1; }
