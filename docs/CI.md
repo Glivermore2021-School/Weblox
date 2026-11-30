@@ -89,11 +89,14 @@ verification from `joinScript`, an HTTP/3 CONNECT stream, stream DATA in both
 directions, DATAGRAM send/receive and close, all guarded by SDL3 (timers) and
 guarded platform socket headers.
 
-Remaining `WT_TODO` items: the HTTP/3 CONNECT response status and WebTransport
-draft headers are not validated (any completed header block accepts the
-session); unsolicited engine stream IDs are tracked but not mapped to new QUIC
-bidi streams; partial DATAGRAM acks are reported as immediate acks. None of
-these affect transport setup or the smoke test.
+The CONNECT response is validated: `:status` is captured by `recv_header` and
+must be 2xx, otherwise `rbx_wasm_rna_on_connect_error` fires with code `-4` and
+the status is logged. Remaining `WT_TODO` items: unsolicited engine stream IDs
+are tracked but not mapped to new QUIC bidi streams; partial DATAGRAM acks are
+reported as immediate acks. Neither affects transport setup or the smoke test.
+The whole QUIC/h3 path only compiles when the pinned ngtcp2/nghttp3 archives are
+fetched, so a default build does not cover it — verify changes against
+`build-static`, which has them.
 
 GLES dispatch resolves every imported `gl*` symbol through
 `SDL_GL_GetProcAddress` (or GLAD when built), queries real context attributes,

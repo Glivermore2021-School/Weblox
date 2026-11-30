@@ -95,6 +95,15 @@ Only the engine build is slow.
   `lld-link` enforces it (`too many exported symbols`). Windows needs a curated
   list — `WC.h` API + `wasm_rt_*` + the hooks the host actually calls.
 
+### The engine imports no WebGPU
+
+`grep -c wgpu` over every `WC.h` — the 32-TU generated set and all three
+static archives — returns **0**. The wasm module renders through WebGL ES only,
+so `src/webgpu.c` is a complete Dawn facade (instance, adapter, device, native
+surfaces on Windows/Metal/X11, plus a name dispatcher) that no engine build can
+reach today. Do not invest in it until an engine build actually imports the
+symbols: check `grep -c wgpu WC.h` first.
+
 ### Version resolution
 
 `WASM_VERSION` in `deps/pins.env` is `version-<clientVersionUpload>-RobloxWebClient`.
@@ -129,9 +138,12 @@ raw UDP sockets in `webtransport.c` (ngtcp2 takes I/O callbacks, not sockets).
   implement the `rbx_wasm_rna_*` WebTransport imports. QUIC is therefore a
   required dependency, and `ngtcp2` + `nghttp3` is curl's only non-experimental
   HTTP/3 stack.
-- **Both GL ES and WebGPU are supported**, so SDL3 and Dawn are both required
-  for a full build. The `WEBLOX_HAVE_*` switches are for bisecting a broken
-  dependency, not for shipping a crippled client.
+- **GL ES is the only renderer this engine can use.** Every `WC.h` in the
+  generated set imports **zero** `wgpu*` symbols, so the wasm module never
+  calls WebGPU and `webgpu.c` has no caller; see the finding below. SDL3 is
+  required, Dawn is optional (`-DWEBLOX_DAWN_LIBRARY`). The `WEBLOX_HAVE_*`
+  switches are for bisecting a broken dependency, not for shipping a crippled
+  client.
 - Chromium does **not** use Cloudflare's `quiche` (Rust); it uses Google's
   **QUICHE** (C++, little-endian only). Not a fit for a C11 host.
 

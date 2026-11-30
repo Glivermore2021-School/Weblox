@@ -88,9 +88,14 @@ typedef int wt_socket;
 #define WT_PATH_LEN 256
 #define WT_PKT_LEN 65536
 
-#define WT_BACKEND_READY                                                       \
-  (defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3) &&              \
-   defined(WEBLOX_HAVE_NGTCP2_TLS))
+/* A macro body may not contain `defined` (C11 6.10.1p4, -Wexpansion-to-defined);
+ * resolve the combination once here and use a plain 0/1 elsewhere. */
+#if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3) &&              \
+    defined(WEBLOX_HAVE_NGTCP2_TLS)
+#define WT_BACKEND_READY 1
+#else
+#define WT_BACKEND_READY 0
+#endif
 
 #if defined(WEBLOX_HAVE_NGHTTP3)
 typedef struct wt_write {
@@ -120,6 +125,7 @@ typedef struct {
   int sock_connected;
   int handshake_done;
   int connect_sent;
+  int connect_status; /* HTTP/3 :status of the CONNECT response, -1 if absent */
   unsigned char pkt[WT_PKT_LEN];
   struct sockaddr_storage remote;
   socklen_t remote_len;
@@ -358,18 +364,44 @@ static int wt_h3_recv_data(nghttp3_conn* h3, int64_t stream_id,
   return 0;
 }
 
+/* Capture the CONNECT response status.  Matched by header name rather than the
+ * nghttp3 token enum so this builds against every nghttp3 with recv_header. */
+static int wt_h3_recv_header(nghttp3_conn* h3, int64_t stream_id,
+                             int32_t token, nghttp3_rcbuf* name,
+                             nghttp3_rcbuf* value, uint8_t flags,
+                             void* conn_user_data, void* stream_user_data) {
+  (void)h3; (void)token; (void)flags; (void)stream_user_data;
+  wt_conn* c = (wt_conn*)conn_user_data;
+  if (!c || stream_id != c->connect_stream) return 0;
+  nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
+  if (n.len != 7 || memcmp(n.base, ":status", 7) != 0) return 0;
+  nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+  int status = 0;
+  for (size_t i = 0; i < v.len; ++i) {
+    if (v.base[i] < '0' || v.base[i] > '9') { status = -1; break; }
+    status = status * 10 + (v.base[i] - '0');
+    if (status > 999) { status = -1; break; }
+  }
+  c->connect_status = (v.len && status > 99) ? status : -1;
+  return 0;
+}
+
 static int wt_h3_end_headers(nghttp3_conn* h3, int64_t stream_id, int fin,
                              void* conn_user_data, void* stream_user_data) {
   (void)h3; (void)fin; (void)stream_user_data;
   wt_conn* c = (wt_conn*)conn_user_data;
-  /* WT_TODO: parse the h3 CONNECT response status and the
-   * sec-webtransport-http3-draft header.  A 2xx response is required by the
-   * WebTransport spec; for now any completed header block accepts the session. */
-  if (c && stream_id == c->connect_stream && !c->connect_sent) {
-    c->connect_sent = 1;
-    u32 args[1] = {c->id};
-    wt_signal("rbx_wasm_rna_on_connect_success", args, 1);
+  if (!c || stream_id != c->connect_stream || c->connect_sent) return 0;
+  c->connect_sent = 1;
+  /* The WebTransport spec requires a 2xx CONNECT response; a 3xx/4xx/5xx means
+   * the server refused the session (bad path, expired token, unsupported
+   * draft) and the engine must learn that instead of half-connecting. */
+  if (c->connect_status < 200 || c->connect_status > 299) {
+    fprintf(stderr, "[wt] CONNECT rejected: HTTP status %d\n",
+            c->connect_status);
+    wt_signal_connect_error(c, -4);
+    return 0;
   }
+  wt_signal_connect_success(c);
   return 0;
 }
 
@@ -635,6 +667,7 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
     if (!g_conns[i].used) { conn = &g_conns[i]; break; }
   if (!conn) { wt_signal_connect_error(&(wt_conn){.id = id}, -1); return; }
   memset(conn, 0, sizeof *conn);
+  conn->connect_status = -1;
   conn->sock = WT_BAD_SOCKET;
   conn->used = 1;
   conn->id = id;
@@ -772,6 +805,7 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
   nghttp3_callbacks h3cb;
   memset(&h3cb, 0, sizeof h3cb);
   h3cb.recv_data = wt_h3_recv_data;
+  h3cb.recv_header = wt_h3_recv_header;
   h3cb.end_headers = wt_h3_end_headers;
   h3cb.stream_close = wt_h3_stream_close;
   h3cb.recv_settings2 = wt_h3_recv_settings2;
