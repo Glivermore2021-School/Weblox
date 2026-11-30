@@ -183,14 +183,37 @@ jobs:
           # 169k intra-engine calls.
           flags="-w $opt $extra -fno-stack-protector -pipe -ivfsoverlay $overlay \
             -I$gen -I$root/deps/wabt -I$simde"
-          for f in "$gen"/WC_*.c; do
-            [ -f "$f" ] || continue
-            "$cc" $flags -c "$f" -o "$obj/$(basename "$f" .c).o"
-          done
+
+          # Compiling the generated C is essentially the entire build cost: the
+          # archive and link steps together are under a minute.  The 32 TUs are
+          # 100-280 MB of C each, so they are compiled in parallel, not in a
+          # serial for-loop.  Even so the largest single TU (277 MB, minutes on
+          # its own) is the floor that no amount of parallelism can beat.
+          jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
+          # A 277 MB TU at O3 can exceed 2 GB of RSS; macOS runners have 7 GB.
+          if [ "$RUNNER_OS" = "macOS" ] && [ "$jobs" -gt 3 ]; then jobs=3; fi
+          echo "compiling with $jobs parallel jobs"
+
+          compile_failed=0
+          running=0
           # The host links the archive only, so it must carry the WABT runtime.
-          for f in "$root"/deps/wabt/wasm-rt-*.c; do
-            "$cc" $flags -c "$f" -o "$obj/rt-$(basename "$f" .c).o"
+          for f in "$gen"/WC_*.c "$root"/deps/wabt/wasm-rt-*.c; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              */wasm-rt-*) out="$obj/rt-$(basename "$f" .c).o" ;;
+              *)           out="$obj/$(basename "$f" .c).o" ;;
+            esac
+            "$cc" $flags -c "$f" -o "$out" &
+            running=$((running + 1))
+            if [ "$running" -ge "$jobs" ]; then
+              wait || compile_failed=1
+              running=0
+            fi
           done
+          if [ "$running" -gt 0 ]; then wait || compile_failed=1; fi
+          [ "$compile_failed" -eq 0 ] \
+            || { echo "a translation unit failed to compile" >&2; exit 1; }
+          echo "compiled $(ls "$obj"/*.o | wc -l) objects"
 
       - name: Archive
         env:
@@ -215,11 +238,16 @@ jobs:
       - name: Package bundle
         env:
           PLATFORM: ${{ matrix.platform }}
+          OPT: ${{ inputs.opt || 'O0' }}
           DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
         run: |
           set -euo pipefail
           suffix=""
           if [ "$DEBUG" = true ]; then suffix="-debug"; fi
+          # The opt level is part of the asset name.  Without it a rebuild at a
+          # different opt silently replaces an asset whose SHA-256 is pinned in
+          # deps/pins.env, and every consumer fails hash verification.
+          opt=$(echo "${OPT#-}" | tr '[:upper:]' '[:lower:]')
           cd "$PWD/build-ci/out"
           case "$PLATFORM" in
             linux-x64|macos-arm64) lib=libwebloxengine.a ;;
@@ -228,21 +256,26 @@ jobs:
           mkdir -p stage/lib stage/include
           cp "$lib" stage/lib/
           cp WC.h stage/include/
-          tar -C stage -cf - . | zstd -T0 -19 -q > "engine-$PLATFORM-static$suffix.tar.zst"
-          ls -l engine-*-static*.tar.zst
+          tar -C stage -cf - . | zstd -T0 -19 -q \
+            > "engine-$PLATFORM-static-$opt$suffix.tar.zst"
+          ls -l engine-*-static-*.tar.zst
 
       - name: Publish asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           PLATFORM: ${{ matrix.platform }}
+          OPT: ${{ inputs.opt || 'O0' }}
           DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
-          FORCE: ${{ github.event_name == 'push' || inputs.force }}
+          # A push-triggered rebuild must never clobber a pinned asset; only an
+          # explicit dispatch with force can replace one.
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
           suffix=""
           if [ "$DEBUG" = true ]; then suffix="-debug"; fi
-          asset="engine-$PLATFORM-static$suffix.tar.zst"
+          opt=$(echo "${OPT#-}" | tr '[:upper:]' '[:lower:]')
+          asset="engine-$PLATFORM-static-$opt$suffix.tar.zst"
           path="$PWD/build-ci/out/$asset"
           upload_with_retry() {
             for attempt in 1 2 3; do

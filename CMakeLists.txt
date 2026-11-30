@@ -379,7 +379,9 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   set(ENGINE_LIB "${ENGINE_SRC}/${ENGINE_ARCHIVE}")
   if(WIN32)
     target_link_options(weblox PRIVATE "-Wl,/STACK:8388608")
-    target_link_options(weblox PRIVATE "/WHOLEARCHIVE:${ENGINE_LIB}")
+    # Must go through -Wl,: as a bare /WHOLEARCHIVE: the clang driver treats
+    # the whole string as an input file and fails to open it.
+    target_link_options(weblox PRIVATE "-Wl,/WHOLEARCHIVE:${ENGINE_LIB}")
   elseif(APPLE)
     target_link_libraries(weblox PRIVATE -Wl,-force_load,"${ENGINE_LIB}")
   else()
