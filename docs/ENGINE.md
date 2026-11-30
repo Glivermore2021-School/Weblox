@@ -135,6 +135,44 @@ spread. Neither candidate cause (bigger TUs, `macos-latest` contention) was
 measured — the run has no per-TU timing. Add one before pinning the next client
 update. These O3 archives are now pinned in `deps/pins.env`.
 
+## Linking on macOS
+
+The `1ef` archive puts ~370 MB of arm64 code into one `__TEXT`:
+
+| Section | Size |
+| --- | --- |
+| `__TEXT` | `0x16ab0000` = 380,043,264 B |
+| `__text` | `0x16147848` = 370,444,360 B |
+
+arm64 `b`/`bl` reach ±128 MB (134,217,728), so a Mach-O image this size cannot
+encode its own calls and the linker must insert branch islands or thunks.
+Measured on `macos-26-arm64`:
+
+| Linker | Result |
+| --- | --- |
+| Apple ld-prime (default) | fails: `fixup error (kind=arm64_b26)` at `_main`+0x34, `displacement=370445196` (run 46439081510) |
+| `ld64.lld --slop_scale=100` | fails: `createThunk: FIXME: thunk range overrun` (run 46448289779) |
+| `ld64.lld --slop_scale=32768` | **not yet measured** |
+| `-ld_classic` | still linking after 28 min; removed in Xcode 27 |
+
+LLD's `--slop_scale` reserves room for thunks (12 B each) at each layout
+boundary; its documented default is **256**. The first pinned value was 100, so
+the change that was meant to reserve more actually reserved less than stock.
+The host objects link before the archive, which puts `_main` early and makes the
+370 MB jump a *forward* branch — the case the budget exists for.
+
+A macOS link attempt is cheap: the leg downloads the pinned archive and links,
+so job 1,419,622,611,167 took **2 m 19 s** end to end. The 4 h figure above is
+the engine compile, not the link.
+
+**Long term.** Upstream is replacing fixed slop with a multipass island/thunk
+planner ([RFC, 2026-10-15](https://discourse.llvm.org/t/lld-mach-o-rfc-a-flexible-multipass-algorithm-for-branch-range-extension/92527));
+PR #193372 already removes the slop reservation and reports `no more space for
+a new thunk`. Expect `--slop_scale` to move or disappear, so re-measure this
+section on an LLVM upgrade. If macOS ever has to link without a cooperating
+linker, the durable answer is to partition the image so no `__TEXT` exceeds
+128 MB (several dylibs), which is the standard relocation-overflow mitigation.
+
 ## Updating to a new client build
 
 Follow [`ENGINE-UPDATE.md`](ENGINE-UPDATE.md) — it is the checklist, including

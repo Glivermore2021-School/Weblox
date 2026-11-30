@@ -115,6 +115,18 @@ registration, and its documented SIMD support is x86-64-only, so it cannot
 replace the macOS ARM64 leg. Codegen time on this module is unmeasured. See
 [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md).
 
+### macOS links 370 MB of arm64 text through a thunk budget
+
+`__TEXT` is `0x16ab0000` (380,043,264 B) and `__text` is `0x16147848`
+(370,444,360 B), past arm64's ±128 MB `b`/`bl` reach. Apple's ld-prime fails
+outright (`fixup error (kind=arm64_b26)` at `_main`+0x34, displacement
+370,445,196 — run 46439081510). `ld64.lld` inserts the thunks, but only within
+its `--slop_scale` budget, and the first pinned value of **100 was below LLD's
+default of 256**, so it failed too (`createThunk: FIXME: thunk range overrun`,
+run 46448289779). A failed macOS link costs **2 m 19 s**, not the 4 h engine
+build: that leg downloads the pinned archive and only links. Details and the
+open measurement in [`docs/ENGINE.md`](docs/ENGINE.md#linking-on-macos).
+
 ### `1ef` changed one import signature
 
 `rbx_wasm_rna_connect_js` gained a 14th argument at the end; `f807` passed 13.

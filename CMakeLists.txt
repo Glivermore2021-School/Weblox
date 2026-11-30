@@ -384,20 +384,21 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     target_link_options(weblox PRIVATE "-Wl,/WHOLEARCHIVE:${ENGINE_LIB}")
   elseif(APPLE)
     target_link_libraries(weblox PRIVATE -Wl,-force_load,"${ENGINE_LIB}")
-    # The 1ef archive puts ~370 MB in __TEXT, well past the arm64 BL range of
-    # +/-128 MB, so calls to the import stubs need branch islands.  Apple's
-    # ld-prime fails instead of inserting them ("fixup error
-    # (kind=arm64_b26)", host-smoke 46439081510) and does so wherever the far
-    # caller lands, so linking order does not help.  ld64.lld inserts the
-    # thunks and links this archive in seconds; -ld_classic also works but was
-    # still linking after 28 minutes and is removed in Xcode 27.
+    # The 1ef archive puts ~370 MB of arm64 code in one __TEXT, past the
+    # +/-128 MB reach of b/bl, so the link needs thunks.  Apple's ld-prime
+    # refuses instead ("fixup error (kind=arm64_b26)", host-smoke 46439081510).
+    # ld64.lld inserts them, but only within the budget set by --slop_scale,
+    # and fails with "createThunk: FIXME: thunk range overrun" when that runs
+    # out (run 46448289779, which used 100).  LLD's default is 256, so that
+    # value reserved *less* than stock.  The host objects link before the
+    # archive, so _main's 370 MB jump is forward -- exactly the case the
+    # budget covers.  32768 thunks * 12 B is under 0.5 MB reserved out of
+    # 128 MB.  Re-check on LLVM upgrades: upstream is replacing fixed slop
+    # with a multipass island/thunk planner.
     find_program(WEBLOX_LD64_LLD NAMES ld64.lld)
     if(WEBLOX_LD64_LLD)
-      # Thunks are placed in slop reserved between subsections; with 370 MB of
-      # text the default reservation runs out ("createThunk: FIXME: thunk range
-      # overrun"), so reserve more.
       target_link_options(weblox PRIVATE
-        "-fuse-ld=${WEBLOX_LD64_LLD}" "-Wl,--slop_scale=100")
+        "-fuse-ld=${WEBLOX_LD64_LLD}" "-Wl,--slop_scale=32768")
     else()
       message(WARNING
         "ld64.lld not found; falling back to -ld_classic. If the link fails "
