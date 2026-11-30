@@ -393,7 +393,11 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     # still linking after 28 minutes and is removed in Xcode 27.
     find_program(WEBLOX_LD64_LLD NAMES ld64.lld)
     if(WEBLOX_LD64_LLD)
-      target_link_options(weblox PRIVATE "-fuse-ld=${WEBLOX_LD64_LLD}")
+      # Thunks are placed in slop reserved between subsections; with 370 MB of
+      # text the default reservation runs out ("createThunk: FIXME: thunk range
+      # overrun"), so reserve more.
+      target_link_options(weblox PRIVATE
+        "-fuse-ld=${WEBLOX_LD64_LLD}" "-Wl,--slop-scale=100")
     else()
       message(WARNING
         "ld64.lld not found; falling back to -ld_classic. If the link fails "
