@@ -92,12 +92,13 @@ Step 3 is the gate that matters: a host that compiles is not a host that runs.
 ## Current state
 
 - Branch `host-c` restored and building; `host-smoke` green on Linux and macOS.
-- `build-engine.yml` is now **static only** and publishes
-  `engine-<platform>-static.tar.zst`. Its default `opt` is `O0` while the port
-  settles; pass `O3` explicitly for anything published to users.
-- The host still consumes the legacy shared assets, because its pins point at
-  them. Switching requires: publish the static set → record each SHA-256 in
-  `deps/pins.env` → point CMake at `libwebloxengine.a` → drop the Windows
-  `source` fallback from `host-smoke.yml`.
-- Until that switch, the legacy shared assets **must not be deleted** — they are
-  the only engine the host can link.
+- `build-engine.yml` is **static only** and publishes
+  `engine-<platform>-static.tar.zst`; the host links that archive by default.
+- The switch is complete: static SHAs are pinned in `deps/pins.env`, a
+  linux-x64 link produces a binary with no engine dependency and a passing
+  smoke test, and `host-smoke` no longer compiles the engine on Windows.
+- `opt` still defaults to `O0` while the port settles. That is a **size**
+  problem, not a speed one: the measured linux-x64 executable is 962 MB.
+  Publish an `O3` set before shipping to users.
+- The legacy shared assets stay published for `-DWEBLOX_ENGINE_LINKAGE=shared`
+  and can be deleted once nothing needs them.

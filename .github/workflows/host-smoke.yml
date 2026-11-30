@@ -76,16 +76,11 @@ jobs:
       - name: Configure
         run: |
           set -euo pipefail
-          # The Windows DLL has no wasm_rt_* exports, so compile the pinned
-          # generated C locally there.  Linux/macOS use the prebuilt bundle.
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            # The DLL has no wasm_rt_* exports; compile generated C locally.
-            cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
-              -DWEBLOX_ENGINE_MODE=source 2>&1 | tee ci-logs/configure.log
-          else
-            cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 \
-              | tee ci-logs/configure.log
-          fi
+          # Every platform consumes the same prebuilt static archive.  Static
+          # archives have no export table, so the wasm_rt_* gap that forced a
+          # local compile on Windows no longer exists.
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 \
+            | tee ci-logs/configure.log
 
       - name: Build
         run: |

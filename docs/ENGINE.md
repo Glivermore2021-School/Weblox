@@ -48,9 +48,15 @@ One Release per client version, tagged exactly `WASM_VERSION`:
 | `engine-macos-arm64.tar.zst` | `.dylib` + `WC.h` (legacy, shared) |
 | `engine-windows-x64.tar.zst` | `.dll` + `.lib` + `WC.h` (legacy, shared) |
 
-The legacy shared assets stay until the host is switched to the static pins;
-they are what `host-c` downloads today. The builder only produces `-static`
-now, and the suffix names the linkage so the two can never be confused.
+The host links the static archive by default (`WEBLOX_ENGINE_LINKAGE=static`).
+The builder only produces `-static`; the legacy shared assets remain published
+solely for `-DWEBLOX_ENGINE_LINKAGE=shared`, and the suffix names the linkage so
+the two can never be confused.
+
+Measured: a linux-x64 static link has **no** engine dependency, bakes in
+170,846 `w2c_WebClient_*` symbols, and passes the smoke test. At `O0` that
+executable is 962 MB, because unoptimised generated C plus whole-archive is
+~1.1 GB of object code. Publish an `O3` set before shipping to users.
 | `engine-linux-x64-debug.tar.zst` | Linux build with trap-site tracing |
 | `generated-c.tar.zst` | `WC*.c`, `WC.h`, `WC-impl.h` — source mode and rebuilds |
 | `WC.h` | the header alone |
