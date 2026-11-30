@@ -1,7 +1,10 @@
-# Weblox C host
+# Weblox — C host
 
 A clean, portable C11 host for the wasm2c-generated Roblox WebClient engine.
 No browser, no C++, no Rust, no generated-source edits.
+
+This branch (`host-c`) is the C host. `main` holds the older Isolated Web App
+build, which is a separate, working artifact — this branch does not replace it.
 
 ## Build
 
@@ -9,34 +12,111 @@ Requires CMake 3.20+, `zstd`, Python 3 and a C11 compiler.
 
 ```sh
 cmake -S . -B build
-cmake --build build
+cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-CMake downloads the pinned engine bundle and `WC.h` from the Release named in
-`deps/pins.env`, verifies SHA-256, and generates import stubs from `WC.h`.
-`WEBLOX_ENGINE_MODE=source` compiles the pinned generated-C bundle locally
-instead of consuming the prebuilt shared library.
+CMake reads `deps/pins.env`, downloads the pinned engine bundle and `WC.h` from
+the Release named by `WASM_VERSION`, verifies SHA-256, and generates the import
+stubs from `WC.h`. A passing smoke test prints `SMOKE_OK`.
+
+Offline: drop the bundle and header into `.cache/engine/` and point
+`WEBLOX_ASSET_DIR` at it — nothing is fetched twice.
+
+## Engine modes
+
+| Mode | Flag | What it does | Use |
+| --- | --- | --- | --- |
+| `prebuilt` | default | downloads `engine-<platform>.tar.zst`, links the shared library | Linux, macOS |
+| `source` | `-DWEBLOX_ENGINE_MODE=source` | downloads `generated-c.tar.zst`, compiles 688 MiB of C locally | Windows, debugging |
+
+`source` defaults to `-DWEBLOX_ENGINE_OPT=O0` because it is a validation gate;
+shipped bundles are built at O3 by `build-engine.yml`.
+
+Why Windows uses `source`: the published DLL exports the `WC.h` API but **not**
+the `wasm_rt_*` runtime, so it cannot satisfy the host's own engine calls.
+Linux and macOS shared libraries export the runtime (31 symbols) and work.
 
 ## Layout
 
-- `src/` — host C sources; imports are named exactly as in generated `WC.h`.
-- `deps/wabt/` — WABT 1.0.42 runtime headers, pinned for ABI compatibility.
-- `deps/pins.env` — every download hash.
-- `cmake/FetchAsset.cmake` — hash-verified download/unpack.
-- `tools/gen_stubs.py` — generates no-op imports from `WC.h`.
-- `tools/make_overlay.py` — build-directory VFS overlay that replaces WABT's
-  no-op atomic wait/notify stubs. The published generated C is never edited.
-  This applies to source-mode builds; prebuilt engine bundles must be rebuilt
-  with the same overlay by CI (`build-engine.yml`) before their atomics work.
-- `src/http.c`, `src/fetch.c`, `src/fs.c` — libcurl HTTP and asset fetch imports,
-  using yyjson for join-reply patching and a queued completion pump.
-- `src/fibers.c`, `src/atomics.c`, `src/thread.c`, `src/futex.c`,
-  `src/mailbox.c`, `src/deferred.c` — JSPI fibers via pinned `deps/minicoro`,
-  SDL3 atomics/futexes, workers and the deferred callback queue. Each fiber
-  saves/restores WABT trap, unwind and exception state.
-- `src/window_sdl.c`, `src/gl.c`, `src/webgpu.c`, `src/webtransport.c` — SDL3
-  window/input, GL ES, Dawn and ngtcp2/nghttp3 layers behind C interfaces.
+| Path | What |
+| --- | --- |
+| `src/` | host sources; imports are named exactly as in generated `WC.h` |
+| `src/host.h`, `src/guest.h` | guest-memory access; every address is a bounds-checked `u32` |
+| `deps/wabt/` | WABT 1.0.42 runtime, pinned for ABI compatibility |
+| `deps/pins.env` | every download hash, single source of truth |
+| `cmake/FetchAsset.cmake` | hash-verified download and unpack |
+| `tools/gen_stubs.py` | generates no-op imports from `WC.h` |
+| `tools/make_overlay.py` | build-directory VFS overlay for WABT's atomic stubs |
+| `.github/workflows/` | `build-engine.yml`, `host-smoke.yml` |
 
-HTTP, SDL3, Dawn and QUIC support are optional at build time: when a library
-is unavailable, those imports stay as generated no-ops.
+## Documentation
+
+| File | Contents |
+| --- | --- |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | the two blocks, import surface, fibers, threads, memory |
+| [`docs/ENGINE.md`](docs/ENGINE.md) | engine pins, how it is built, symbol limits, update procedure |
+| [`docs/CI.md`](docs/CI.md) | both workflows in detail, dependency pinning |
+| [`AGENTS.md`](AGENTS.md) | rules for AI agents — documentation duty, hard constraints |
+
+**Contributors and agents: update this README in the same change that produces a
+new finding.** Add it to the findings list below and, if it needs detail, a file
+under `docs/`.
+
+## Findings
+
+Measured against `version-1ef59424f70d4932` unless stated otherwise.
+
+### Build cost (O3, GitHub-hosted runners)
+
+| Leg | Runner | Duration |
+| --- | --- | --- |
+| macos-arm64 | `macos-latest` (3 vCPU M1) | 78 m 39 s |
+| linux-x64 | `ubuntu-latest` (4 vCPU) | 91 m 31 s |
+| windows-x64 | `windows-latest` (4 vCPU) | 118 m 40 s |
+| total wall clock | 3 runners in parallel | 118 m 53 s |
+
+The per-platform compile is **serial** (one clang at a time over `WC_*.c`), so
+these numbers track single-core speed, not core count — which is why the 3-core
+M1 beats the 4-core Linux box. Parallelising translation units is the single
+biggest available speedup.
+
+### Engine size and symbol surface
+
+- generated C: ~688 MiB, 154,550 functions, ~92 MB of code
+- `engine-linux-x64.so`: 312,664,848 bytes, 169,886 `w2c_WebClient_f*`,
+  31 `wasm_rt_*`, 7 `wasm2c_WebClient_*` exports
+- **Windows cannot export all of them.** PE caps exports at 65,535 and
+  `lld-link` enforces it (`too many exported symbols`). Windows needs a curated
+  list — `WC.h` API + `wasm_rt_*` + the hooks the host actually calls.
+
+### Version resolution
+
+`WASM_VERSION` in `deps/pins.env` is `version-<clientVersionUpload>-RobloxWebClient`.
+That value comes from:
+
+```
+https://clientsettings.roblox.com/v2/client-version/WebClientApp
+```
+
+**Not** `WindowsPlayer` — it reports a different hash (`version-2c6fd5e09aaf4cfa`
+at the same client version) and every `webclient/` asset on that hash returns
+403. Do not scrape `play.roblox.com` either; its HTML carries no version.
+
+### Assets at the CDN root
+
+`WebClient.js` (165,774 B), `WasmPlayer.js` (38,371 B) and
+`audio-processor-fast.js` are served next to `WebClient.wasm`. `WebClient.js`
+builds the `importObject`, so it is the authoritative description of what each
+`w2c_env_*` hook must do. `WasmLoader.js` and `worker-prelude.js` do not exist
+there (403).
+
+## Known constraints
+
+- **WABT version provenance is unconfirmed.** `deps/wabt/` is 1.0.42; the
+  reference engine was generated by `wasm2c` 1.0.36. Runtime and generator must
+  agree on the module ABI. Verify before trusting a mixed pair.
+- **Windows prebuilt is incomplete** until the DLL exports `wasm_rt_*`.
+- **Cloudflare WARP is required** for Roblox reachability from this network.
+- **One engine instance per process** — the module reserves 2 GiB of shared
+  memory before any of its own logic runs.

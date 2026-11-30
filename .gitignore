@@ -14,3 +14,6 @@ data/content/
 
 # Runtime OPFS cache (not committed)
 data/opfs/
+
+# Local engine bundles and downloaded assets (never committed)
+.cache/

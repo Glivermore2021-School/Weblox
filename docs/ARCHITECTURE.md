@@ -1,0 +1,103 @@
+# Architecture
+
+Two blocks, one process.
+
+```
+┌──────────────────────────── host (this repo) ────────────────────────────┐
+│  main.c            event loop, startup, shutdown                         │
+│  window_sdl  gl   SDL3 window/input, GL ES dispatch                      │
+│  http  fetch  fs  libcurl HTTP, asset fetch, VFS                         │
+│  fibers atomics   minicoro fibers, SDL3 atomics/futexes                  │
+│  thread mailbox   workers, cross-thread mailboxes, deferred queue        │
+│  embind asm_const Emscripten ABI shims                                   │
+│  stubs.c          GENERATED: every remaining WC.h import as a no-op      │
+└───────────────────────────────┬──────────────────────────────────────────┘
+                                │  w2c_env_* / wasm_rt_*   (C ABI)
+┌───────────────────────────────▼──────────────────────────────────────────┐
+│  engine: wasm2c output for WebClient.wasm (prebuilt lib or local source)  │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+## The guest boundary
+
+The wasm ABI speaks `u32` addresses into linear memory; the host never treats
+them as pointers. `src/guest.h` is the only way in:
+
+```c
+guest_ptr(u32 address, size_t need)  // bounds-checked, NULL if out of range
+guest_str(u32 address)               // NUL-terminated view or ""
+guest_put_u32 / guest_put_u64
+```
+
+`src/host.h` exposes the four globals that make this work: `g_mem` (shared
+memory), `g_env`, `g_wasi`, and `weblox_instance`. There are **no import
+indices anywhere** in the host — imports are bound by name, from `WC.h`.
+
+## The import surface
+
+`WC.h` declares every host import (317 of them for this build: `w2c_env_*` and
+`g_mem`). The host satisfies them in three tiers:
+
+1. **Implemented for real** — listed in `tools/implemented.txt`, plus groups
+   appended by CMake when a feature is compiled in (OPFS, HTTP, fibers).
+2. **Generated no-ops** — `tools/gen_stubs.py` emits a stub for every import not
+   in that list. A stub traps with `unexpected_import()` and names itself, so a
+   missing feature is loud, not silent.
+3. **Tail-call variants** — `wasm_tailcall_*` declarations are matched against
+   the direct ones; a mismatch is a configure error.
+
+Feature groups are additive, so a build without SDL3 or libcurl still links —
+the corresponding imports stay as stubs and the smoke test still passes.
+
+## Fibers, threads, atomics
+
+The engine is built with pthreads, so it expects a JSPI-style runtime the
+browser normally provides. Here it is emulated:
+
+- `fibers.c` — stackful coroutines via minicoro. Each fiber saves and restores
+  WABT's trap, unwind and exception state, so a trap inside a fiber does not
+  corrupt the caller.
+- `atomics.c` / `futex.c` — wait/notify on SDL3 atomics. The generated C ships
+  no-op stubs for these; `tools/make_overlay.py` redirects them to real
+  implementations through a clang VFS overlay, because the published header is
+  never edited.
+- `thread.c` — `pthread_create` for the engine's worker threads, each with its
+  own instance, memory view and mailbox.
+- `mailbox.c` / `deferred.c` — the postMessage pump and the deferred-callback
+  queue that the engine's event loop drains.
+
+`WASM_RT_MAX_CALL_STACK_DEPTH` defaults to 4096. The engine's own recursion is
+deep; lowering this traps in ordinary gameplay.
+
+## Memory
+
+The module declares a shared memory with a hard 2 GiB reservation made before
+any engine logic runs. Consequences:
+
+- one engine instance per process — a second `instantiate` fails to allocate
+- `wasm_rt_allocate_memory_shared` must be called with the module's declared
+  min/max pages; the host reads them from `WC.h` rather than guessing
+- every host-visible address is an offset in that memory, never a pointer
+
+## Optional backends
+
+Everything that needs a heavy library is optional and detected at configure
+time; when absent, the imports remain stubs and `SMOKE_OK` still prints.
+
+| Backend | Library | Provides |
+| --- | --- | --- |
+| window/input/GL | SDL3 | `window_sdl.c`, `gl.c` |
+| HTTP/assets | libcurl + yyjson | `http.c`, `fetch.c`, `fs.c` |
+| GPU | Dawn (`webgpu_dawn`) | `webgpu.c` |
+| WebTransport | ngtcp2 + nghttp3 | `webtransport.c` |
+
+`cmake/Dependencies.cmake` builds pinned curl and SDL3 from source tarballs when
+system packages are missing, so a runner needs no distro packages.
+
+## What the host does not do
+
+- It does not patch the engine's game logic, and it does not rewrite generated
+  C per platform. Every source-level fix is a shared patch step.
+- It does not implement Luau. Script execution is an add-in built against the
+  engine's own Luau API; the public host has no Lua dependency.
+- It does not embed a browser. There is no JS engine anywhere in this process.
