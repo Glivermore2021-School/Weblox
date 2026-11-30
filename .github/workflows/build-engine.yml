@@ -142,6 +142,7 @@ jobs:
 
       - name: Compile engine objects
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPT: ${{ inputs.opt || 'O0' }}
           DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
         run: |
@@ -162,15 +163,17 @@ jobs:
           [ -n "$cc" ] || { echo "clang not found" >&2; exit 1; }
 
           # SIMDE supplies the wasm SIMD intrinsics used by the generated C.
-          # Download the mirrored tarball: GitHub's archive endpoint reset the
-          # connection on every hosted runner twice on 2026-11-30, while the
-          # identical bytes served from the engine Release downloaded cleanly.
+          # Use gh release download for the mirrored tarball.  Raw curl to
+          # GitHub's archive endpoint returned 1 after receiving the full body
+          # on every hosted runner twice on 2026-11-30; gh handles the release
+          # asset redirect and authentication the same way as generated-C.
           if [ ! -f "$simde/simde/wasm/simd128.h" ]; then
             mkdir -p "$simde"
             tag=$(grep '^WASM_VERSION=' "$root/deps/pins.env" | cut -d= -f2)
             asset=$(grep '^SIMDE_ASSET=' "$root/deps/pins.env" | cut -d= -f2)
-            curl -fL --retry 3 --http1.1 -o "$root/build-ci/simde.tar.gz" \
-              "https://github.com/${{ github.repository }}/releases/download/$tag/$asset"
+            gh release download "$tag" --repo "${{ github.repository }}" \
+              --dir "$root/build-ci" --pattern "$asset" --clobber
+            mv "$root/build-ci/$asset" "$root/build-ci/simde.tar.gz"
             sha=$(grep '^SIMDE_SHA256=' "$root/deps/pins.env" | cut -d= -f2)
             got=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' \
               "$root/build-ci/simde.tar.gz")
