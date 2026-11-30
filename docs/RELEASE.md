@@ -93,12 +93,19 @@ Step 3 is the gate that matters: a host that compiles is not a host that runs.
 
 - Branch `host-c` restored and building; `host-smoke` green on Linux and macOS.
 - `build-engine.yml` is **static only** and publishes
-  `engine-<platform>-static.tar.zst`; the host links that archive by default.
+  `engine-<platform>-static-<opt>.tar.zst`; the host pins the O3 archive.
 - The switch is complete: static SHAs are pinned in `deps/pins.env`, a
   linux-x64 link produces a binary with no engine dependency and a passing
   smoke test, and `host-smoke` no longer compiles the engine on Windows.
-- `opt` still defaults to `O0` while the port settles. That is a **size**
-  problem, not a speed one: the measured linux-x64 executable is 962 MB.
-  Publish an `O3` set before shipping to users.
-- The legacy shared assets stay published for `-DWEBLOX_ENGINE_LINKAGE=shared`
-  and can be deleted once nothing needs them.
+- `opt` still defaults to `O0` in the workflow, but the **O3 set is published
+  and pinned**. The `1ef` build (`46357319020`) took 2 h 25 m (linux),
+  4 h 11 m (macOS) and 1 h 17 m (Windows), 4 h 11 m wall clock — much slower
+  than the `f807` set (`46337305984`: 53 m / 53 m / 1 h 06 m) for reasons not
+  yet measured. The O0 linux-x64 executable is 962 MB; O3 is the shipping
+  artifact.
+- **Static only.** The shared linkage is a legacy path scheduled for removal;
+  no release ships a `.so`, `.dylib` or `.dll`. See
+  `docs/ENGINE-ARTIFACTS.md`.
+- **`build-host` does not exist yet.** CMake builds only the `weblox`
+  executable and has no install rules, host library, `weblox.pc` or
+  `meta.json`. That is the next release-plan step; see `docs/HOST-PARITY.md`.

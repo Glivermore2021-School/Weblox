@@ -146,7 +146,7 @@ jobs:
           OPT: ${{ inputs.opt || 'O0' }}
           DEBUG: ${{ inputs.debug || (github.event_name == 'push' && contains(github.event.head_commit.message, '[debug-engine]')) }}
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           root=$PWD
           gen=$root/build-ci/generated
           obj=$root/build-ci/obj

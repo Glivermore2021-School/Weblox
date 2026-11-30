@@ -27,15 +27,15 @@ Offline: drop the bundle and header into `.cache/engine/` and point
 
 | Mode | Flag | What it does | Use |
 | --- | --- | --- | --- |
-| `prebuilt` | default | downloads `engine-<platform>.tar.zst`, links the shared library | Linux, macOS |
-| `source` | `-DWEBLOX_ENGINE_MODE=source` | downloads `generated-c.tar.zst`, compiles 688 MiB of C locally | Windows, debugging |
+| `prebuilt` | default | downloads `engine-<platform>-static-o3.tar.zst`, links the static archive | all three platforms, shipping |
+| `source` | `-DWEBLOX_ENGINE_MODE=source` | downloads `generated-c.tar.zst`, compiles 688 MiB of C locally | generated-C validation, debugging |
 
 `source` defaults to `-DWEBLOX_ENGINE_OPT=O0` because it is a validation gate;
 shipped bundles are built at O3 by `build-engine.yml`.
 
-Why Windows uses `source`: the published DLL exports the `WC.h` API but **not**
-the `wasm_rt_*` runtime, so it cannot satisfy the host's own engine calls.
-Linux and macOS shared libraries export the runtime (31 symbols) and work.
+Static is the only shipped shape: a `.a`/`.lib` has no export table, so the PE
+65,535-symbol ceiling and the old DLL's missing-`wasm_rt_*` problem do not
+exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 
 ## Layout
 
@@ -47,7 +47,8 @@ Linux and macOS shared libraries export the runtime (31 symbols) and work.
 | `deps/pins.env` | every download hash, single source of truth |
 | `cmake/FetchAsset.cmake` | hash-verified download and unpack |
 | `tools/gen_stubs.py` | generates no-op imports from `WC.h` |
-| `tools/make_overlay.py` | build-directory VFS overlay for WABT's atomic stubs |
+| `tools/make_overlay.py` | old-bundle atomic redirect + trap tracing; the new bundle needs no redirect |
+| `tools/patches/` | pinned wasm2c patches for `1ef` generation |
 | `.github/workflows/` | `build-engine.yml`, `host-smoke.yml` |
 
 ## Documentation
@@ -58,6 +59,13 @@ Linux and macOS shared libraries export the runtime (31 symbols) and work.
 | [`docs/ENGINE.md`](docs/ENGINE.md) | engine pins, how it is built, symbol limits, update procedure |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | release streams, artifact set, build order |
 | [`docs/CI.md`](docs/CI.md) | both workflows in detail, dependency pinning |
+| [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md) | what is inside the wasm, the JS loader contract, the WebGPU discrepancy |
+| [`docs/ENGINE-UPDATE.md`](docs/ENGINE-UPDATE.md) | the per-client engine update runbook |
+| [`docs/INEXPERIENCE.md`](docs/INEXPERIENCE.md) | `InExperience.rbxm` contents, bytecode layout, signatures |
+| [`docs/ENGINE-ARTIFACTS.md`](docs/ENGINE-ARTIFACTS.md) | static-only decision, CI matrix, cross-platform gaps |
+| [`docs/REFERENCE-BUILDS.md`](docs/REFERENCE-BUILDS.md) | builder history and its non-obvious decisions |
+| [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md) | native C-ABI compiler survey and why patched wasm2c wins |
+| [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md) | Pluto → Weblox module map and the missing host package |
 | [`AGENTS.md`](AGENTS.md) | rules for AI agents — documentation duty, hard constraints |
 
 **Contributors and agents: update this README in the same change that produces a
@@ -77,32 +85,90 @@ Measured against `version-1ef59424f70d4932` unless stated otherwise.
 | windows-x64 | `windows-latest` (4 vCPU) | 118 m 40 s |
 | total wall clock | 3 runners in parallel | 118 m 53 s |
 
-The per-platform compile is **serial** (one clang at a time over `WC_*.c`), so
-these numbers track single-core speed, not core count — which is why the 3-core
-M1 beats the 4-core Linux box. Parallelising translation units is the single
-biggest available speedup.
+Those are the **serial** numbers (one clang at a time), kept as the baseline.
+The compile loop is now parallel: the first parallel O3 run (`46337305984`, old
+`f807` bundle) measured **53 m 16 s** on linux-x64, **53 m 03 s** on
+macos-arm64 and **1 h 05 m 54 s** on windows-x64 — total wall clock
+**65 m 54 s**. The parallel O0 run took **21 m 06 s**.
+
+The `1ef` O3 run (`46357319020`) is far slower for the same 32 TUs:
+
+| Leg | `f807` (46337305984) | `1ef` (46357319020) | Ratio |
+| --- | --- | --- | --- |
+| macos-arm64 | 53 m 03 s | **4 h 11 m 02 s** | 4.7x |
+| linux-x64 | 53 m 16 s | **2 h 25 m 08 s** | 2.7x |
+| windows-x64 | 1 h 05 m 54 s | **1 h 17 m 20 s** | 1.2x |
+| total wall clock | 65 m 54 s | **4 h 11 m 13 s** | 3.8x |
+
+The cause is **unknown**. The `1ef` bundle is bigger (generated C ~2.3 GB, wasm
+102,268,042 B), but input size does not explain 4.7x on macOS next to 1.2x on
+Windows, and the run records no per-TU timing. Measuring that before the next
+client update is the open question; see [`docs/ENGINE.md`](docs/ENGINE.md).
 
 For contrast, the **host** gate is fast: `host-smoke` on the prebuilt engine took
 1 m 15 s on `ubuntu-latest` and 2 m 03 s on `macos-latest` (run 46325740516).
 Only the engine build is slow.
 
+`wamrc` (WAMR's AOT compiler) would skip the 2.3 GB C compile, but it is not a
+drop-in: its object output needs the WAMR runtime and native import
+registration, and its documented SIMD support is x86-64-only, so it cannot
+replace the macOS ARM64 leg. Codegen time on this module is unmeasured. See
+[`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md).
+
+### Engine generation is measured
+
+WABT 1.0.42 plus `tools/patches/0001..0003` generated the `1ef` bundle in
+**93 s**: 32 `WC_*.c`, ~2.3 GB; `WC.h` 288,369 B; `WC-impl.h` 8,596,155 B. It
+has **342 imports, 336 declared, 0 missing**, and `WC_16.c` (52 MB) compiles
+with clang in **18 s, 0 errors**. The pinned O3 archives are now the `1ef`
+bundle: linux 96,054,944 B, macos 146,919,770 B, windows 101,579,008 B, and the
+linux archive's `include/WC.h` hashes to the pinned `d44188d6…`. That header
+check is what proves an archive is the `1ef` build and not a stale upload. See
+`docs/ENGINE-PRIOR-ART.md`.
+
 ### Engine size and symbol surface
 
-- generated C: ~688 MiB, 154,550 functions, ~92 MB of code
+- generated C: 32 files, ~2.3 GB on disk, 154,550 functions
 - `engine-linux-x64.so`: 312,664,848 bytes, 169,886 `w2c_WebClient_f*`,
   31 `wasm_rt_*`, 7 `wasm2c_WebClient_*` exports
+- linux-x64 O3 static executable: **296,473,616 bytes** (O0 was 962 MB), no
+  engine dependency, smoke passes
 - **Windows cannot export all of them.** PE caps exports at 65,535 and
   `lld-link` enforces it (`too many exported symbols`). Windows needs a curated
   list — `WC.h` API + `wasm_rt_*` + the hooks the host actually calls.
 
-### The engine imports no WebGPU
+### The old bundle omitted WebGPU; the new generation does not
 
-`grep -c wgpu` over every `WC.h` — the 32-TU generated set and all three
-static archives — returns **0**. The wasm module renders through WebGL ES only,
-so `src/webgpu.c` is a complete Dawn facade (instance, adapter, device, native
-surfaces on Windows/Metal/X11, plus a name dispatcher) that no engine build can
-reach today. Do not invest in it until an engine build actually imports the
-symbols: check `grep -c wgpu WC.h` first.
+Measured on the pinned old `f807` build:
+
+- `WebClient.wasm`: 342 import entries — 336 from `env` (335 functions +
+  memory) and 6 from `wasi_snapshot_preview1`. Of the env functions, **59 are
+  GPU-named** (`wgpu*`, `emwgpu*`, `emscripten_webgpu_get_device`,
+  `getWebGpuTimestampInterval`) and **103 are `gl*`**.
+- `WebClient.js`: the `env` object has 343 keys — 335 env functions + `memory`
+  + 7 WASI functions — with the same **59 GPU** and **103 GL** names. The JS
+  therefore matches the wasm exactly; a grep over the whole file reports more
+  because it also counts wasm exports and helpers.
+- The old pinned `WC.h`: **0** GPU names and 273 unique `w2c_env_*` function
+  names (`memory` excluded; one name, `instance`, is not a wasm import). Of the
+  wasm's 335 env functions, 272 match after undoing wasm2c's `0x5F` mangling.
+  **63 are missing**: the 61-import WebGPU surface (59 GPU-named imports plus
+  `presentBrowserFrame` and `applyPendingBrowserCanvasResize`) and two newer
+  web-client hooks, `js_web_client_ms_since_navigation` and
+  `js_web_client_wasm_cache_state`.
+
+So the client is built with both renderers and selects at runtime
+(`preinitializedWebGPUDevice`), but the old `f807` bundle has the whole WebGPU
+surface stripped and predates two client hooks. `src/webgpu.c` is a complete
+Dawn facade with no caller until that bundle is replaced.
+
+The new `1ef` generation does not have that gap. WABT 1.0.42 plus
+`tools/patches/0001..0003` produced a `WC.h` with **336 declared imports and 0
+missing**; generation took 93 s and `WC_16.c` (52 MB) compiles in 18 s with 0
+errors. See `docs/ENGINE-PRIOR-ART.md`. The O3 archives are still the old
+`f807` bundle, so the shipped engine remains GL-only until they are rebuilt and
+re-pinned. Do not say "the engine imports no WebGPU": that was true only of the
+old generated C.
 
 ### Version resolution
 
@@ -138,12 +204,12 @@ raw UDP sockets in `webtransport.c` (ngtcp2 takes I/O callbacks, not sockets).
   implement the `rbx_wasm_rna_*` WebTransport imports. QUIC is therefore a
   required dependency, and `ngtcp2` + `nghttp3` is curl's only non-experimental
   HTTP/3 stack.
-- **GL ES is the only renderer this engine can use.** Every `WC.h` in the
-  generated set imports **zero** `wgpu*` symbols, so the wasm module never
-  calls WebGPU and `webgpu.c` has no caller; see the finding below. SDL3 is
-  required, Dawn is optional (`-DWEBLOX_DAWN_LIBRARY`). The `WEBLOX_HAVE_*`
-  switches are for bisecting a broken dependency, not for shipping a crippled
-  client.
+- **The wasm supports GL and WebGPU; the generated C is GL-only.** The pinned
+  wasm imports 59 GPU symbols and the loader provides them, but every shipped
+  `WC.h` omits the whole GPU surface. `webgpu.c` is a complete Dawn facade with
+  no caller until the C is regenerated. See the finding below and
+  `docs/ENGINE-SOURCE.md`. SDL3 is required, Dawn is optional
+  (`-DWEBLOX_DAWN_LIBRARY`).
 - Chromium does **not** use Cloudflare's `quiche` (Rust); it uses Google's
   **QUICHE** (C++, little-endian only). Not a fit for a C11 host.
 
@@ -162,20 +228,23 @@ there (403).
   C11 `timespec_get(&ts, TIME_UTC)`. `src/opfs.c` used `_mkdir` without
   `<direct.h>` (run 46328475841) — include added. Both are the same class:
   POSIX-only names reached through an unguarded path.
-- **WABT version provenance is unconfirmed.** `deps/wabt/` is 1.0.42; the
-  reference engine was generated by `wasm2c` 1.0.36. Runtime and generator must
-  agree on the module ABI. Verify before trusting a mixed pair.
-- **Windows resolved engine constants through a DLL it no longer links.**
+- **Generator provenance is pinned; the old bundle is not.** `deps/wabt/` is
+  1.0.42. The new `1ef` generation uses WABT 1.0.42 plus
+  `tools/patches/0001..0003`; it measures 342 imports, 336 declared, 0 missing.
+  The pinned O3 archives and `WC.h` still come from the old `f807` bundle, whose
+  exact generator is unknown. Do not mix the new `WC.h` with the old archive;
+  publish and re-pin the new bundle together.
+- **Windows engine-constant lookup was broken by the static switch (fixed).**
   `dll_constant()` in `src/main.c` called `GetModuleHandleA(
-  "engine-windows-x64.dll")`, but since the static switch there is no DLL, so
-  every Windows smoke run aborted with `missing DLL constant
+  "engine-windows-x64.dll")`, but a static build has no DLL, so every Windows
+  smoke run aborted with `missing DLL constant
   wasm2c_WebClient_max_env_memory` (runs 46337298052, 46339935804,
-  46340068104). The lookup is now compiled only for
-  `-DWEBLOX_ENGINE_LINKAGE=shared` (`WEBLOX_ENGINE_DLL`); static and source
-  builds link the symbols. Hidden by `continue-on-error` on non-Linux legs, so
-  a green run does **not** mean Windows passed.
-- **Windows prebuilt is incomplete** until the DLL exports `wasm_rt_*`
-  (legacy `shared` bundle only; the static archive carries them).
+  46340068104). It is now compiled only for the legacy shared path; static and
+  source builds link the symbols. The failure was hidden by `continue-on-error`
+  on non-Linux legs, which `host-smoke.yml` no longer sets.
+- **Windows prebuilt is no longer incomplete.** The static archive carries the
+  `wasm_rt_*` runtime; the old DLL limitation applied only to the shared
+  bundle.
 - **Cloudflare WARP is required** for Roblox reachability from this network.
 - **One engine instance per process** — the module reserves 2 GiB of shared
   memory before any of its own logic runs.

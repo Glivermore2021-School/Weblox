@@ -43,32 +43,31 @@ One Release per client version, tagged exactly `WASM_VERSION`:
 
 | Asset | What |
 | --- | --- |
-| `engine-<platform>-static.tar.zst` | **the current target**: `.a`/`.lib` + `WC.h` |
-| `engine-linux-x64.tar.zst` | `.so` + `WC.h` (legacy, shared) |
-| `engine-macos-arm64.tar.zst` | `.dylib` + `WC.h` (legacy, shared) |
-| `engine-windows-x64.tar.zst` | `.dll` + `.lib` + `WC.h` (legacy, shared) |
-
-The host links the static archive by default (`WEBLOX_ENGINE_LINKAGE=static`).
-The builder only produces `-static`; the legacy shared assets remain published
-solely for `-DWEBLOX_ENGINE_LINKAGE=shared`, and the suffix names the linkage so
-the two can never be confused.
-
-Measured: a linux-x64 static link has **no** engine dependency, bakes in
-170,846 `w2c_WebClient_*` symbols, and passes the smoke test. At `O0` that
-executable is 962 MB, because unoptimised generated C plus whole-archive is
-~1.1 GB of object code. Publish an `O3` set before shipping to users.
-| `engine-linux-x64-debug.tar.zst` | Linux build with trap-site tracing |
+| `engine-<platform>-static-<opt>.tar.zst` | **the supported shape**: `.a`/`.lib` + `WC.h` |
 | `generated-c.tar.zst` | `WC*.c`, `WC.h`, `WC-impl.h` — source mode and rebuilds |
 | `WC.h` | the header alone |
 
-`build-engine.yml` publishes these. It is `workflow_dispatch`-only (plus a push
-trigger on its own file), with inputs `opt` (default `O3`), `force` and `debug`.
+The opt level is part of the asset name. Without it, a rebuild at a different
+`opt` silently replaces an asset whose SHA-256 is pinned in `deps/pins.env`,
+and every consumer fails hash verification. That happened once; the naming rule
+is the fix.
+
+**Static only.** No `.so`, `.dylib` or `.dll` is produced or shipped. A static
+archive has no export table, so the PE 65,535-symbol ceiling does not exist and
+there is no import library or DLL search path to get wrong. See
+[`ENGINE-ARTIFACTS.md`](ENGINE-ARTIFACTS.md).
+
+Measured: a linux-x64 static link has **no** engine dependency, bakes in
+170,846 `w2c_WebClient_*` symbols, and passes the smoke test. The pinned O3
+executable is **296,473,616 bytes**; the O0 development build was 962 MB,
+because unoptimised generated C plus whole-archive is ~1.1 GB of object code.
 
 ## How it is built
 
 The workflow does **not** run `wasm2c`. It downloads the pinned
 `generated-c.tar.zst`, verifies it, and compiles it — generation happens once
-and is cached as an asset, not repeated per platform.
+and is cached as an asset, not repeated per platform. The generator invocation
+is therefore a manual step in [`ENGINE-UPDATE.md`](ENGINE-UPDATE.md).
 
 Per translation unit:
 
@@ -77,44 +76,42 @@ clang -w -O3 -DWASM_RT_MAX_CALL_STACK_DEPTH=4096 -fno-stack-protector -pipe \
       -ivfsoverlay <overlay> -I<generated> -Ideps/wabt -Isimde [-fPIC] -c WC_<n>.c
 ```
 
-Link per platform:
+The 32 translation units are compiled in parallel (`nproc`, capped at 3 on
+macOS because its runners have 7 GB). Then one archive step per platform:
 
 | OS | Link |
 | --- | --- |
-| Linux | `-shared ... -lm -lpthread` (exports everything by default) |
-| macOS | `-dynamiclib -Wl,-undefined,dynamic_lookup` |
-| Windows | `-shared -fuse-ld=lld -Wl,-FORCE -Wl,-DEF:<exports>` + `-IMPLIB:` |
+| Linux | `llvm-ar rcs libwebloxengine.a *.o` |
+| macOS | `llvm-ar rcs libwebloxengine.a *.o` |
+| Windows | `llvm-ar rcs webloxengine.lib *.o` |
 
-**Patches ride a clang VFS overlay.** The published `WC-impl.h` contains no-op
-atomic wait/notify stubs; `tools/make_overlay.py` substitutes a corrected copy
-at compile time. No released header is ever edited, and every platform gets
-identical code.
+**Atomic symbols.** The old `f807` `WC-impl.h` contains no-op wait/notify
+stubs; `tools/make_overlay.py` substitutes a corrected copy at compile time.
+The new `1ef` header declares `wasm_rt_atomic_*`, and `src/atomics.c`
+implements them, so the new bundle needs no atomic redirect; the overlay still
+provides `--trap-trace`. No released header is ever edited, and every platform
+gets identical code.
 
 ## Symbol surface, and the Windows ceiling
 
-`engine-linux-x64.so` exports 169,886 `w2c_WebClient_f*` functions, 31
-`wasm_rt_*` and 7 `wasm2c_WebClient_*`. ELF and Mach-O have no practical export
-limit, so "everything" is exported by default.
+The old shared `engine-linux-x64.so` exported 169,886 `w2c_WebClient_f*`
+functions, 31 `wasm_rt_*` and 7 `wasm2c_WebClient_*`. Those numbers are kept as
+history.
 
-**PE does have one.** Measured:
+**PE has a hard export limit** — measured:
 
 ```
 lld-link: error: too many exported symbols (got 66000, max 65535)
 ```
 
-65,535 is hard. Consequences:
-
-- Windows must ship a **curated** export list: the `WC.h` API, the 31
-  `wasm_rt_*` symbols, and the specific `f<number>` hooks the host calls.
-- The current Windows DLL is missing `wasm_rt_*`, which is why Windows builds
-  use `WEBLOX_ENGINE_MODE=source`. Adding those 31 names to the `.def` is the
-  fix, and it is small.
-- A static `.lib` has no export table at all, so it sidesteps the cap entirely.
+65,535 is hard, and the module has 169,886 functions, so exporting everything in
+a DLL is impossible. That is why the shared path needed a curated `.def` and
+why it is gone: a static `.lib` has no export table at all. Nothing in the
+supported build depends on a symbol being reachable through an export table.
 
 ## Build cost
 
-O3, GitHub-hosted runners, three legs in parallel — total wall clock **118 m
-53 s**:
+Serial baseline, O3, three legs in parallel — total wall clock **118 m 53 s**:
 
 | Leg | Duration |
 | --- | --- |
@@ -122,26 +119,45 @@ O3, GitHub-hosted runners, three legs in parallel — total wall clock **118 m
 | linux-x64 (4 vCPU) | 91 m 31 s |
 | windows-x64 (4 vCPU) | 118 m 40 s |
 
-The compile loop is serial, one clang at a time, so these numbers track
-single-core speed. Parallelising translation units is the biggest available
-win and is not yet done.
+The compile loop is now parallel. The `f807` O3 run (`46337305984`) measured
+**53 m 16 s** on linux-x64, **53 m 03 s** on macos-arm64 and **1 h 05 m 54 s**
+on windows-x64 — total wall clock **65 m 54 s**. The parallel O0 run took
+**21 m 06 s**.
+
+The `1ef` O3 run (`46357319020`, same 32 TUs) took **2 h 25 m 08 s** on
+linux-x64, **4 h 11 m 02 s** on macos-arm64 and **1 h 17 m 20 s** on
+windows-x64 — total wall clock **4 h 11 m 13 s**, with macOS the critical path.
+
+**Why, unknown.** The `1ef` bundle is larger (generated C ~2.3 GB; wasm
+102,268,042 B), but growth is 4.7x on macOS, 2.7x on Linux and 1.2x on Windows
+against the same 32 translation units, and input size does not explain that
+spread. Neither candidate cause (bigger TUs, `macos-latest` contention) was
+measured — the run has no per-TU timing. Add one before pinning the next client
+update. These O3 archives are now pinned in `deps/pins.env`.
 
 ## Updating to a new client build
 
+Follow [`ENGINE-UPDATE.md`](ENGINE-UPDATE.md) — it is the checklist, including
+the import audit, the pin bump, the generator step and the three-platform gate.
+The short version:
+
 1. resolve `clientVersionUpload` from `/client-version/WebClientApp`
-2. download `WebClient.wasm`, record size and SHA-256
-3. download the new `WC.h`, update `WC_H_SHA256`
-4. re-verify every `f<number>` the host references — **the numbers change**, and
-   a stale one still links, silently calling a different function
-5. re-check the Luau opcode encoding if the executor is built
-6. update `WASM_VERSION` and every `ENGINE_*_SHA256` in the same commit
-7. run `build-engine.yml`, then `host-smoke`
+2. download the wasm and JS; record size and SHA-256
+3. audit imports with `tools/wasm_imports.py` and read `WebClient.js`
+4. regenerate the C with a recorded `wasm2c` version
+5. update every pin in one commit
+6. build the engine at O3 on all three platforms
+7. re-check the 19 named exports (there are no `f<number>` hooks)
+8. run `host-smoke`; all three legs must pass
 
-Steps 4 and 6 are the ones that fail quietly. Treat them as mandatory.
+## Resolved questions
 
-## Open question
-
-`deps/wabt/` vendors **1.0.42**; the reference engine was generated by `wasm2c`
-**1.0.36**. Runtime and generator must agree on the module ABI. Confirm which
-version produced `generated-c.tar.zst` before trusting a mixed pair — do not
-assume the pin is self-consistent just because it links.
+- **Generator.** The old `f807` bundle's generator is unknown; the new `1ef`
+  bundle is WABT **1.0.42** plus `tools/patches/0001..0003`, the same 1.0.42
+  version vendored in `deps/wabt/`. Do not mix generator and runtime versions.
+- **Imports.** The old `f807` `WC.h` misses 63 imports. The new `1ef` `WC.h`
+  declares **336 of 342** and has **0 missing**, including the 61-import WebGPU
+  surface and the two web-client hooks. The O3 archives are still the old
+  bundle; publish the new one and rebuild before claiming WebGPU. See
+  [`ENGINE-SOURCE.md`](ENGINE-SOURCE.md) and
+  [`ENGINE-PRIOR-ART.md`](ENGINE-PRIOR-ART.md).
