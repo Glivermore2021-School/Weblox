@@ -71,6 +71,12 @@ the job is a no-op. Otherwise it:
 4. packages, checks the compressed bundle against `GENERATED_C_SHA256`, and
    uploads `generated-c.tar.zst`.
 
+A standalone `workflow_dispatch` of this file only exists where Actions has
+indexed the workflow, which is the repository's default branch (`main` here,
+not `host-c`). Regenerate from `host-c` by deleting `generated-c.tar.zst` from
+the Release and running `build-engine.yml`; its `generate_c` job recreates it
+before the matrix starts.
+
 The `WC.h` check is the gate: a generator, patch or pin mismatch changes the
 header, and the job fails instead of publishing a bundle that cannot link
 against the pinned header. The bundle check is a second, narrower gate: the
@@ -105,8 +111,10 @@ when the asset already exists (unless `force` is set). A concurrency group
 prevents two runs from racing on the Release asset endpoints.
 
 Each compile is timed individually. The step prints the ten slowest translation
-units and the total CPU-seconds, and uploads the full list as
-`timings-<platform>` (retained with the run even when the build fails). A bare
+units and the totals, and uploads the full list as `timings-<platform>`
+(retained with the run even when the build fails). Each line is
+`<seconds> <bytes> <file>`, so a slow unit can be compared with its size
+instead of guessed at. A bare
 `wait` returns success when a parallel child fails, so the loop waits on every
 pid explicitly and the job fails on the first bad TU instead of archiving an
 incomplete object set. The archive step checks that `rt-wasm-rt-impl.o` is in

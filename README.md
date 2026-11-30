@@ -110,12 +110,24 @@ The `1ef` O3 run (`46357319020`) is far slower for the same 32 TUs:
 
 The cause is **unknown**. The `1ef` bundle is bigger (generated C ~2.3 GB, wasm
 102,268,042 B), but input size does not explain 4.7x on macOS next to 1.2x on
-Windows, and the run records no per-TU timing. Measuring that before the next
+Windows, and that run recorded no per-TU timing. Measuring that before the next
 client update is the open question; see [`docs/ENGINE.md`](docs/ENGINE.md).
 
-For contrast, the **host** gate is fast: `host-smoke` on the prebuilt engine took
-1 m 15 s on `ubuntu-latest` and 2 m 03 s on `macos-latest` (run 46325740516).
-Only the engine build is slow.
+The **O0** run for `1ef` (46494254684, commit `7d7dc20`) now records per-TU
+time and size. Linux measured **17 m 05 s** and Windows **16 m 55 s**;
+`WC_0.c` was the slowest unit at **174 s** (Linux) and **158 s** (Windows), and
+four-job Linux spent 2,231 CPU-seconds on 35 objects. With four jobs the floor
+is `max(174, 2231/4 ≈ 558)`, so **O0 is balanced, not one-TU-bound**. macOS was
+cancelled at 15 m 01 s before any step — the runner-acquisition failure already
+documented below, not a compile result. The O3 run keeps the same artifact
+(`timings-<platform>`, `<seconds> <bytes> <file>`), which is the measurement the
+4 h 11 m anomaly needs.
+
+For contrast, the **host** gate is fast. On the commit that added the pinned
+generator and the fsindex (run 46494254551 for Linux/Windows, 46494254674 for
+macOS), the jobs measured **1 m 17 s** on `ubuntu-latest`, **3 m 21 s** on
+`windows-latest` and **1 m 29 s** on `macos-latest`. Only the engine build is
+slow.
 
 `wamrc` (WAMR's AOT compiler) would skip the 2.3 GB C compile, but it is not a
 drop-in: its object output needs the WAMR runtime and native import
@@ -243,18 +255,29 @@ is the floor" without a second 4 h run.
 
 ### Upstream
 
-The wait/notify change is a draft PR:
-[WebAssembly/wabt#2925](https://github.com/WebAssembly/wabt/pull/2925). It
-ports the emit code and declarations to WABT `main`, documents the embedder
-contract in `wasm2c/README.md`, and carries the shared-memory `_default32`
-suffix fix there. Verified on the port: the same module translates with 2
-`wasm_rt_atomic_wait32` and 3 `wasm_rt_atomic_notify` call sites, and the
-generated `WC.h` is still `d44188d6…`.
+Two draft PRs carry the generated-C fixes to WABT `main`:
 
-The shared-memory SIMD patch (`0002`) is **not** upstreamed: `main` rewrote
-the SIMD template and it needs a separate port. On `main` today, shared-memory
-SIMD generates `v128_load_shared` / `v128_store_shared` calls that its template
-does not define.
+- [WebAssembly/wabt#2925](https://github.com/WebAssembly/wabt/pull/2925) —
+  `memory.atomic.wait32/wait64/notify`, the shared-memory `_default32` suffix
+  fix, and the embedder contract in `wasm2c/README.md`. Verified on the port:
+  the same module translates with 2 `wasm_rt_atomic_wait32` and 3
+  `wasm_rt_atomic_notify` call sites, and the generated `WC.h` is still
+  `d44188d6…`.
+- [WebAssembly/wabt#2926](https://github.com/WebAssembly/wabt/pull/2926) —
+  SIMD loads/stores on shared memories. Lane, splat and zero emitters now go
+  through `GetMemoryAPIString`, and the SIMD template defines `*_shared`
+  helpers (plain copies; wasm SIMD accesses are not atomic). Verified with a
+  `(memory 1 1 shared)` module: the six `v128` access forms compile with **0
+  undefined `v128_*` symbols** and return the expected lanes. Unshared SIMD
+  codegen is unchanged.
+
+`main` still cannot translate `1ef`: it aborts in the shared `UNIMPLEMENTED`
+case for `AtomicWait` / `AtomicNotify` / `CallRef` / `ReturnCallRef`
+(`src/c-writer.cc:4429` at `2cefeba`, measured 2026-11-30). #2925 covers
+wait/notify, so it is necessary but may not be sufficient. Until those land,
+the pinned WABT 1.0.42 plus `tools/patches/0001..0003` is the only generator
+that produces `1ef`, which is why the FetchContent generator, not a fork, is
+the build input.
 
 ### Engine size and symbol surface
 

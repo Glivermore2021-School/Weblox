@@ -142,8 +142,16 @@ windows-x64 — total wall clock **4 h 11 m 13 s**, with macOS the critical path
 **Why, unknown.** The `1ef` bundle is larger (generated C ~2.3 GB; wasm
 102,268,042 B), but growth is 4.7x on macOS, 2.7x on Linux and 1.2x on Windows
 against the same 32 translation units, and input size does not explain that
-spread. Neither candidate cause (bigger TUs, `macos-latest` contention) was
-measured — the run has no per-TU timing. Add one before pinning the next client
+spread. That run had no per-TU timing.
+
+The O0 run (46494254684, commit `7d7dc20`) is the first with it. Linux took
+**17 m 05 s**, Windows **16 m 55 s**; macOS was cancelled after 15 m 01 s before
+any step (runner acquisition). `WC_0.c` was the slowest unit at **174 s** on
+Linux and **158 s** on Windows; the Linux job spent **2,231 CPU-seconds** on 35
+objects, so its four-job floor is `max(174, 2231/4 ≈ 558 s)` — O0 is balanced,
+not one-TU-bound. Each platform uploads `timings-<platform>` with
+`<seconds> <bytes> <file>` lines. The O3 run is the one that has to explain the
+4 h 11 m critical path; read that artifact before pinning the next client
 update. These O3 archives are now pinned in `deps/pins.env`.
 
 ## Linking on macOS

@@ -117,11 +117,20 @@ tools/gen_engine.sh /tmp/WebClient.wasm
 # build-wasm2c/generated/WC*.c, WC.h, WC-impl.h; prints the WC.h SHA-256
 ```
 
-Or dispatch `generate-c.yml`; it does the same in CI and refuses to publish a
-bundle whose `WC.h` differs from `WC_H_SHA256`. The invocation is part of the
-CMake project (`--enable-threads --no-debug-names --module-name=WebClient
---num-outputs=32`); no `--enable-exceptions`, because 1.0.42 enables exception
-handling by default.
+Or run `build-engine.yml` with `generated-c.tar.zst` absent; its `generate_c`
+job does the same in CI and refuses to publish a bundle whose `WC.h` differs
+from `WC_H_SHA256` or whose compressed bytes differ from `GENERATED_C_SHA256`.
+(A standalone `generate-c.yml` dispatch only exists where Actions has indexed
+the file, which is the repository default branch, `main`.) The invocation is
+part of the CMake project (`--enable-threads --no-debug-names
+--module-name=WebClient --num-outputs=32`); no `--enable-exceptions`, because
+1.0.42 enables exception handling by default.
+
+Do not assume a newer WABT works. `main` at `2cefeba` (2026-11-30) aborts in
+`CWriter::Write` at `src/c-writer.cc:4429`, the shared `UNIMPLEMENTED` case for
+`AtomicWait` / `AtomicNotify` / `CallRef` / `ReturnCallRef`. Upstream PRs #2925
+(wait/notify) and #2926 (shared-memory SIMD) port the fixes but are draft; the
+pinned 1.0.42 plus the three patches is the supported generator.
 
 Measured on a Linux x86-64 dev machine: generator build **39 s**, translation
 **47 s**, and the output `WC.h` is byte-identical to the pin. The 93 s figure
@@ -170,6 +179,11 @@ engine from a different client build.
 Dispatch `build-engine.yml` with `opt=O3` and the new `WASM_VERSION`. The
 workflow creates the Release tag if needed. Wait for all three legs; download
 each asset, verify its SHA-256, and fill in the static pins.
+
+Every leg uploads `timings-<platform>` with `<seconds> <bytes> <file>` per
+translation unit plus the runtime objects. Read it before accepting a slow
+build: it names the TU that sets the wall clock and lets size be compared with
+codegen time. The job log prints the same slowest-ten list.
 
 If you are iterating, `opt=O0` is for development only. Never ship it: the
 measured linux-x64 executable is 962 MB at O0.

@@ -224,10 +224,11 @@ jobs:
             esac
             (
               start=$SECONDS
+              size=$(wc -c < "$f")
               if "$cc" $flags -c "$f" -o "$out"; then
-                echo "$((SECONDS - start)) $(basename "$f")" >> "$timings"
+                echo "$((SECONDS - start)) $size $(basename "$f")" >> "$timings"
               else
-                echo "$((SECONDS - start)) $(basename "$f") FAILED" >> "$timings"
+                echo "$((SECONDS - start)) $size $(basename "$f") FAILED" >> "$timings"
                 exit 1
               fi
             ) &
@@ -240,9 +241,10 @@ jobs:
           for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || compile_failed=1; done
           [ -s "$timings" ] \
             || { echo "no translation unit was compiled" >&2; exit 1; }
-          echo "per-TU compile seconds (slowest first):"
+          echo "per-TU compile: seconds bytes file (slowest first)"
           sort -nr "$timings" | head -10
           echo "CPU-seconds in compile: $(awk '{s += $1} END {print s + 0}' "$timings")"
+          echo "input bytes: $(awk '{s += $2} END {print s + 0}' "$timings")"
           [ "$compile_failed" -eq 0 ] \
             || { echo "a translation unit failed to compile" >&2; exit 1; }
           echo "compiled $(ls "$obj"/*.o | wc -l) objects"
