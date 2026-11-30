@@ -115,6 +115,23 @@ registration, and its documented SIMD support is x86-64-only, so it cannot
 replace the macOS ARM64 leg. Codegen time on this module is unmeasured. See
 [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md).
 
+### `1ef` changed one import signature
+
+`rbx_wasm_rna_connect_js` gained a 14th argument at the end; `f807` passed 13.
+`WebClient.js` (`ja`) shows the order is `id, url, certHashes[], count,
+receiveDataPtr, receiveHeadPtr, receiveTailPtr, receiveSlotSize,
+receiveSlotCount`, then four flags (stream-error reporting, `fixConnOwnership`,
+a datagram writable-compat mode, handshake reporting), then the new argument,
+which the JS passes to `setInterval(statsPoll, ms)` as a stats poll period. The
+host uses the first nine and ignores the flags and the interval, since its
+transport is native.
+
+A mechanical arity comparison of all **336** `w2c_env_*` declarations in the
+shipped `WC.h` against the **209** the host defines reports this as the only
+mismatch. It failed all three legs of `host-smoke` 46436190888 with
+`conflicting types for 'w2c_env_rbx_wasm_rna_connect_js'`; the host signature
+now matches, and `docs/ENGINE-UPDATE.md` has the check as a checklist item.
+
 ### Engine generation is measured
 
 WABT 1.0.42 plus `tools/patches/0001..0003` generated the `1ef` bundle in

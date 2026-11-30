@@ -678,13 +678,23 @@ u32 w2c_env_rbx_wasm_rna_is_supported_js(struct w2c_env* env) {
 #endif
 }
 
-/* (id, url, certHashes[], count, ringData, ringHead, ringTail, slotSize,
- *  slotCount, fixConnOwnership, a, b, c, d) */
+/* Argument order, read from WebClient.js `ja(...)` (1ef, 165,774 B):
+ *   id, url, certHashes[], count, receiveDataPtr, receiveHeadPtr,
+ *   receiveTailPtr, receiveSlotSize, receiveSlotCount,
+ *   then four flags and a stats-poll interval.
+ *
+ * 1ef added that 14th argument at the end; f807 passed 13.  The JS hands it
+ * straight to `setInterval(statsPoll, ms)`, so it is a stats poll period, and a
+ * native transport with no timer ignores it.  The four flags are: tenth,
+ * stream-error reporting; eleventh, fixConnOwnership; twelfth, a datagram
+ * writable-compat mode; thirteenth, handshake reporting.  Only the first nine
+ * arguments are used here. */
 void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
                                      u32 hashes, u32 nhashes, u32 data,
                                      u32 head, u32 tail, u32 slot, u32 nslots,
-                                     u32 a, u32 b, u32 c, u32 d) {
-  (void)env; (void)a; (void)b; (void)c; (void)d;
+                                     u32 a, u32 b, u32 c, u32 d,
+                                     u32 stats_interval_ms) {
+  (void)env; (void)a; (void)b; (void)c; (void)d; (void)stats_interval_ms;
   const char* url_text = guest_str(url);
   fprintf(stderr, "[wt] connect id=%u url=%.160s\n", id, url_text);
 
