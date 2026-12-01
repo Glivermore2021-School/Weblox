@@ -1,0 +1,22 @@
+{
+  "host": {
+    "name": "weblox",
+    "version": "@PROJECT_VERSION@",
+    "platform": "@WEBLOX_PLATFORM@",
+    "c_standard": "11"
+  },
+  "engine": {
+    "version": "@PIN_WASM_VERSION@",
+    "mode": "@WEBLOX_ENGINE_MODE@",
+    "linkage": "@WEBLOX_ENGINE_LINKAGE@",
+    "opt": "@WEBLOX_ENGINE_OPT_LABEL@",
+    "asset": "@BUNDLE@",
+    "asset_sha256": "@BUNDLE_SHA@",
+    "wc_h_sha256": "@PIN_WC_H_SHA256@"
+  },
+  "toolchain": {
+    "compiler": "@CMAKE_C_COMPILER_ID@ @CMAKE_C_COMPILER_VERSION@",
+    "cmake": "@CMAKE_VERSION@",
+    "build_type": "@CMAKE_BUILD_TYPE@"
+  }
+}

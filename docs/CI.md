@@ -1,6 +1,6 @@
 # CI
 
-Three GitHub Actions workflows cover the clean C host. All use only stock
+Four GitHub Actions workflows cover the clean C host. All use only stock
 CMake (3.20+), Python 3, `zstd` and a C11 compiler; the macOS leg also needs
 `ld64.lld`, and `generate-c.yml` needs a C++17 compiler because WABT is C++.
 
@@ -107,6 +107,14 @@ Manual (`workflow_dispatch`) builder for the prebuilt engine bundles. Inputs:
 - `publish` — upload the bundle (default true). Set `publish=false` to compile
   and time a bundle without touching the pinned asset; this is the measurement
   mode for `opt=O3`.
+- `wc0_opt` — optimisation for `WC_0.c` only (default empty, i.e. same as
+  `opt`). The name carries the variant
+  (`engine-<platform>-static-o3-wc0o0.tar.zst`), so a demoted unit can never
+  replace a pinned all-O3 asset.
+- `platforms` — comma-separated subset of `linux-x64,macos-arm64,windows-x64`
+  (default `all`). A leg outside the list exits in its second step and uploads
+  no `timings-<platform>` artifact, so a skipped leg cannot be mistaken for a
+  measurement.
 
 Before the toolchain step, each matrix leg resolves the target asset name and
 looks it up on the Release. If it is already published and `force` is not set,
@@ -148,6 +156,26 @@ other carrier.
 If `force` is used, the new archive bytes change: update the corresponding
 `ENGINE_*_SHA256` value in `deps/pins.env` in the same commit, otherwise host
 downloads will fail hash verification.
+
+## `build-host.yml`
+
+Packages the host as the two artifacts in `docs/RELEASE.md`. Manual
+(`workflow_dispatch`) and reusable (`workflow_call`); the three-leg matrix uses
+the shared `verify-toolchain` action and the same `data/meta.json` freshness
+check as `host-smoke`, configures with `CMAKE_INSTALL_PREFIX` pointed at a
+staging directory (the `.pc` bakes it), builds, runs `ctest`, installs and tars
+the result.
+
+Artifact-only: no step uploads to a Release, so a dispatch cannot publish a
+host version. Tagging `weblox-vX.Y.Z` stays manual.
+
+The Linux leg also links a consumer through `pkg-config` and runs it, with the
+engine archive and `WC.h` copied into the staging prefix first (the engine is a
+separate package). That exercises the `.pc` line instead of printing it. macOS
+and Windows skip that step: the macOS link needs thunks and minutes, and the
+Windows third-party archive naming differs by toolchain. Both still build, test
+and package, which links `webloxhost` + the engine through the same path every
+other build uses.
 
 ## Hash pinning
 

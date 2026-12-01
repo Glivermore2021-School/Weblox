@@ -51,27 +51,94 @@ feature the host needs.
 - **WPF UI.** `weblox-ui` is Windows-only C#. It is an executor shell, not a
   renderer; the game's own UI is drawn by the engine.
 
-## The actual gap: there is no host package
+## The host package
 
-`build-host` is missing because the host has no distributable shape yet, not
-because the runtime is empty. `CMakeLists.txt` currently builds one executable
-(`weblox`) and has no `install()` rules, no `webloxhost` library target, no
-`weblox.pc`, and no `meta.json`. `docs/RELEASE.md` describes all four as
-required.
+`build-host` used to be a plan because the host had no distributable shape. It
+has one now.
 
-That is the next concrete piece of host work:
+`CMakeLists.txt` builds `webloxhost` from every source except `main.c`, and
+`weblox` from `main.c` plus that library. The generated import stubs and
+yyjson are compiled **into** the archive: a static archive carries its own
+objects, and CMake cannot fold a linked OBJECT library into one. Install rules
+write headers, the archive, `weblox.pc` and `meta.json`, and
+`.github/workflows/build-host.yml` packages `host-<platform>.tar.zst` and
+`weblox-<platform>.tar.zst` on all three legs.
 
-1. split the host sources into a `webloxhost` static library (everything except
-   `main.c`) and keep `weblox` as the pre-linked binary;
-2. add `install()` rules for headers, the library and `weblox.pc`;
-3. generate `meta.json` recording the engine version, ABI, compiler and opt
-   level;
-4. add `.github/workflows/build-host.yml` that produces
-   `host-<platform>.tar.zst` and `weblox-<platform>.tar.zst`;
-5. link the result on all three platforms before calling it a release.
+### What installs
 
-Until then, `host-smoke` is the only proof the host works, and it proves a
-static link + smoke test, not a playable client.
+Measured on Linux x86-64 (GNU 14.2.0, CMake 3.31.6, Release, pinned `1ef` O3
+archive): 24 files, `libwebloxhost.a` 726,224 B.
+
+```
+prefix/
+  bin/weblox
+  include/wasm-rt.h                 # WC.h includes these two by name
+  include/wasm-rt-exceptions.h
+  include/weblox/*.h                # 16 host headers
+  include/weblox/wasm-rt-impl.h     # included by deferred.h and fibers.h
+  lib/libwebloxhost.a
+  lib/pkgconfig/weblox.pc
+  share/weblox/meta.json            # host/engine pairing + toolchain
+  share/weblox/data/meta.json       # the asset list registered at boot
+```
+
+The engine is **not** in this package. `weblox.pc` names
+`${libdir}/libwebloxengine.a`, so the engine tarball is extracted into the same
+prefix; `WC.h` and the archive come from there. `meta.json` records the pairing
+so a host tarball is never ambiguous about the engine it was built against.
+
+### The link line is the interface
+
+`weblox.pc` is generated from `cmake/weblox.pc.in`. For a Linux build it is:
+
+```
+Cflags: -I${includedir}/weblox -I${includedir}
+Libs: -L${libdir} -Wl,--whole-archive ${libdir}/libwebloxengine.a
+      -Wl,--no-whole-archive -Wl,--whole-archive ${libdir}/libwebloxhost.a
+      -Wl,--no-whole-archive -lSDL3 -lcurl -lngtcp2 -lnghttp3
+      -lngtcp2_crypto_ossl -lssl -lcrypto -lpthread -lm -ldl
+```
+
+Both archives are force-loaded. The engine needs it because it reaches its own
+code through function tables (`docs/ENGINE.md`); the host needs it because it
+carries the generated import stubs, and the engine's imports only exist once
+the engine has been loaded. Backend libraries are appended only when the
+configure that produced the package linked them, so a `.pc` never advertises a
+backend that was skipped.
+
+Three ordering facts are load-bearing, and each was a failing link first:
+
+1. **The host archive is searched after the engine archive.** The engine's
+   unresolved `w2c_env_*` imports are what pull the host's import
+   implementations and stubs out of `libwebloxhost.a`; with the host first they
+   stay undefined.
+2. **`-lm` follows the engine archive.** `--as-needed` drops a libm seen
+   earlier, and `WC_0.o` needs `floorf`.
+3. **`weblox_instance` is defined in `src/mem.c`, not `main.c`.** The archive
+   references it, and a consumer must not have to define a global the library
+   owns.
+
+Verified: a consumer that includes `<weblox/prepare.h>` and links through
+`pkg-config` alone produces a 366,897,576 B binary with no dynamic engine
+dependency, and it runs. That check is Linux-only in CI; the macOS link needs
+thunks and minutes, and the Windows archive naming differs by toolchain.
+
+### What is still open
+
+- **macOS and Windows packaging have not run.** The legs are written; the first
+  `build-host` dispatch is what proves them. Linux is the only leg measured.
+- **Third-party libraries are the consumer's.** `weblox.pc` names SDL3, curl,
+  ngtcp2, nghttp3 and OpenSSL but neither bundles nor locates them. Without
+  them on the default search path the link fails rather than falling back.
+- **The pre-linked binary finds `data/meta.json` relative to its working
+  directory** (`WC_META` overrides it). The tarball ships it next to `bin/`, so
+  run from the unpacked root; there is no executable-relative lookup.
+- **Nothing is published.** `build-host` uploads workflow artifacts only;
+  tagging `weblox-vX.Y.Z` is manual.
+
+`host-smoke` is still the portability gate, and it now links the same library
+the package ships, so the split is covered on all three platforms by every
+push.
 
 ## Port order, when the time comes
 

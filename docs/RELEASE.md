@@ -35,15 +35,23 @@ libraries are shipped. That removes the PE 65,535-export ceiling entirely and
 makes the consumer's link line the only interface.
 
 `weblox.pc` is not optional decoration. A consumer linking
-`host.a` + `engine.a` needs the cycle group and the platform libraries in the
-right order:
+`host.a` + `engine.a` needs both archives force-loaded, in that order, with the
+platform libraries after them:
 
 ```
-Libs: -Wl,--start-group ${libdir}/libwebloxhost.a ${libdir}/libwebloxengine.a \
-      -Wl,--end-group -lSDL3 -lcurl -lngtcp2 -lnghttp3 -lpthread -lm -ldl
+Libs: -L${libdir} -Wl,--whole-archive ${libdir}/libwebloxengine.a \
+      -Wl,--no-whole-archive -Wl,--whole-archive ${libdir}/libwebloxhost.a \
+      -Wl,--no-whole-archive -lSDL3 -lcurl -lngtcp2 -lnghttp3 \
+      -lngtcp2_crypto_ossl -lssl -lcrypto -lpthread -lm -ldl
 ```
 
-Without it, "static library" means "wall of undefined symbols".
+This is the line `cmake/weblox.pc.in` generates for a Linux build with every
+backend linked; the macOS and Windows forms differ (`-force_load`,
+`/WHOLEARCHIVE:`), and a configure that skipped a backend omits its library.
+The order is load-bearing: the engine is refused as a normal archive because it
+reaches its own code through function tables, and the host is searched after it
+so its import stubs answer the engine's unresolved imports. Without the file,
+"static library" means "wall of undefined symbols".
 
 ## Required dependencies
 
@@ -106,6 +114,10 @@ Step 3 is the gate that matters: a host that compiles is not a host that runs.
 - **Static only.** The shared linkage is a legacy path scheduled for removal;
   no release ships a `.so`, `.dylib` or `.dll`. See
   `docs/ENGINE-ARTIFACTS.md`.
-- **`build-host` does not exist yet.** CMake builds only the `weblox`
-  executable and has no install rules, host library, `weblox.pc` or
-  `meta.json`. That is the next release-plan step; see `docs/HOST-PARITY.md`.
+- **`build-host` exists and packages the host.** `cmake --install` now writes
+  `libwebloxhost.a`, the headers, `weblox.pc` and `meta.json`, and
+  `.github/workflows/build-host.yml` produces `host-<platform>.tar.zst` and
+  `weblox-<platform>.tar.zst` as workflow artifacts (never a Release upload).
+  Linux is verified end to end, including a consumer link through
+  `pkg-config`; the macOS and Windows legs have not run yet. See
+  `docs/HOST-PARITY.md`.

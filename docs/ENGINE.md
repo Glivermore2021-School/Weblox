@@ -249,16 +249,61 @@ Measured build-time anchors, same sources, GitHub-hosted runners:
 | whole build at O0 | 17 m 05 s | 16 m 55 s | unknown (leg cancelled) |
 | `WC_0.c` O3/O0 | 23.5x | 23.1x | unknown |
 
-`WC_0.c` at **O1** and **O2** are unmeasured. O2 is expected to stay near O3 on
-a single 1.2 M-line function, because the passes that blow up on it are in both
-pipelines; O1 is expected to land much nearer O0. Both are estimates, so the
-first run should be O1 — it is the level that could actually be kept — not O2.
+**The surgical variant is measured, and it is worth little.** On the 8-core
+x86-64 dev box, back to back in one session with the same clang 19.1.7 and the
+same `-O3`, `WC_0.c` took **5,855 s** as generated and **4,531 s** with
+`#pragma clang optimize off` wrapped around
+`w2c_WebClient_0x5F_wasm_call_ctors_0` — **1.29x, 22.6% less**. The pragma was
+verified in the emitted IR (the wrapped function gets `noinline nounwind
+optnone`, its neighbours keep O3) and the overlay was confirmed in the running
+process, so this is not a missed redirect. Taking the one giant function out of
+the optimiser therefore leaves the other ~154k functions and 94,443 `wrap_*`
+thunks of `WC_0.c` still compiling at O3, and that is where the 23.5x lives.
+
+Those two absolute times are not comparable to the runner table above: this box
+has 7.8 GB of RAM and 19 GB of swap, the all-O3 compile peaked at 4.85 GB
+resident and swapped, and the pragma variant peaked near 1.8 GB. The ratio comes
+from one machine in one session; the runner numbers do not.
+
+**A whole `WC_0.c` at O0 is the only variant that approaches the O0 build
+cost, and it measured 231 s against 5,855 s** (25.3x) in the same session. It
+is not the lighter process while it runs: the O3 compile peaked at 4.85 GB
+resident and O0 was observed at 4.28 GB. Its object (66,661,552 B at O3) is
+0.07% from the pinned archive's `WC_0.o` (66,612,528 B), so the local stand-in
+is the same code.
+
+Its open question is runtime, and the fixed-turn harness answers what it can.
+Three interleaved 600-turn runs per build on an idle box, pinned archive with
+only `WC_0.o` replaced:
+
+| `WC_0.c` | `engine_us_median` | `engine_us_p95` | `ctors_ms` |
+| --- | --- | --- | --- |
+| O3 | 70, 72, 71 | 173, 187, 173 | 51, 53 (cold 249) |
+| ctors `optnone` | 78, 75, 73 | 255, 208, 232 | 54, 68 (cold 260) |
+| O0 | 76, 75, 70 | 185, 199, 154 | 62, 58, 70 |
+
+O0 costs ~4 us per engine turn (71 -> 75 us, +5.6%) and does not measurably
+slow `ctors_ms`. Four microseconds is far below the frame: `present_us_median`
+is 50,225 us on every build because the swap waits on vsync, so the engine phase
+is 0.1% of a turn. This workload therefore cannot show a player-visible
+difference, and equally cannot rule one out — it is not a rendered scene.
+Deciding that needs a visible window with a real frame.
+
+`WC_0.c` at **O1** and **O2** remain unmeasured; O2 is expected to stay near O3
+because the expensive passes run in both pipelines (an estimate, not a
+measurement). If a middle level is ever wanted, O1 is the one to measure, never
+O2.
 
 The decision needs two numbers from the *same* build: compile time and
 `BENCH ctors_ms`. A variant that halves the build and adds 40 ms to startup is
-worth taking; one that adds a second is not. Any non-O3 archive is a different
-artifact name (`engine-<platform>-static-<opt>.tar.zst`), so it cannot replace a
-pinned O3 asset by accident.
+worth taking; one that adds a second is not. `ctors_ms` is 45 ms at O3 on the
+pinned binary (51-70 ms on the larger hybrid binaries measured here), so a
+per-function change can only ever be worth that much; a whole-TU change is felt
+in every frame through the thunks, so it must be judged on `engine_us_median` at
+a fixed turn count (see [Comparing engine builds](#comparing-engine-builds)),
+not on `ctors_ms`. Any non-O3 archive is a different artifact name
+(`engine-<platform>-static-<opt>.tar.zst`), so it cannot replace a pinned O3
+asset by accident.
 
 ## Comparing engine builds
 
@@ -290,7 +335,28 @@ Measured on an 8-core x86-64 dev box with the pinned
 
 `WEBLOX_RUN_MS` is a lower bound on loop duration, not an upper one: the
 deadline is tested between frames, and 84 ms frames turned a 3,000 ms budget
-into 5,912 ms. Compare only same-machine, same-host-binary, same-`RUN_MS` runs.
+into 5,912 ms. It is not the right knob for comparing engines either, because
+the loop contains `SDL_GL_SwapWindow` and `window_sdl.c` requests vsync
+(`SDL_GL_SetSwapInterval(1)`), so a turn can wait on the display rather than on
+the engine.
+
+Use a fixed turn count and compare the engine phase, not the frame:
+
+```
+WEBLOX_RUN_TURNS=600 WEBLOX_WARMUP_TURNS=60 ./build-o3/weblox
+```
+
+`engine_us_median` / `engine_us_p95` cover `weblox_deferred_pump` only; the
+swap has its own `present_us_median`, and the event, HTTP and WebTransport
+pumps are in `host_us_median`. Same machine, same host binary, same turn count.
+
+The old command pair below still works, but `prebuilt` and `source` differ in
+more than the engine optimisation: a `source` build compiles its own copy of the
+WABT runtime into `wc_runtime`, while `prebuilt` links the copy inside the
+archive. For a clean A/B, link the same host objects against two engine
+archives (swap `build/engine/lib/libwebloxengine.a` and relink) so only the
+generated C differs. `weblox_fetch_asset` stamps by hash and will not restore a
+swapped archive, so keep that in a measurement-only build directory.
 
 **The published `-o0` archives are not the pinned module, so they cannot be one
 half of an A/B.** Their `include/WC.h` is 233,354 B / 4,366 lines, SHA-256
@@ -308,18 +374,27 @@ The correct A/B today is Linux-only: `prebuilt` (pinned O3) against
 ```
 cmake -S . -B build-o3 -DCMAKE_BUILD_TYPE=Release
 cmake --build build-o3 -j
-WEBLOX_RUN_MS=3000 ./build-o3/weblox
+WEBLOX_RUN_TURNS=600 WEBLOX_WARMUP_TURNS=60 ./build-o3/weblox
 
 cmake -S . -B build-o0 -DCMAKE_BUILD_TYPE=Release \
   -DWEBLOX_ENGINE_MODE=source -DWEBLOX_ENGINE_OPT=O0
 cmake --build build-o0 -j
-WEBLOX_RUN_MS=3000 ./build-o0/weblox
+WEBLOX_RUN_TURNS=600 WEBLOX_WARMUP_TURNS=60 ./build-o0/weblox
 ```
 
 O0 source compilation of the whole bundle measured 17 m 05 s on a 4-vCPU
 runner. For a per-platform O0 archive, publish one from the pinned bundle
 (`build-engine`, `opt=O0`, `force=true`), pin its three hashes, and only then
 compare archives.
+
+To measure a demoted `WC_0.c` on the real runners without publishing anything,
+dispatch `build-engine` with `publish=false`, `opt=O3` and `wc0_opt=<level>`.
+Only `WC_0.c` takes the second flag, every other unit stays at O3, and the
+asset name carries the variant, so nothing pinned can be overwritten. The
+per-TU timings artifact is `timings-<platform>-wc0<level>`;
+`platforms=linux-x64,windows-x64` skips the macOS leg, whose compile is the
+long pole. A skipped leg uploads no timings artifact, so it cannot be mistaken
+for a measurement.
 
 ## Linking on macOS
 

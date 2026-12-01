@@ -1,0 +1,158 @@
+name: build-host
+
+# Packages the host as the two artifacts docs/RELEASE.md describes:
+#
+#   host-<platform>.tar.zst    include/, lib/libwebloxhost.a, lib/pkgconfig,
+#                              share/weblox/{meta.json,data/meta.json}, meta.json
+#   weblox-<platform>.tar.zst  bin/weblox, data/meta.json, meta.json
+#
+# Artifact-only on purpose: nothing is uploaded to a Release, so a dispatch
+# cannot publish a host version.  Tagging `weblox-vX.Y.Z` stays a manual step
+# after this workflow is green.
+#
+# The engine is a separate package.  `weblox.pc` names
+# `<prefix>/lib/libwebloxengine.a`, so the engine tarball is extracted into the
+# same prefix as the host tarball.
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-host-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            install-lld: 'false'
+          - os: windows-latest
+            platform: windows-x64
+            install-lld: 'false'
+          - os: macos-latest
+            platform: macos-arm64
+            install-lld: 'true'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # macOS links the static engine through ld64.lld; the same requirement as
+      # host-smoke, so the same shared check installs it.
+      - uses: ./.github/actions/verify-toolchain
+        with:
+          install-lld: ${{ matrix.install-lld }}
+
+      # A package must not carry a stale asset list: this is the same check
+      # host-smoke runs, repeated here because this workflow produces the file
+      # that ships.
+      - name: Verify the asset index
+        run: |-
+          set -euo pipefail
+          python3 tools/fsindex_to_meta.py data/WebClient.fsindex.txt "$RUNNER_TEMP/meta.json"
+          cmp -s data/meta.json "$RUNNER_TEMP/meta.json" \
+            || { echo "data/meta.json is stale: regenerate it from data/WebClient.fsindex.txt" >&2; exit 1; }
+
+      # Configure with the prefix it will be installed to: weblox.pc bakes
+      # CMAKE_INSTALL_PREFIX, so installing elsewhere would print a wrong path.
+      - name: Configure
+        run: |-
+          set -euo pipefail
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/stage" 2>&1 | tee ci-logs/configure.log
+
+      - name: Build
+        run: |-
+          set -euo pipefail
+          cmake --build build --config Release 2>&1 | tee ci-logs/build.log
+
+      - name: Test
+        run: |-
+          set -euo pipefail
+          ctest --test-dir build -C Release --output-on-failure 2>&1 \
+            | tee ci-logs/test.log
+
+      - name: Install
+        run: |-
+          set -euo pipefail
+          cmake --install build 2>&1 | tee ci-logs/install.log
+          find stage -type f | sort
+
+      - name: Package
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |-
+          set -euo pipefail
+          mkdir -p dist
+          # Host package: headers, archive, pkg-config, metadata.  Extract into
+          # the prefix the consumer will use.
+          tar -C stage -cf - . | zstd -T0 -19 -q > "dist/host-$PLATFORM.tar.zst"
+          # Pre-linked binary.  The host looks for `data/meta.json` relative to
+          # its working directory, so the tarball carries it next to bin/;
+          # unpack and run from the root, or set WC_META.
+          mkdir -p "dist/weblox-$PLATFORM/bin" "dist/weblox-$PLATFORM/data"
+          cp stage/bin/weblox* "dist/weblox-$PLATFORM/bin/"
+          cp stage/share/weblox/data/meta.json "dist/weblox-$PLATFORM/data/meta.json"
+          cp stage/share/weblox/meta.json "dist/weblox-$PLATFORM/meta.json"
+          tar -C "dist/weblox-$PLATFORM" -cf - . \
+            | zstd -T0 -19 -q > "dist/weblox-$PLATFORM.tar.zst"
+          ls -l dist/*.tar.zst
+
+      # The point of weblox.pc is the link line, so it is exercised rather than
+      # printed.  Linux only: on macOS the same link needs thunks and minutes,
+      # and on Windows the archive naming differs by toolchain.
+      - name: Link a consumer through pkg-config
+        if: matrix.platform == 'linux-x64'
+        run: |-
+          set -euo pipefail
+          # The engine is a separate package installed into the same prefix.
+          cp build/engine/include/WC.h stage/include/
+          cp build/engine/lib/libwebloxengine.a stage/lib/
+          cat > "$RUNNER_TEMP/consumer.c" <<'EOF'
+          #include <stdio.h>
+          #include <weblox/prepare.h>
+
+          int main(void) {
+            printf("sizeof(w2c_WebClient)=%zu\n", sizeof(w2c_WebClient));
+            return 0;
+          }
+          EOF
+          # Third-party libraries are the consumer's, not part of this package:
+          # point the link at whatever this build configured.
+          extra=()
+          for d in build/assets/*-build/lib build/assets/*-build/crypto/*; do
+            [ -d "$d" ] && extra+=("-L$d")
+          done
+          export PKG_CONFIG_PATH="$PWD/stage/lib/pkgconfig"
+          pkg-config --modversion weblox
+          pkg-config --cflags --libs weblox
+          clang -w -o "$RUNNER_TEMP/consumer" "$RUNNER_TEMP/consumer.c" \
+            $(pkg-config --cflags weblox) "${extra[@]}" \
+            $(pkg-config --libs weblox)
+          "$RUNNER_TEMP/consumer"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.platform }}
+          path: dist/*.tar.zst
+          if-no-files-found: error
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-host-logs-${{ matrix.os }}
+          path: ci-logs/
+          if-no-files-found: warn

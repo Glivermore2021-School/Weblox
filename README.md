@@ -24,6 +24,12 @@ stubs from `WC.h`. A passing smoke test prints `SMOKE_OK`.
 Offline: drop the bundle and header into `.cache/engine/` and point
 `WEBLOX_ASSET_DIR` at it — nothing is fetched twice.
 
+`cmake --install` writes the host package: `libwebloxhost.a`, the headers,
+`weblox.pc` and `meta.json`. Configure with the prefix it will be installed to,
+because `weblox.pc` bakes `CMAKE_INSTALL_PREFIX`. The engine is a separate
+package extracted into the same prefix; see
+[`docs/RELEASE.md`](docs/RELEASE.md).
+
 ## Engine modes
 
 | Mode | Flag | What it does | Use |
@@ -55,7 +61,8 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `tools/fsindex_to_meta.py` | converts the client index to the list `vfs.c` registers |
 | `tools/wasm_imports.py` | audits the wasm import section against `WC.h` |
 | `data/` | `WebClient.fsindex.txt` and the generated `meta.json` asset list |
-| `.github/workflows/` | `build-engine.yml`, `generate-c.yml`, `host-smoke.yml` |
+| `.github/workflows/` | `build-engine.yml`, `build-host.yml`, `generate-c.yml`, `host-smoke.yml` |
+| `cmake/meta.json.in`, `cmake/weblox.pc.in` | the packaged host's engine pairing and full link line |
 | `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
 | `.github/actions/engine-release/` | the Release resolver both engine workflows share |
 
@@ -74,7 +81,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/ENGINE-ARTIFACTS.md`](docs/ENGINE-ARTIFACTS.md) | static-only decision, CI matrix, cross-platform gaps |
 | [`docs/REFERENCE-BUILDS.md`](docs/REFERENCE-BUILDS.md) | builder history and its non-obvious decisions |
 | [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md) | native C-ABI compiler survey and why patched wasm2c wins |
-| [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md) | Pluto → Weblox module map and the missing host package |
+| [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md) | Pluto → Weblox module map and the host package |
 | [`AGENTS.md`](AGENTS.md) | rules for AI agents — documentation duty, hard constraints |
 
 **Contributors and agents: update this README in the same change that produces a
@@ -121,8 +128,13 @@ occupancy matches (27,789 s over a 5 h 03 m leg at 3 jobs is 51%; Linux's
 The gap is in the macOS toolchain or runner, not the input. `WC_0.c` is
 3.56 M lines, but the suspect is one function: `__wasm_call_ctors` is 1,217,150
 lines and runs once at instantiation; `init_globals` is 17 lines, and the 745k
-lines earlier attributed to it are data-segment byte arrays. Its O3/O0 ratio is
-23.5x against 4.7x for the whole build. The macOS job used Apple clang 21.0.0
+lines earlier attributed to it are data-segment byte arrays. That TU's O3/O0
+ratio is 23.5x against 4.7x for the whole build — but the one function is not
+where most of it goes: taking `__wasm_call_ctors` out of the optimiser removed
+only 22.6% of `WC_0.c`'s O3 compile time (measured, see
+[below](#opt-level-on-wc_0c-226-from-the-surgical-fix-25x-from-the-whole-tu)).
+The other ~154k functions and 94,443 `wrap_*` thunks in that TU are the bulk.
+The macOS job used Apple clang 21.0.0
 while Linux and Windows used upstream clang 21.1.8 and 20.1.8 and compiled
 `WC_0` in 4,084 s and 3,651 s against 12,832 s. Build speed is active again;
 a 20-minute `WC_30` screen on one Mac (alone, Apple clang vs the preinstalled
@@ -157,12 +169,84 @@ replace the macOS ARM64 leg. Codegen time on this module is unmeasured. See
 `src/main.c` prints `BENCH` lines: `startup_ms`, `preinit_ms` and
 `instantiate_ms` on every run, so `ctest` records the engine-dependent part on
 all three `host-smoke` legs; `ctors_ms`, `prepare_ms`, `first_frame_ms`,
-`loop_ms`, `frame_us` and `turns` are added by a `WEBLOX_RUN_MS` run. First
-sample, 8-core x86-64 dev box, pinned `engine-linux-x64-static-o3.tar.zst`
+`loop_ms`, `frame_us` and `turns` are added by a run of the main loop.
+
+**`WEBLOX_RUN_MS` alone cannot compare two engine builds**, for two measured
+reasons. `frame_us` is `loop_ns / turns` and the loop contains
+`SDL_GL_SwapWindow`; `window_sdl.c` requests vsync with
+`SDL_GL_SetSwapInterval(1)` at window creation, so a turn can be paced by the
+display instead of the engine — two runs of the same host and engine recorded
+`frame_us` 84,461 and 29,820. The duration is also only a lower bound, because
+the deadline is tested between frames: a 3,000 ms budget lasted 5,912 ms.
+
+Use `WEBLOX_RUN_TURNS` instead. A fixed turn count is the same workload on both
+sides, and `WEBLOX_WARMUP_TURNS` discards the first turns so shader compilation
+and allocator warmup stay out of the sample. A timed run then reports the loop
+by phase:
+
+| Field | Interval |
+| --- | --- |
+| `engine_us_median`, `engine_us_p95` | `weblox_deferred_pump`: the rAF turn and deferred callbacks |
+| `host_us_median` | SDL event pump, HTTP pump, WebTransport pump |
+| `present_us_median` | `SDL_GL_SwapWindow` |
+| `samples` | turns recorded after warmup (capped at 200,000) |
+
+`frame_us` is kept for continuity, but `engine_us_median` is the number to
+compare: it excludes the swap and the event pump.
+
+Measured on the same box, 600 turns with 60 warm-up, three interleaved runs:
+`present_us_median=50,2xx`, `engine_us_median=70-78`, `host_us_median=34-38`.
+A turn is 55 ms because the swap waits on the display; the engine phase is 0.1%
+of it. That is the whole reason `frame_us` could not compare two engines.
+
+### Opt level on `WC_0.c`: 22.6% from the surgical fix, 25x from the whole TU
+
+The question was whether the one giant function can be demoted on its own.
+Measured on this 8-core box, same clang 19.1.7, same session, same `-O3`:
+
+| `WC_0.c` build | Wall | vs all-O3 |
+| --- | --- | --- |
+| generated, O3 | 5,855 s | — |
+| `#pragma clang optimize off` around `__wasm_call_ctors` | 4,531 s | 1.29x, 22.6% less |
+| whole TU at O0 | 231 s | 25.3x |
+
+The pragma was verified in the emitted IR (`noinline nounwind optnone` on the
+wrapped function, O3 on its neighbours) and the overlay was confirmed in the
+running process, so this is not a missed redirect. The giant function is
+therefore only ~23% of `WC_0.c`'s O3 bill; the other ~154k functions and 94,443
+`wrap_*` thunks are the rest, and only a whole TU at O0 collects it.
+
+These times are swap-affected (7.8 GB of RAM, 19 GB of swap, 4.85 GB resident
+for the O3 compile) and are not comparable to the runner table above. That the
+local build is the same code is checkable: the pinned archive's `WC_0.o` is
+66,612,528 B and the local O3 object is 66,661,552 B, 0.07% apart on a
+different clang version.
+
+**Runtime does not object to O0.** Three interleaved 600-turn runs per build,
+the pinned archive with only `WC_0.o` swapped, so every other object is
+byte-identical:
+
+| `WC_0.c` | `engine_us_median` | `engine_us_p95` | `ctors_ms` |
+| --- | --- | --- | --- |
+| O3 | 70, 72, 71 | 173, 187, 173 | 51-70 |
+| pragma | 78, 75, 73 | 255, 208, 232 | 54-68 |
+| O0 | 76, 75, 70 | 185, 199, 154 | 58-70 |
+
+`ctors_ms` is higher here than the 45 ms above because these hybrid binaries
+are 369-416 MB against the pinned executable's 296 MB; the extra is page faults
+on first touch, which is also why 180-260 ms outliers appear on every build.
+
+O0 costs about **4 us per engine turn** (+5.6% on a 71 us median) and does not
+slow start-up: `ctors_ms` stays 51-70 ms on all three, with 180-260 ms outliers
+that are cold page-cache faults and appear on every build. But this workload is
+0.1% engine — the swap is 50.2 ms of a 55 ms turn — so the harness can neither
+show nor exclude a player-visible difference: it is not a rendered scene.
+Settling that needs a visible window with a real frame, and the archives for it
+are cheap to produce once a build-machine run is authorized.
+
+First sample, 8-core x86-64 dev box, pinned `engine-linux-x64-static-o3.tar.zst`
 (`WC.h` = `d44188d6…`), SDL3 3.2.10: `startup_ms=223` (210 host, 12 engine),
-and in a 3,000 ms run `ctors_ms=45`, `first_frame_ms=3`, `frame_us=84,461`,
-`turns=70`. The run lasted 5,912 ms because the deadline is only tested between
-84 ms frames, so `WEBLOX_RUN_MS` is a lower bound on loop duration.
+`ctors_ms=45`, `first_frame_ms=3`.
 
 That makes an opt-level escape on `__wasm_call_ctors` measurable from both
 sides: it runs once and costs 45 ms at O3, and the build-side method (O0/O1/O2
@@ -177,6 +261,49 @@ the pinned header is 288,369 B / 5,384 lines / `d44188d6…`. They were uploaded
 O0-vs-O3 timing on them would compare two different modules. The fair A/B is
 `prebuilt` O3 against `source -DWEBLOX_ENGINE_OPT=O0` until an O0 archive is
 published from the pinned bundle and pinned in `deps/pins.env`.
+
+### The host is now a package
+
+`cmake --install` produces the host half of `docs/RELEASE.md`: everything
+except `main.c` is `libwebloxhost.a`, with the generated import stubs and
+yyjson compiled in, plus headers, `weblox.pc` and `meta.json`. The engine stays
+a separate package in the same prefix.
+
+Measured on this Linux x86-64 box (GNU 14.2.0, CMake 3.31.6, Release, pinned
+`1ef` O3 archive): `libwebloxhost.a` is **726,224 B**, and the install tree is
+**24 files** — `bin/weblox`, `include/wasm-rt*.h` (2), `include/weblox/*.h`
+(17), `lib/libwebloxhost.a`, `lib/pkgconfig/weblox.pc`, and
+`share/weblox/{meta.json,data/meta.json}`. The engine archive and `WC.h` are
+not in it.
+
+`weblox.pc` is exercised, not printed. A consumer that includes
+`<weblox/prepare.h>` and links with only the installed headers, the `.pc` and
+the two archives builds and runs: **366,897,576 B**, no dynamic dependency on
+the engine. `pkg-config --modversion weblox` reports `0.1.0`.
+
+Three link-order facts came out of making that work, and each one was a
+failing link first:
+
+- **The host archive must be scanned after the force-loaded engine archive.**
+  The engine's unresolved `w2c_env_*` imports are what pull the host's import
+  implementations and stubs out of `libwebloxhost.a`. With the host first they
+  stay undefined (opfs, http and every stub).
+- **`-lm` must follow the engine archive.** With `--as-needed` a libm seen
+  earlier is dropped before `WC_0.o`'s `floorf` is reached.
+- **`weblox_instance` had to move from `main.c` to `src/mem.c`.** The archive
+  references it; a consumer must not have to define a global the library owns.
+  The first consumer link failed on exactly that symbol.
+
+The `.pc` names only the backends that configure actually linked — the first
+version advertised ngtcp2 without OpenSSL and failed on `SSL_CTX_free`, then
+`ngtcp2_crypto_ossl_free`.
+
+`.github/workflows/build-host.yml` packages `host-<platform>.tar.zst` and
+`weblox-<platform>.tar.zst` on the three legs and uploads artifacts only, so a
+dispatch cannot publish a host version. Its consumer link is Linux-only; the
+macOS and Windows package steps are written but have not run. Details and the
+open items are in
+[`docs/HOST-PARITY.md`](docs/HOST-PARITY.md#the-host-package).
 
 ### macOS links 370 MB of arm64 text through a thunk budget
 

@@ -26,8 +26,9 @@
 #include <windows.h>
 #endif
 
-// g_mem, g_env and g_wasi are defined by the generated stubs.c.
-w2c_WebClient* weblox_instance;
+// g_mem, g_env and g_wasi are defined by the generated stubs.c;
+// weblox_instance lives in mem.c, with the rest of the shared host state, so a
+// consumer of libwebloxhost.a does not have to define it.
 
 #ifdef WEBLOX_HAVE_SDL3
 static void main_turn(void* arg) {
@@ -133,6 +134,29 @@ static void free_memory(void) {
 #endif
 }
 
+// Frame samples are kept per turn so the comparison between two engine builds
+// can use a median instead of a mean over wildly different frames.  The array
+// is bounded: a run may ask for more turns than this, it just stops recording.
+#define BENCH_SAMPLE_LIMIT 200000
+
+static int cmp_ll(const void* a, const void* b) {
+  const long long x = *(const long long*)a;
+  const long long y = *(const long long*)b;
+  return (x > y) - (x < y);
+}
+
+// pct-th percentile of a microsecond sample array; 0 when there is no sample.
+static long long percentile_us(const long long* values, int count, int pct) {
+  if (!values || count <= 0) return 0;
+  long long* sorted = malloc((size_t)count * sizeof *sorted);
+  if (!sorted) return 0;
+  memcpy(sorted, values, (size_t)count * sizeof *sorted);
+  qsort(sorted, (size_t)count, sizeof *sorted, cmp_ll);
+  const long long at = sorted[(long long)(count - 1) * pct / 100];
+  free(sorted);
+  return at;
+}
+
 int main(void) {
   const long long t_start = now_ns();
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -166,7 +190,12 @@ int main(void) {
          (t_instantiate - t_preinit) / 1000000);
 
   const char* run_ms = getenv("WEBLOX_RUN_MS");
-  if (run_ms && *run_ms && weblox_instance) {
+  const char* run_turns_env = getenv("WEBLOX_RUN_TURNS");
+  const char* warm_env = getenv("WEBLOX_WARMUP_TURNS");
+  const int run_turns =
+      (run_turns_env && *run_turns_env) ? atoi(run_turns_env) : 0;
+  const int warmup_turns = (warm_env && *warm_env) ? atoi(warm_env) : 0;
+  if (((run_ms && *run_ms) || run_turns > 0) && weblox_instance) {
 #ifdef WEBLOX_HAVE_SDL3
     // ctors is the one 1.2 M-line run-once function; timing it separately is
     // what tells an opt-level change on that function apart from the run loop.
@@ -178,19 +207,47 @@ int main(void) {
     const long long t_prepare = now_ns();
     void* root = weblox_run_on_root(&inst, main_turn, &inst);
     const long long t_root = now_ns();
+    // A fixed turn count is the comparable workload: with a wall-clock budget
+    // the number of turns itself depends on frame time, which is the quantity
+    // under test.
+    const int sample_cap = run_turns > 0 && run_turns < BENCH_SAMPLE_LIMIT
+                               ? run_turns
+                               : BENCH_SAMPLE_LIMIT;
+    long long* sample_buf =
+        malloc((size_t)sample_cap * 3 * sizeof *sample_buf);
+    long long* engine_us = sample_buf;
+    long long* present_us = sample_buf ? sample_buf + sample_cap : NULL;
+    long long* host_us = sample_buf ? sample_buf + 2 * sample_cap : NULL;
+    int samples = 0;
     int turns = 0;
     long long first_frame_ns = 0;
     const long long t_loop = now_ns();
-    long long deadline = wall_ms() + atoi(run_ms);
-    while (wall_ms() < deadline) {
+    const long long deadline =
+        wall_ms() + (run_ms && *run_ms ? atoi(run_ms) : 0);
+    while (run_turns > 0 ? turns < run_turns : wall_ms() < deadline) {
+      const long long p_start = now_ns();
       weblox_window_pump();
+      const long long p_pump = now_ns();
+      // The engine's rAF turn and any deferred callbacks run here.
       weblox_deferred_pump(&inst);
+      const long long p_engine = now_ns();
 #ifdef WEBLOX_USE_HTTP
       weblox_http_pump(&inst);
 #endif
       wt_pump();
+      const long long p_host = now_ns();
+      // window_sdl.c sets SDL_GL_SetSwapInterval(1), so this can block on the
+      // display.  Measuring it apart from the engine turn is what makes the
+      // engine number comparable between two builds.
       weblox_window_present();
-      if (first_frame_ns == 0) first_frame_ns = now_ns() - t_root;
+      const long long p_present = now_ns();
+      if (first_frame_ns == 0) first_frame_ns = p_present - t_root;
+      if (sample_buf && turns >= warmup_turns && samples < sample_cap) {
+        engine_us[samples] = (p_engine - p_pump) / 1000;
+        host_us[samples] = (p_pump - p_start + p_host - p_engine) / 1000;
+        present_us[samples] = (p_present - p_host) / 1000;
+        ++samples;
+      }
       ++turns;
       if (weblox_window_should_close()) break;
 #ifdef WEBLOX_HAVE_SDL3
@@ -206,13 +263,21 @@ int main(void) {
     {
       const long long loop_ns = now_ns() - t_loop;
       printf("BENCH ctors_ms=%lld prepare_ms=%lld first_frame_ms=%lld"
-             " loop_ms=%lld frame_us=%lld turns=%d\n",
+             " loop_ms=%lld frame_us=%lld turns=%d"
+             " engine_us_median=%lld engine_us_p95=%lld"
+             " present_us_median=%lld host_us_median=%lld samples=%d\n",
              (t_ctors - t_ctors_begin) / 1000000,
              (t_prepare - t_ctors) / 1000000,
              first_frame_ns / 1000000,
              loop_ns / 1000000,
              turns > 0 ? loop_ns / (1000 * (long long)turns) : 0,
-             turns);
+             turns,
+             percentile_us(engine_us, samples, 50),
+             percentile_us(engine_us, samples, 95),
+             percentile_us(present_us, samples, 50),
+             percentile_us(host_us, samples, 50),
+             samples);
+      free(sample_buf);
     }
 #ifdef WEBLOX_HAVE_SDL3
     if (root) weblox_root_free(root);

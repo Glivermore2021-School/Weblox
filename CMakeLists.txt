@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(weblox LANGUAGES C)
+project(weblox VERSION 0.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -41,6 +41,16 @@ set_property(CACHE WEBLOX_ENGINE_LINKAGE PROPERTY STRINGS static shared)
 # an engine-vs-engine comparison.  A/B timing therefore runs as prebuilt O3
 # against `-DWEBLOX_ENGINE_MODE=source -DWEBLOX_ENGINE_OPT=O0`, which compiles
 # the same pinned generated C.  See docs/ENGINE.md, "Comparing engine builds".
+# Package identity.  One name per platform, shared by the install tree, the
+# pkg-config file and meta.json; the engine assets use the same three names.
+if(WIN32)
+  set(WEBLOX_PLATFORM windows-x64)
+elseif(APPLE)
+  set(WEBLOX_PLATFORM macos-arm64)
+else()
+  set(WEBLOX_PLATFORM linux-x64)
+endif()
+
 if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   if(WIN32)
     set(BUNDLE engine-windows-x64-static-o3.tar.zst)
@@ -156,8 +166,10 @@ if(NOT EXISTS "${YYJSON_DIR}/src/yyjson.c")
     file(REMOVE_RECURSE ${yyjson_root})
   endif()
 endif()
-add_library(yyjson STATIC "${YYJSON_DIR}/src/yyjson.c")
-target_include_directories(yyjson PUBLIC "${YYJSON_DIR}/src")
+# Compiled into `webloxhost` rather than into an archive of its own: the
+# installed host archive has to be self-contained (docs/RELEASE.md).
+set(YYJSON_SOURCE "${YYJSON_DIR}/src/yyjson.c")
+set(YYJSON_INCLUDE "${YYJSON_DIR}/src")
 
 # Fibers, atomics and workers need SDL3 and minicoro.
 set(FIBER_SOURCES "")
@@ -278,9 +290,13 @@ execute_process(
 if(NOT rc EQUAL 0)
   message(FATAL_ERROR "gen_stubs.py failed")
 endif()
-# OBJECT so the engine library's unresolved imports are always satisfied.
+# The stubs are compiled twice on purpose.  The installed `webloxhost` archive
+# must answer the engine's unresolved imports on its own (a consumer has no
+# stubs.c), so a copy goes into the archive; the executable links this OBJECT
+# library instead, because the engine's imports are only known after the host
+# archive has been scanned and an OBJECT member is always present.
 add_library(wc_stubs OBJECT "${STUBS}")
-target_include_directories(wc_stubs PUBLIC "${ENGINE_SRC}" "${WABT_DIR}")
+target_include_directories(wc_stubs PRIVATE "${ENGINE_SRC}" "${WABT_DIR}")
 
 # ---------------------------------------------------------------------------
 # WABT runtime: only needed where the engine library does not export it.
@@ -302,82 +318,90 @@ if(WEBLOX_ENGINE_MODE STREQUAL "source")
 endif()
 
 # ---------------------------------------------------------------------------
-# Host binary.
+# Host library and binary.
+#
+# Everything except `main.c` is `webloxhost`, so a consumer can link the host
+# and the engine into its own binary.  The import stubs and yyjson are compiled
+# in, not linked: a static archive carries its own objects, and both are needed
+# by the archive itself, not only by this executable.
 # ---------------------------------------------------------------------------
 find_package(Threads REQUIRED)
 
-add_executable(weblox
-  src/main.c src/mem.c src/imports.c src/asm_const.c
+set(WEBLOX_HOST_SOURCES
+  "${STUBS}"
+  "${YYJSON_SOURCE}"
+  src/mem.c src/imports.c src/asm_const.c
   src/embind.c src/host_info.c src/prepare.c src/vfs.c
   ${HTTP_SOURCES} ${FIBER_SOURCES}
   src/window_sdl.c src/gl.c src/webgpu.c src/webtransport.c)
-target_include_directories(weblox PRIVATE
+
+add_library(webloxhost STATIC ${WEBLOX_HOST_SOURCES})
+target_include_directories(webloxhost PUBLIC
   "${ENGINE_SRC}" "${WABT_DIR}" "${CMAKE_CURRENT_LIST_DIR}/src"
-  "${CMAKE_CURRENT_LIST_DIR}/deps/minicoro")
+  "${CMAKE_CURRENT_LIST_DIR}/deps/minicoro" "${YYJSON_INCLUDE}")
 # Dev builds find the committed asset list (data/meta.json) from any cwd,
 # including ctest in the build directory.  Only used as a VFS fallback.
-target_compile_definitions(weblox PRIVATE
+target_compile_definitions(webloxhost PRIVATE
   "WEBLOX_SOURCE_DIR=\"${CMAKE_CURRENT_LIST_DIR}\"")
-target_link_libraries(weblox PRIVATE wc_stubs Threads::Threads yyjson)
-if(NOT WIN32)
-  target_link_libraries(weblox PRIVATE m)
-endif()
+
+add_executable(weblox src/main.c)
+target_link_libraries(weblox PRIVATE wc_stubs Threads::Threads)
 if(SDL3_FOUND)
-  target_compile_definitions(weblox PRIVATE WEBLOX_HAVE_SDL3=1)
-  target_link_libraries(weblox PRIVATE ${WEBLOX_SDL3_LIB})
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_SDL3=1)
+  target_link_libraries(webloxhost PRIVATE ${WEBLOX_SDL3_LIB})
 endif()
 if(CURL_FOUND)
-  target_compile_definitions(weblox PRIVATE WEBLOX_USE_HTTP=1)
-  target_link_libraries(weblox PRIVATE ${WEBLOX_CURL_LIB})
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_USE_HTTP=1)
+  target_link_libraries(webloxhost PRIVATE ${WEBLOX_CURL_LIB})
 endif()
 
 # Optional native backends.  The WEBLOX_HAVE_* defines are set in
 # cmake/Dependencies.cmake only when a real library is actually linked.
 if(WEBLOX_HAVE_DAWN)
-  target_compile_definitions(weblox PRIVATE WEBLOX_HAVE_DAWN=1)
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_DAWN=1)
   if(WEBLOX_HAVE_DAWN_SURFACE)
-    target_compile_definitions(weblox PRIVATE WEBLOX_HAVE_DAWN_SURFACE=1)
+    target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_DAWN_SURFACE=1)
   endif()
-  target_include_directories(weblox PRIVATE "${WEBLOX_WEBGPU_HEADER}"
+  target_include_directories(webloxhost PUBLIC "${WEBLOX_WEBGPU_HEADER}"
     "${WEBLOX_DAWN_INCLUDE_DIR}")
-  target_link_libraries(weblox PRIVATE "${WEBLOX_WEBGPU_DAWN_LIB}")
+  target_link_libraries(webloxhost PRIVATE "${WEBLOX_WEBGPU_DAWN_LIB}")
 endif()
 if(WEBLOX_HAVE_NGHTTP3)
-  target_compile_definitions(weblox PRIVATE WEBLOX_HAVE_NGHTTP3=1)
-  target_include_directories(weblox PRIVATE ${WEBLOX_NGHTTP3_INCLUDE_DIRS})
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_NGHTTP3=1)
+  target_include_directories(webloxhost PUBLIC ${WEBLOX_NGHTTP3_INCLUDE_DIRS})
   add_library(weblox_nghttp3 STATIC IMPORTED GLOBAL)
   set_target_properties(weblox_nghttp3 PROPERTIES
     IMPORTED_LOCATION "${WEBLOX_NGHTTP3_ARCHIVE}")
-  target_link_libraries(weblox PRIVATE weblox_nghttp3)
+  target_link_libraries(webloxhost PRIVATE weblox_nghttp3)
 endif()
 if(WIN32 AND WEBLOX_HAVE_NGHTTP3)
   # Pinned builds are static; headers otherwise declare dllimport symbols.
-  target_compile_definitions(weblox PRIVATE NGHTTP3_STATICLIB=1)
+  target_compile_definitions(webloxhost PUBLIC NGHTTP3_STATICLIB=1)
 endif()
 if(WIN32 AND WEBLOX_HAVE_NGTCP2)
-  target_compile_definitions(weblox PRIVATE NGTCP2_STATICLIB=1)
+  target_compile_definitions(webloxhost PUBLIC NGTCP2_STATICLIB=1)
 endif()
 if(WEBLOX_HAVE_NGTCP2)
-  target_compile_definitions(weblox PRIVATE WEBLOX_HAVE_NGTCP2=1)
-  target_include_directories(weblox PRIVATE ${WEBLOX_NGTCP2_INCLUDE_DIRS})
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_NGTCP2=1)
+  target_include_directories(webloxhost PUBLIC ${WEBLOX_NGTCP2_INCLUDE_DIRS})
   add_library(weblox_ngtcp2 STATIC IMPORTED GLOBAL)
   set_target_properties(weblox_ngtcp2 PROPERTIES
     IMPORTED_LOCATION "${WEBLOX_NGTCP2_ARCHIVE}")
-  target_link_libraries(weblox PRIVATE weblox_ngtcp2)
+  target_link_libraries(webloxhost PRIVATE weblox_ngtcp2)
 endif()
 if(WEBLOX_HAVE_NGTCP2_TLS)
-  target_compile_definitions(weblox PRIVATE WEBLOX_HAVE_NGTCP2_TLS=1)
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_NGTCP2_TLS=1)
   add_library(weblox_ngtcp2_crypto STATIC IMPORTED GLOBAL)
   set_target_properties(weblox_ngtcp2_crypto PROPERTIES
     IMPORTED_LOCATION "${WEBLOX_NGTCP2_CRYPTO_ARCHIVE}")
-  target_link_libraries(weblox PRIVATE weblox_ngtcp2_crypto OpenSSL::SSL OpenSSL::Crypto)
+  target_link_libraries(webloxhost PRIVATE weblox_ngtcp2_crypto OpenSSL::SSL OpenSSL::Crypto)
 endif()
 if(WIN32 AND WEBLOX_HAVE_NGTCP2)
-  target_link_libraries(weblox PRIVATE ws2_32)
+  target_link_libraries(webloxhost PRIVATE ws2_32)
 endif()
 
 if(WEBLOX_ENGINE_MODE STREQUAL "source")
-  target_compile_definitions(weblox PRIVATE WEBLOX_SOURCE_MODE=1)
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_SOURCE_MODE=1)
   target_link_libraries(weblox PRIVATE wc_generated wc_runtime)
 elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   # The archive carries the WABT runtime, so wc_runtime is deliberately not
@@ -427,7 +451,7 @@ elseif(WIN32)
   target_link_options(weblox PRIVATE "-Wl,/STACK:8388608")
   # Only a shared Windows engine needs name-based constant lookup (WC.h does not
   # declare __declspec(dllimport)); static and source builds link them directly.
-  target_compile_definitions(weblox PRIVATE WEBLOX_ENGINE_DLL=1)
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_ENGINE_DLL=1)
   add_library(weblox_engine_lib SHARED IMPORTED)
   set_target_properties(weblox_engine_lib PROPERTIES
     IMPORTED_LOCATION "${ENGINE_SRC}/${ENGINE_SHARED}"
@@ -457,6 +481,112 @@ else()
   target_link_libraries(weblox PRIVATE "-l:${ENGINE_SHARED}")
   set_target_properties(weblox PROPERTIES BUILD_RPATH "$ORIGIN/engine")
 endif()
+
+# The host archive is scanned last, after the engine archive has been
+# force-loaded.  That order is what makes the imports resolve in one pass: the
+# engine's unresolved `w2c_env_*` symbols are known by the time the host archive
+# is searched, so its import implementations and stubs are pulled by name, and
+# host→engine references are already satisfied by objects in the link.
+# `wc_stubs` above is still needed for this executable: the stubs copied into
+# the archive are a consumer's copy, and an archive member is only pulled when
+# something already refers to it.
+target_link_libraries(weblox PRIVATE webloxhost)
+
+# libm has to follow the engine archive, not precede it: the generated C uses
+# floorf/pow and the link is --as-needed, so a libm seen earlier is dropped
+# before the object that needs it is scanned.
+if(NOT WIN32)
+  target_link_libraries(weblox PRIVATE m)
+endif()
+
+# ---------------------------------------------------------------------------
+# Install: the host package described in docs/RELEASE.md.
+#
+# `webloxhost` is the linkable archive; the engine is a separate package that
+# installs `WC.h` and its archive into the same prefix.  `weblox.pc` carries
+# the whole link line because both archives are static and reference each
+# other, and because the engine must be force-loaded rather than pulled on
+# demand (docs/ENGINE.md, macOS linking).
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+
+if(WEBLOX_ENGINE_MODE STREQUAL "source")
+  set(WEBLOX_ENGINE_OPT_LABEL "${WEBLOX_ENGINE_OPT}")
+elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
+  # The pinned static asset name literally ends in `-static-o3`.
+  set(WEBLOX_ENGINE_OPT_LABEL "O3")
+else()
+  # The legacy shared assets do not record an opt level.
+  set(WEBLOX_ENGINE_OPT_LABEL "unknown")
+endif()
+if(NOT BUNDLE)
+  set(BUNDLE generated-c.tar.zst)
+endif()
+if(NOT BUNDLE_SHA)
+  set(BUNDLE_SHA "${PIN_GENERATED_C_SHA256}")
+endif()
+
+configure_file(cmake/meta.json.in "${CMAKE_BINARY_DIR}/meta.json" @ONLY)
+
+# Platform link line.  `${libdir}` is left for pkg-config to expand.
+#
+# The system list mirrors what this build actually linked: a backend that was
+# skipped at configure time is not named, because naming it would print a link
+# line that cannot work on a machine without it.
+set(WEBLOX_PC_SYSTEM_LIBS "-lSDL3 -lcurl")
+if(WEBLOX_HAVE_NGTCP2)
+  string(APPEND WEBLOX_PC_SYSTEM_LIBS " -lngtcp2")
+endif()
+if(WEBLOX_HAVE_NGHTTP3)
+  string(APPEND WEBLOX_PC_SYSTEM_LIBS " -lnghttp3")
+endif()
+if(WEBLOX_HAVE_NGTCP2_TLS)
+  string(APPEND WEBLOX_PC_SYSTEM_LIBS " -lngtcp2_crypto_ossl -lssl -lcrypto")
+endif()
+if(WIN32)
+  set(WEBLOX_PC_WHOLE_ENGINE "-Wl,/WHOLEARCHIVE:\${libdir}/webloxengine.lib")
+  set(WEBLOX_PC_WHOLE_HOST "-Wl,/WHOLEARCHIVE:\${libdir}/webloxhost.lib")
+  string(APPEND WEBLOX_PC_SYSTEM_LIBS " -lws2_32")
+elseif(APPLE)
+  set(WEBLOX_PC_WHOLE_ENGINE "-Wl,-force_load,\${libdir}/libwebloxengine.a")
+  set(WEBLOX_PC_WHOLE_HOST "-Wl,-force_load,\${libdir}/libwebloxhost.a")
+  # ~370 MB of arm64 text is past +/-128 MB b/bl reach; see the engine block.
+  string(APPEND WEBLOX_PC_SYSTEM_LIBS
+    " -fuse-ld=ld64.lld -Wl,--slop_scale=4000000 -lpthread -lm")
+else()
+  set(WEBLOX_PC_WHOLE_ENGINE
+    "-Wl,--whole-archive \${libdir}/libwebloxengine.a -Wl,--no-whole-archive")
+  set(WEBLOX_PC_WHOLE_HOST
+    "-Wl,--whole-archive \${libdir}/libwebloxhost.a -Wl,--no-whole-archive")
+  string(APPEND WEBLOX_PC_SYSTEM_LIBS " -lpthread -lm -ldl")
+endif()
+configure_file(cmake/weblox.pc.in "${CMAKE_BINARY_DIR}/weblox.pc" @ONLY)
+
+set(WEBLOX_PUBLIC_HEADERS
+  src/abort_debug.h src/asm_const.h src/atomics.h src/deferred.h
+  src/embind.h src/fibers.h src/fs.h src/gl.h src/guest.h src/host.h
+  src/http.h src/prepare.h src/vfs.h src/webgpu.h src/webtransport.h
+  src/window.h)
+
+install(TARGETS webloxhost ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(TARGETS weblox RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES ${WEBLOX_PUBLIC_HEADERS}
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/weblox")
+# WC.h includes these two by name, so they install next to it, not next to the
+# host headers.  wasm-rt-impl.h is included by deferred.h and fibers.h.
+install(FILES "${WABT_DIR}/wasm-rt.h" "${WABT_DIR}/wasm-rt-exceptions.h"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(FILES "${WABT_DIR}/wasm-rt-impl.h"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/weblox")
+install(FILES "${CMAKE_BINARY_DIR}/meta.json"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/weblox")
+install(FILES "${CMAKE_BINARY_DIR}/weblox.pc"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+# The asset list the host registers at boot.  The binary looks for
+# `data/meta.json` relative to its working directory, so an installed host is
+# also given one here for `WC_META`.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/meta.json"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/weblox/data")
 
 enable_testing()
 add_test(NAME smoke COMMAND weblox)
