@@ -134,10 +134,23 @@ installed headers compile, and `weblox.pc` must name both archives, engine
 first — because the runners build SDL3 and curl from source and their static
 archives need their own dependencies resolved.
 
+### Packaging is verified on all three platforms
+
+Run `46741730868` (`027341d`) is green on every leg. Job wall clock, the macOS
+number including a 5-minute runner queue:
+
+| Leg | Job | `host-<platform>.tar.zst` | `weblox-<platform>.tar.zst` |
+| --- | --- | --- | --- |
+| linux-x64 | 3 m 26 s | 236,507 B | 98,911,458 B |
+| windows-x64 | 6 m 07 s | 249,707 B | 100,509,135 B |
+| macos-arm64 | 7 m 23 s | 225,832 B | 131,847,934 B |
+
+Each leg configures, builds, runs `ctest`, installs, packages, and checks the
+installed headers against the `.pc` before uploading. The artifacts are
+workflow artifacts; nothing was published.
+
 ### What is still open
 
-- **macOS and Windows packaging have not run.** The legs are written; the first
-  `build-host` dispatch is what proves them. Linux is the only leg measured.
 - **Third-party libraries are the consumer's.** `weblox.pc` names SDL3, curl,
   ngtcp2, nghttp3 and OpenSSL but neither bundles nor locates them. Without
   them on the default search path the link fails rather than falling back.

@@ -308,12 +308,18 @@ version advertised ngtcp2 without OpenSSL and failed on `SSL_CTX_free`, then
 
 `.github/workflows/build-host.yml` packages `host-<platform>.tar.zst` and
 `weblox-<platform>.tar.zst` on the three legs and uploads artifacts only, so a
-dispatch cannot publish a host version. First dispatch (run `46722139729`,
-`f4869b8`): windows-x64 **7 m 36 s** and macos-arm64 **9 m 58 s** green;
-linux-x64 failed in the step that used to link a consumer, because `-lSDL3`
-only existed inside the build tree. That step is now "installed headers
-compile and `weblox.pc` names both archives", and the full link stays a local
-Linux proof. Details and the open items are in
+dispatch cannot publish a host version. Run `46741730868` (`027341d`) is green
+on all three: linux-x64 **3 m 26 s**, windows-x64 **6 m 07 s**, macos-arm64
+**7 m 23 s** after a 5-minute runner queue. Host tarballs are **236,507 B**
+(linux), **249,707 B** (windows) and **225,832 B** (macOS); the pre-linked
+binary tarballs are 98.9 MB, 100.5 MB and 131.8 MB.
+
+Getting three legs green caught three packaging bugs: tarring the whole install
+prefix packed the 369 MB binary into the host tarball (99 MB instead of 236 KB);
+curl's own `install()` rules drop `libcurl.so` into the prefix when curl is
+built from source, and it was tarred with it; and Windows names the archive
+`webloxhost.lib`, so `libwebloxhost.*` matched nothing. The workflow now copies
+named paths. Details and the open items are in
 [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md#the-host-package).
 
 ### macOS links 370 MB of arm64 text through a thunk budget

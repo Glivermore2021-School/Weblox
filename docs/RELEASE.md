@@ -118,6 +118,6 @@ Step 3 is the gate that matters: a host that compiles is not a host that runs.
   `libwebloxhost.a`, the headers, `weblox.pc` and `meta.json`, and
   `.github/workflows/build-host.yml` produces `host-<platform>.tar.zst` and
   `weblox-<platform>.tar.zst` as workflow artifacts (never a Release upload).
-  Linux is verified end to end, including a consumer link through
-  `pkg-config`; the macOS and Windows legs have not run yet. See
-  `docs/HOST-PARITY.md`.
+  Run `46741730868` is green on linux-x64, windows-x64 and macos-arm64, and
+  Linux is additionally verified end to end with a consumer link through
+  `pkg-config`. See `docs/HOST-PARITY.md`.

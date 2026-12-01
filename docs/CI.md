@@ -195,6 +195,11 @@ build SDL3 and curl from source, so a link through the `.pc` would resolve
 dependencies — testing the SDK layout rather than this package. The link is
 verified on Linux against system SDL3/curl/OpenSSL (`docs/HOST-PARITY.md`).
 
+Measured on run `46741730868` (`027341d`): linux-x64 3 m 26 s, windows-x64
+6 m 07 s and macos-arm64 7 m 23 s (after a 5-minute queue). The host tarballs
+were 236,507 B / 249,707 B / 225,832 B and the pre-linked binary tarballs
+98,911,458 B / 100,509,135 B / 131,847,934 B.
+
 ## Hash pinning
 
 `deps/pins.env` is the single source of truth for every download. CMake reads
