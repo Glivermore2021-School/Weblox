@@ -103,7 +103,8 @@ jobs:
           host="dist/host-$PLATFORM"
           mkdir -p "$host/lib/pkgconfig" "$host/share"
           cp -r stage/include "$host/"
-          cp stage/lib/libwebloxhost.* "$host/lib/"
+          # Windows names it webloxhost.lib, so no `lib` prefix to match on.
+          cp stage/lib/*webloxhost.* "$host/lib/"
           cp stage/lib/pkgconfig/weblox.pc "$host/lib/pkgconfig/"
           cp -r stage/share/weblox "$host/share/"
           cp stage/share/weblox/meta.json "$host/meta.json"

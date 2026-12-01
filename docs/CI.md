@@ -186,6 +186,8 @@ a Windows leg and expect it to work.
 
 The archive check matches the stems `webloxengine` then `webloxhost`, not
 `libwebloxengine`: Windows drops the Unix `lib` prefix (`webloxengine.lib`).
+The packaging glob is `*webloxhost.*` for the same reason — `libwebloxhost.*`
+failed the Windows leg twice (runs `46736841983`, `46740874826`).
 
 The full consumer **link** is a local Linux check, not a CI one. The runners
 build SDL3 and curl from source, so a link through the `.pc` would resolve
