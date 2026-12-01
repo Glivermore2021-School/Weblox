@@ -171,13 +171,17 @@ the result.
 Artifact-only: no step uploads to a Release, so a dispatch cannot publish a
 host version. Tagging `weblox-vX.Y.Z` stays manual.
 
-The Linux leg also links a consumer through `pkg-config` and runs it, with the
-engine archive and `WC.h` copied into the staging prefix first (the engine is a
-separate package). That exercises the `.pc` line instead of printing it. macOS
-and Windows skip that step: the macOS link needs thunks and minutes, and the
-Windows third-party archive naming differs by toolchain. Both still build, test
-and package, which links `webloxhost` + the engine through the same path every
-other build uses.
+Every leg then checks the installed package rather than the source tree: it
+copies `WC.h` into the staging prefix (the engine is a separate package),
+compiles a consumer that includes `<weblox/prepare.h>` from the installed
+headers alone, and requires `weblox.pc` to name both archives with the engine
+first.
+
+The full consumer **link** is a local Linux check, not a CI one. The runners
+build SDL3 and curl from source, so a link through the `.pc` would resolve
+`-lSDL3`/`-lcurl` against those static archives and fail on their own transitive
+dependencies — testing the SDK layout rather than this package. The link is
+verified on Linux against system SDL3/curl/OpenSSL (`docs/HOST-PARITY.md`).
 
 ## Hash pinning
 

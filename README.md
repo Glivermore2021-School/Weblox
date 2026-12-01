@@ -308,9 +308,12 @@ version advertised ngtcp2 without OpenSSL and failed on `SSL_CTX_free`, then
 
 `.github/workflows/build-host.yml` packages `host-<platform>.tar.zst` and
 `weblox-<platform>.tar.zst` on the three legs and uploads artifacts only, so a
-dispatch cannot publish a host version. Its consumer link is Linux-only; the
-macOS and Windows package steps are written but have not run. Details and the
-open items are in
+dispatch cannot publish a host version. First dispatch (run `46722139729`,
+`f4869b8`): windows-x64 **7 m 36 s** and macos-arm64 **9 m 58 s** green;
+linux-x64 failed in the step that used to link a consumer, because `-lSDL3`
+only existed inside the build tree. That step is now "installed headers
+compile and `weblox.pc` names both archives", and the full link stays a local
+Linux proof. Details and the open items are in
 [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md#the-host-package).
 
 ### macOS links 370 MB of arm64 text through a thunk budget

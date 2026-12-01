@@ -118,10 +118,12 @@ Three ordering facts are load-bearing, and each was a failing link first:
    references it, and a consumer must not have to define a global the library
    owns.
 
-Verified: a consumer that includes `<weblox/prepare.h>` and links through
-`pkg-config` alone produces a 366,897,576 B binary with no dynamic engine
-dependency, and it runs. That check is Linux-only in CI; the macOS link needs
-thunks and minutes, and the Windows archive naming differs by toolchain.
+Verified on Linux: a consumer that includes `<weblox/prepare.h>` and links
+through `pkg-config` alone produces a 366,897,576 B binary with no dynamic
+engine dependency, and it runs. CI checks the same package without the link —
+installed headers compile, and `weblox.pc` must name both archives, engine
+first — because the runners build SDL3 and curl from source and their static
+archives need their own dependencies resolved.
 
 ### What is still open
 

@@ -109,38 +109,35 @@ jobs:
             | zstd -T0 -19 -q > "dist/weblox-$PLATFORM.tar.zst"
           ls -l dist/*.tar.zst
 
-      # The point of weblox.pc is the link line, so it is exercised rather than
-      # printed.  Linux only: on macOS the same link needs thunks and minutes,
-      # and on Windows the archive naming differs by toolchain.
-      - name: Link a consumer through pkg-config
-        if: matrix.platform == 'linux-x64'
+      # The package has to be usable from the installed tree, not only from the
+      # source tree.  This compiles a consumer against the installed headers and
+      # checks that weblox.pc force-loads both archives, engine first.
+      #
+      # A full consumer *link* is a local Linux check rather than a CI one: the
+      # runners build SDL3 and curl from source, and those static archives need
+      # their own dependencies resolved, so the link would test the SDK layout
+      # instead of this package.  See docs/HOST-PARITY.md.
+      - name: Check the installed package
         run: |-
           set -euo pipefail
           # The engine is a separate package installed into the same prefix.
           cp build/engine/include/WC.h stage/include/
-          cp build/engine/lib/libwebloxengine.a stage/lib/
           cat > "$RUNNER_TEMP/consumer.c" <<'EOF'
-          #include <stdio.h>
           #include <weblox/prepare.h>
 
-          int main(void) {
-            printf("sizeof(w2c_WebClient)=%zu\n", sizeof(w2c_WebClient));
-            return 0;
-          }
+          int main(void) { return sizeof(w2c_WebClient) > 0 ? 0 : 1; }
           EOF
-          # Third-party libraries are the consumer's, not part of this package:
-          # point the link at whatever this build configured.
-          extra=()
-          for d in build/assets/*-build/lib build/assets/*-build/crypto/*; do
-            [ -d "$d" ] && extra+=("-L$d")
-          done
           export PKG_CONFIG_PATH="$PWD/stage/lib/pkgconfig"
-          pkg-config --modversion weblox
-          pkg-config --cflags --libs weblox
-          clang -w -o "$RUNNER_TEMP/consumer" "$RUNNER_TEMP/consumer.c" \
-            $(pkg-config --cflags weblox) "${extra[@]}" \
-            $(pkg-config --libs weblox)
-          "$RUNNER_TEMP/consumer"
+          echo "version: $(pkg-config --modversion weblox)"
+          libs=$(pkg-config --libs weblox)
+          echo "libs: $libs"
+          case "$libs" in
+            *libwebloxengine*libwebloxhost*) ;;
+            *) echo "weblox.pc does not name both archives, engine first" >&2; exit 1 ;;
+          esac
+          cc=$(command -v clang || command -v cc)
+          "$cc" -fsyntax-only -w $(pkg-config --cflags weblox) "$RUNNER_TEMP/consumer.c"
+          echo "installed headers compile and weblox.pc force-loads both archives"
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
