@@ -82,6 +82,15 @@ prefix/
   share/weblox/data/meta.json       # the asset list registered at boot
 ```
 
+Two things can land in the prefix that do not belong to this package: `bin/weblox`
+(its own tarball) and, when curl was built from source as it is on the CI
+runners, curl's own install rules, which put `libcurl.so*` in `lib/`.
+`build-host.yml` therefore copies named paths into the tarball instead of
+tarring the prefix — the first run packed the 369 MB binary into the host
+tarball that way, which made a 1 MB library package into a 99 MB download.
+
+With system SDL3 and curl, `cmake --install` writes exactly the 24 files below.
+
 The engine is **not** in this package. `weblox.pc` names
 `${libdir}/libwebloxengine.a`, so the engine tarball is extracted into the same
 prefix; `WC.h` and the archive come from there. `meta.json` records the pairing

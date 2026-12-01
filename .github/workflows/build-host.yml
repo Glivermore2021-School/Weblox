@@ -95,9 +95,19 @@ jobs:
         run: |-
           set -euo pipefail
           mkdir -p dist
-          # Host package: headers, archive, pkg-config, metadata.  Extract into
-          # the prefix the consumer will use.
-          tar -C stage -cf - . | zstd -T0 -19 -q > "dist/host-$PLATFORM.tar.zst"
+          # Host package: exactly the archive, headers, pkg-config and metadata.
+          # The prefix also holds `bin/weblox` (its own package) and, when curl
+          # was built from source, curl's own install rules put its shared
+          # library in `lib/`; copying named paths keeps it a library package
+          # instead of a 99 MB copy of the binary (run 46736841983).
+          host="dist/host-$PLATFORM"
+          mkdir -p "$host/lib/pkgconfig" "$host/share"
+          cp -r stage/include "$host/"
+          cp stage/lib/libwebloxhost.* "$host/lib/"
+          cp stage/lib/pkgconfig/weblox.pc "$host/lib/pkgconfig/"
+          cp -r stage/share/weblox "$host/share/"
+          cp stage/share/weblox/meta.json "$host/meta.json"
+          tar -C "$host" -cf - . | zstd -T0 -19 -q > "dist/host-$PLATFORM.tar.zst"
           # Pre-linked binary.  The host looks for `data/meta.json` relative to
           # its working directory, so the tarball carries it next to bin/;
           # unpack and run from the root, or set WC_META.
@@ -107,6 +117,7 @@ jobs:
           cp stage/share/weblox/meta.json "dist/weblox-$PLATFORM/meta.json"
           tar -C "dist/weblox-$PLATFORM" -cf - . \
             | zstd -T0 -19 -q > "dist/weblox-$PLATFORM.tar.zst"
+          echo "host package:"; zstd -dc "dist/host-$PLATFORM.tar.zst" | tar -tv
           ls -l dist/*.tar.zst
 
       # The package has to be usable from the installed tree, not only from the
