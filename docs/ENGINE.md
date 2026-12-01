@@ -139,20 +139,78 @@ The `1ef` O3 run (`46357319020`, same 32 TUs) took **2 h 25 m 08 s** on
 linux-x64, **4 h 11 m 02 s** on macos-arm64 and **1 h 17 m 20 s** on
 windows-x64 — total wall clock **4 h 11 m 13 s**, with macOS the critical path.
 
-**Why, unknown.** The `1ef` bundle is larger (generated C ~2.3 GB; wasm
-102,268,042 B), but growth is 4.7x on macOS, 2.7x on Linux and 1.2x on Windows
-against the same 32 translation units, and input size does not explain that
-spread. That run had no per-TU timing.
+The follow-up O3 re-measurement (`188dd81`, run `46497731647`, same 32 TUs)
+recorded per-TU timing: **1 h 38 m 13 s** on linux-x64, **1 h 27 m 24 s** on
+windows-x64 and **5 h 02 m 41 s** on macos-arm64. The macOS job also waited
+**10 m 03 s** for a runner, so the run took **5 h 13 m** wall clock.
 
-The O0 run (46494254684, commit `7d7dc20`) is the first with it. Linux took
+**The gap: 2.7x-3.1x compile time on macOS.** Summed over the 35 objects, the
+per-TU times macOS recorded are **27,789 s** against Linux's **10,393 s** and
+Windows's **9,109 s** — 2.7x and 3.1x on identical sources. Those sums are
+wall clock per TU under concurrency, so they are not CPU time (a true figure
+needs `getrusage` or `/usr/bin/time` around each clang); what rules out pure
+descheduling is occupancy: 27,789 s over an 18,161 s leg at 3 jobs is 51%
+busy, Linux's 10,393 s over 5,893 s at 4 jobs is 44%. Same occupancy, 2.7x the
+time, so the macOS units are individually slower. It is not one pathological
+unit: `WC_0.c` (202,456,889 B) is 12,832 s on macOS versus 4,084 s on Linux and
+3,651 s on Windows, and other units range from 1.2x to 3.7x. The macOS runner
+also has 3 vCPU where the other legs have 4, but each object is compiled by one
+clang per vCPU, so core count alone does not explain the sum. That leaves three
+candidates — Apple clang's optimizer, the virtualized M1, and memory
+contention from three concurrent clangs on 7 GB. The next paragraphs separate
+them; "the runner" alone is not yet established.
+
+**Where `WC_0.c` goes.** Measured on the pinned `generated-c.tar.zst`
+(`GENERATED_C_SHA256` verified), the file is 3,563,508 lines. The dominant
+unit is one function: `w2c_WebClient_0x5F_wasm_call_ctors_0` is **1,217,150
+lines** (1,206,580-2,423,729) and runs once at instantiation. At O3 it is the
+obvious superlinear candidate. `init_globals` is **17** lines and `init_data_instances`
+**3,691**; the ~745k lines between them are the data-segment byte arrays
+(`data_segment_data_w2c_WebClient_d*`), and the ~173k lines before
+`__wasm_call_ctors` are element-segment initializers. The rest is engine
+bodies and 94,443 `wrap_*` thunk definitions. `WC_30.c` alone is 126 MB and
+compiles in 298 s; `WC_1..31` carry the bulk of the engine. `WC_0.c` is 23.5x
+slower at O3 than O0 (4,084 s vs 174 s) while the whole build is 4.7x — the
+obvious suspect is the single 1.2 M-line run-once function, not the data. A per-file opt
+level or `optnone` on `__wasm_call_ctors` is the obvious candidate for the
+cheapest lever, but the artifact must stay O3, so it is not the current path.
+
+**Compiler, not just runner.** The 5 h 02 m macOS job used **Apple clang
+21.0.0**; the Linux leg used **Ubuntu clang 21.1.8** and Windows **clang
+20.1.8**. `WC_0.c` at O3 is 4,084 s on Linux, 3,651 s on Windows and 12,832 s
+on macOS. Two upstream-clang legs land within 12% of each other; Apple clang
+on the M1 is 3.1x the Linux time. That is consistent with an Apple-clang
+optimizer problem on the 1.2 M-line function, but the runner is not excluded
+yet. The macOS 26 image already ships **Homebrew LLVM 20.1.8** at
+`$(brew --prefix llvm@20)/bin/clang`; the workflow's `clang` resolves to
+Apple's. Swapping the macOS leg to the Homebrew compiler is the cheapest next
+test: native Mach-O, same `-O3`, no cross toolchain. If it lands near 4,000 s,
+the 5 h is a compiler problem and no Ubuntu cross-build is needed. If it stays
+near 12,800 s, the M1 runner is the cause and cross-compiling the archive on
+Ubuntu (Zig `aarch64-macos`, native link+smoke gate) is the fallback.
+
+**Contention is the third candidate.** The ratios are not size-monotonic:
+`WC_24` is 1.17x and `WC_11` 1.20x, while `WC_16` is 3.74x and `WC_15` 3.67x.
+`WC_0` runs for 3.5 h beside two other clangs on a 7 GB runner, so which TUs
+overlap it can change their wall time. A 20-minute screen on one macOS runner —
+`WC_30.c` alone with Apple clang and with Homebrew LLVM — separates the three
+candidates: near 300 s alone means contention, near 840 s with Apple and
+near 300 s with Homebrew means the compiler, near 840 s with both means the
+runner.
+
+**Reopened (2026-11-30).** Build speed is active again; the earlier "keep
+three native builds, accept 5 h" decision is superseded. The first measurement
+is the 20-minute `WC_30` screen above, not a toolchain rewrite.
+
+The O0 run (46494254684, commit `7d7dc20`) records the same artifact. Linux took
 **17 m 05 s**, Windows **16 m 55 s**; macOS was cancelled after 15 m 01 s before
 any step (runner acquisition). `WC_0.c` was the slowest unit at **174 s** on
 Linux and **158 s** on Windows; the Linux job spent **2,231 CPU-seconds** on 35
 objects, so its four-job floor is `max(174, 2231/4 ≈ 558 s)` — O0 is balanced,
-not one-TU-bound. Each platform uploads `timings-<platform>` with
-`<seconds> <bytes> <file>` lines. The O3 run is the one that has to explain the
-4 h 11 m critical path; read that artifact before pinning the next client
-update. These O3 archives are now pinned in `deps/pins.env`.
+not one-TU-bound. Each platform uploads `timings-<platform>` with `<seconds> <bytes> <file>` lines. The O3
+re-measurement above is that artifact: it puts the 4 h 11 m critical path on the
+macOS runner, not the bundle. These O3 archives are now pinned in
+`deps/pins.env`.
 
 ## Linking on macOS
 

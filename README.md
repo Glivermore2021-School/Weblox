@@ -109,10 +109,25 @@ The `1ef` O3 run (`46357319020`) is far slower for the same 32 TUs:
 | windows-x64 | 1 h 05 m 54 s | **1 h 17 m 20 s** | 1.2x |
 | total wall clock | 65 m 54 s | **4 h 11 m 13 s** | 3.8x |
 
-The cause is **unknown**. The `1ef` bundle is bigger (generated C ~2.3 GB, wasm
-102,268,042 B), but input size does not explain 4.7x on macOS next to 1.2x on
-Windows, and that run recorded no per-TU timing. Measuring that before the next
-client update is the open question; see [`docs/ENGINE.md`](docs/ENGINE.md).
+The follow-up O3 re-measurement (`188dd81`, run `46497731647`, same 32 TUs)
+recorded per-TU time: **1 h 38 m 13 s** on linux-x64, **1 h 27 m 24 s** on
+windows-x64 and **5 h 02 m 41 s** on macos-arm64, which also queued **10 m 03 s**
+for a runner. Summed per-TU compile time over the 35 objects is **27,789 s** on
+macOS against **10,393 s** on Linux and **9,109 s** on Windows — 2.7x/3.1x for
+identical sources, spread across most units (1.2x-3.7x; `WC_0.c` alone is 3.1x
+Linux). Those are summed wall times under concurrency, not CPU time, but the
+occupancy matches (27,789 s over a 5 h 03 m leg at 3 jobs is 51%; Linux's
+10,393 s over 1 h 38 m at 4 jobs is 44%), so macOS is not merely descheduled.
+The gap is in the macOS toolchain or runner, not the input. `WC_0.c` is
+3.56 M lines, but the suspect is one function: `__wasm_call_ctors` is 1,217,150
+lines and runs once at instantiation; `init_globals` is 17 lines, and the 745k
+lines earlier attributed to it are data-segment byte arrays. Its O3/O0 ratio is
+23.5x against 4.7x for the whole build. The macOS job used Apple clang 21.0.0
+while Linux and Windows used upstream clang 21.1.8 and 20.1.8 and compiled
+`WC_0` in 4,084 s and 3,651 s against 12,832 s. Build speed is active again;
+a 20-minute `WC_30` screen on one Mac (alone, Apple clang vs the preinstalled
+Homebrew LLVM) separates contention from compiler and runner before any
+cross toolchain. See [`docs/ENGINE.md`](docs/ENGINE.md#build-cost).
 
 The **O0** run for `1ef` (46494254684, commit `7d7dc20`) now records per-TU
 time and size. A rerun skips the compile entirely when the target asset is
