@@ -128,15 +128,25 @@ jobs:
           int main(void) { return sizeof(w2c_WebClient) > 0 ? 0 : 1; }
           EOF
           export PKG_CONFIG_PATH="$PWD/stage/lib/pkgconfig"
-          echo "version: $(pkg-config --modversion weblox)"
-          libs=$(pkg-config --libs weblox)
+          # `pkg-config` on windows-latest is Strawberry Perl's shim and aborts
+          # before printing anything (Can't locate Pod/Usage.pm), so the file is
+          # read as text there and the two include paths are spelled out.
+          if pkg-config --modversion weblox >/dev/null 2>&1; then
+            echo "version: $(pkg-config --modversion weblox)"
+            libs=$(pkg-config --libs weblox)
+            cflags=$(pkg-config --cflags weblox)
+          else
+            echo "pkg-config unusable here; reading weblox.pc as text"
+            libs=$(cat stage/lib/pkgconfig/weblox.pc)
+            cflags="-I$PWD/stage/include/weblox -I$PWD/stage/include"
+          fi
           echo "libs: $libs"
           case "$libs" in
             *libwebloxengine*libwebloxhost*) ;;
             *) echo "weblox.pc does not name both archives, engine first" >&2; exit 1 ;;
           esac
           cc=$(command -v clang || command -v cc)
-          "$cc" -fsyntax-only -w $(pkg-config --cflags weblox) "$RUNNER_TEMP/consumer.c"
+          "$cc" -fsyntax-only -w $cflags "$RUNNER_TEMP/consumer.c"
           echo "installed headers compile and weblox.pc force-loads both archives"
 
       - name: Upload packages

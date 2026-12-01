@@ -177,6 +177,13 @@ compiles a consumer that includes `<weblox/prepare.h>` from the installed
 headers alone, and requires `weblox.pc` to name both archives with the engine
 first.
 
+**`pkg-config` on `windows-latest` is Strawberry Perl's shim, not a working
+`pkg-config`.** It aborts before printing anything — `Can't locate Pod/Usage.pm
+in @INC` — so the Windows leg cannot ask it for `--cflags` or `--libs` (run
+`46724328101`). It reads `weblox.pc` as text and compiles the consumer with the
+`-I` paths the file would have printed. Do not add a `pkg-config` dependency to
+a Windows leg and expect it to work.
+
 The full consumer **link** is a local Linux check, not a CI one. The runners
 build SDL3 and curl from source, so a link through the `.pc` would resolve
 `-lSDL3`/`-lcurl` against those static archives and fail on their own transitive
