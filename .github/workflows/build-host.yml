@@ -141,8 +141,10 @@ jobs:
             cflags="-I$PWD/stage/include/weblox -I$PWD/stage/include"
           fi
           echo "libs: $libs"
+          # Windows names the archives webloxengine.lib / webloxhost.lib, so the
+          # match is on the stem, not on the Unix `lib` prefix.
           case "$libs" in
-            *libwebloxengine*libwebloxhost*) ;;
+            *webloxengine*webloxhost*) ;;
             *) echo "weblox.pc does not name both archives, engine first" >&2; exit 1 ;;
           esac
           cc=$(command -v clang || command -v cc)

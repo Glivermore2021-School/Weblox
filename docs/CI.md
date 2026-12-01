@@ -184,6 +184,9 @@ in @INC` — so the Windows leg cannot ask it for `--cflags` or `--libs` (run
 `-I` paths the file would have printed. Do not add a `pkg-config` dependency to
 a Windows leg and expect it to work.
 
+The archive check matches the stems `webloxengine` then `webloxhost`, not
+`libwebloxengine`: Windows drops the Unix `lib` prefix (`webloxengine.lib`).
+
 The full consumer **link** is a local Linux check, not a CI one. The runners
 build SDL3 and curl from source, so a link through the `.pc` would resolve
 `-lSDL3`/`-lcurl` against those static archives and fail on their own transitive
