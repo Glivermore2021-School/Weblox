@@ -23,7 +23,8 @@ set(WEBLOX_RELEASE_BASE
 set(WEBLOX_ENGINE_MODE "prebuilt" CACHE STRING "prebuilt shared library or generated C source")
 set_property(CACHE WEBLOX_ENGINE_MODE PROPERTY STRINGS prebuilt source)
 # A source-mode build is only a validation gate; O0 keeps it fast.  Shipped
-# bundles are built at O3 by build-engine.yml.
+# bundles are built at O3 by build-engine.yml and are selected by name below,
+# not with this variable.
 set(WEBLOX_ENGINE_OPT "O0" CACHE STRING "optimization for locally compiled generated C")
 set_property(CACHE WEBLOX_ENGINE_OPT PROPERTY STRINGS O0 O1 O2 O3)
 set(WEBLOX_STACK_DEPTH "4096" CACHE STRING "WABT wasm call-stack depth limit")
@@ -34,6 +35,12 @@ set(WEBLOX_STACK_DEPTH "4096" CACHE STRING "WABT wasm call-stack depth limit")
 set(WEBLOX_ENGINE_LINKAGE "static" CACHE STRING "static archive or shared library")
 set_property(CACHE WEBLOX_ENGINE_LINKAGE PROPERTY STRINGS static shared)
 
+# The archive is pinned per opt level by name (`...-static-o3`).  Only O3 is
+# pinned: the published `-o0` set carries a different WC.h (112c40e4… against
+# the pinned d44188d6…), so it is a different generation and cannot be used for
+# an engine-vs-engine comparison.  A/B timing therefore runs as prebuilt O3
+# against `-DWEBLOX_ENGINE_MODE=source -DWEBLOX_ENGINE_OPT=O0`, which compiles
+# the same pinned generated C.  See docs/ENGINE.md, "Comparing engine builds".
 if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   if(WIN32)
     set(BUNDLE engine-windows-x64-static-o3.tar.zst)

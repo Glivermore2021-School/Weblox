@@ -173,7 +173,11 @@ compiles in 298 s; `WC_1..31` carry the bulk of the engine. `WC_0.c` is 23.5x
 slower at O3 than O0 (4,084 s vs 174 s) while the whole build is 4.7x — the
 obvious suspect is the single 1.2 M-line run-once function, not the data. A per-file opt
 level or `optnone` on `__wasm_call_ctors` is the obvious candidate for the
-cheapest lever, but the artifact must stay O3, so it is not the current path.
+cheapest lever. It is a live option now, and neither half of its cost is
+guessed: the runtime side is measured (`ctors_ms`, see
+[Comparing engine builds](#comparing-engine-builds)) and the build side has its
+method in [An opt-level escape for the one giant
+function](#an-opt-level-escape-for-the-one-giant-function).
 
 **Compiler, not just runner.** The 5 h 02 m macOS job used **Apple clang
 21.0.0**; the Linux leg used **Ubuntu clang 21.1.8** and Windows **clang
@@ -211,6 +215,111 @@ not one-TU-bound. Each platform uploads `timings-<platform>` with `<seconds> <by
 re-measurement above is that artifact: it puts the 4 h 11 m critical path on the
 macOS runner, not the bundle. These O3 archives are now pinned in
 `deps/pins.env`.
+
+## An opt-level escape for the one giant function
+
+`w2c_WebClient_0x5F_wasm_call_ctors_0` is 1,217,150 lines and runs once at
+instantiation. Its measured runtime at O3 is **45 ms** (`ctors_ms` on the dev
+box described under [Comparing engine builds](#comparing-engine-builds)). That
+is the entire runtime exposure of any opt level applied to this one function:
+everything else in this file is about what the level costs to *build*.
+
+Four variants exist. What each one actually changes:
+
+| Variant | Mechanism | What else loses O3 | Where it runs |
+| --- | --- | --- | --- |
+| all-O3 (shipped) | — | — | — |
+| whole `WC_0.c` at O2/O1/O0 | one `-O` flag for the TU | the other 94,443 `wrap_*` thunks and the rest of the file | `build-engine` `opt` input |
+| the ctors function at O0 | `#pragma clang optimize off` around the definition, injected by a VFS overlay | nothing | a `make_overlay.py` change |
+| the ctors function in its own TU at O1/O2 | overlay splits the definition out of `WC_0.c` | nothing | a source transformation; the most invasive |
+
+The thunks are why the one-flag route is not free: `wrap_*` are the engine's
+function-table entries, so O1 on that TU would put 94,443 dispatch stubs below
+O3 as well. Clang has no per-function `O1`/`O2` (`optimize("O2")` is a GCC
+attribute), so the surgical choices are "this one function at O0" or "split it
+out and give that TU O1".
+
+Measured build-time anchors, same sources, GitHub-hosted runners:
+
+| | linux-x64 4 vCPU | windows-x64 4 vCPU | macos-arm64 3 vCPU |
+| --- | --- | --- | --- |
+| `WC_0.c` at O3 | 4,084 s | 3,651 s | 12,832 s |
+| `WC_0.c` at O0 | 174 s | 158 s | unknown (leg cancelled) |
+| whole build at O3 | 1 h 38 m 13 s | 1 h 27 m 24 s | 5 h 02 m 41 s |
+| whole build at O0 | 17 m 05 s | 16 m 55 s | unknown (leg cancelled) |
+| `WC_0.c` O3/O0 | 23.5x | 23.1x | unknown |
+
+`WC_0.c` at **O1** and **O2** are unmeasured. O2 is expected to stay near O3 on
+a single 1.2 M-line function, because the passes that blow up on it are in both
+pipelines; O1 is expected to land much nearer O0. Both are estimates, so the
+first run should be O1 — it is the level that could actually be kept — not O2.
+
+The decision needs two numbers from the *same* build: compile time and
+`BENCH ctors_ms`. A variant that halves the build and adds 40 ms to startup is
+worth taking; one that adds a second is not. Any non-O3 archive is a different
+artifact name (`engine-<platform>-static-<opt>.tar.zst`), so it cannot replace a
+pinned O3 asset by accident.
+
+## Comparing engine builds
+
+`src/main.c` prints machine-readable timings on every run:
+
+```
+BENCH startup_ms=<entry to instantiate done> preinit_ms=<host setup> instantiate_ms=<engine>
+```
+
+and, in a `WEBLOX_RUN_MS` run (which needs SDL3 and fibers):
+
+```
+BENCH ctors_ms=<__wasm_call_ctors> prepare_ms=<host> first_frame_ms=<after root spawn>
+      loop_ms=<loop wall> frame_us=<loop_ns / turns / 1000> turns=<loop iterations>
+```
+
+The first line prints unconditionally, so `ctest` already records
+`instantiate_ms` on all three `host-smoke` legs. `now_ns()` is
+`CLOCK_MONOTONIC` / `QueryPerformanceCounter`; the older `wall_ms()` is a
+calendar clock that NTP can step and is not used for any timing.
+
+Measured on an 8-core x86-64 dev box with the pinned
+`engine-linux-x64-static-o3.tar.zst` (`WC.h` = `d44188d6…`) and SDL3 3.2.10:
+
+| Run | `startup_ms` | `preinit_ms` | `instantiate_ms` | `ctors_ms` | `first_frame_ms` | `frame_us` | `turns` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| plain | 223 | 210 | 12 | — | — | — | — |
+| `WEBLOX_RUN_MS=3000` | 223 | 210 | 13 | 45 | 3 | 84,461 | 70 |
+
+`WEBLOX_RUN_MS` is a lower bound on loop duration, not an upper one: the
+deadline is tested between frames, and 84 ms frames turned a 3,000 ms budget
+into 5,912 ms. Compare only same-machine, same-host-binary, same-`RUN_MS` runs.
+
+**The published `-o0` archives are not the pinned module, so they cannot be one
+half of an A/B.** Their `include/WC.h` is 233,354 B / 4,366 lines, SHA-256
+`112c40e4…`, with **0** GPU names, the 13-argument `rbx_wasm_rna_connect_js`,
+no `js_web_client_ms_since_navigation` and 3,032 data-segment flags: the retired
+`f807` surface. The pinned header is 288,369 B / 5,384 lines, `d44188d6…`, 240
+GPU names, 14 arguments, 3,689 flags. The `-o0` assets were uploaded
+2026-11-30 02:04-02:12Z, before the `1ef` generated C (04:56Z) and the `1ef` O3
+archives (06:23-09:16Z). `deps/pins.env` does not pin them and must not: an
+`-o0`-against-`-o3` timing on those files would compare two different modules.
+
+The correct A/B today is Linux-only: `prebuilt` (pinned O3) against
+`source -DWEBLOX_ENGINE_OPT=O0`, which compiles the same pinned generated C.
+
+```
+cmake -S . -B build-o3 -DCMAKE_BUILD_TYPE=Release
+cmake --build build-o3 -j
+WEBLOX_RUN_MS=3000 ./build-o3/weblox
+
+cmake -S . -B build-o0 -DCMAKE_BUILD_TYPE=Release \
+  -DWEBLOX_ENGINE_MODE=source -DWEBLOX_ENGINE_OPT=O0
+cmake --build build-o0 -j
+WEBLOX_RUN_MS=3000 ./build-o0/weblox
+```
+
+O0 source compilation of the whole bundle measured 17 m 05 s on a 4-vCPU
+runner. For a per-platform O0 archive, publish one from the pinned bundle
+(`build-engine`, `opt=O0`, `force=true`), pin its three hashes, and only then
+compare archives.
 
 ## Linking on macOS
 

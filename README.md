@@ -152,6 +152,32 @@ registration, and its documented SIMD support is x86-64-only, so it cannot
 replace the macOS ARM64 leg. Codegen time on this module is unmeasured. See
 [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md).
 
+### Engine startup and frame time are measured
+
+`src/main.c` prints `BENCH` lines: `startup_ms`, `preinit_ms` and
+`instantiate_ms` on every run, so `ctest` records the engine-dependent part on
+all three `host-smoke` legs; `ctors_ms`, `prepare_ms`, `first_frame_ms`,
+`loop_ms`, `frame_us` and `turns` are added by a `WEBLOX_RUN_MS` run. First
+sample, 8-core x86-64 dev box, pinned `engine-linux-x64-static-o3.tar.zst`
+(`WC.h` = `d44188d6…`), SDL3 3.2.10: `startup_ms=223` (210 host, 12 engine),
+and in a 3,000 ms run `ctors_ms=45`, `first_frame_ms=3`, `frame_us=84,461`,
+`turns=70`. The run lasted 5,912 ms because the deadline is only tested between
+84 ms frames, so `WEBLOX_RUN_MS` is a lower bound on loop duration.
+
+That makes an opt-level escape on `__wasm_call_ctors` measurable from both
+sides: it runs once and costs 45 ms at O3, and the build-side method (O0/O1/O2
+on that one function against all-O3) is in
+[`docs/ENGINE.md`](docs/ENGINE.md#an-opt-level-escape-for-the-one-giant-function).
+
+**The published `-o0` archives cannot be one half of that comparison.** Their
+`include/WC.h` is 233,354 B / 4,366 lines / `112c40e4…`, with 0 GPU names and
+the 13-argument `rbx_wasm_rna_connect_js` — the retired `f807` module — while
+the pinned header is 288,369 B / 5,384 lines / `d44188d6…`. They were uploaded
+2026-11-30 02:04-02:12Z, before the `1ef` generated C existed (04:56Z), so an
+O0-vs-O3 timing on them would compare two different modules. The fair A/B is
+`prebuilt` O3 against `source -DWEBLOX_ENGINE_OPT=O0` until an O0 archive is
+published from the pinned bundle and pinned in `deps/pins.env`.
+
 ### macOS links 370 MB of arm64 text through a thunk budget
 
 `__TEXT` is `0x16ab0000` (380,043,264 B) and `__text` is `0x16147848`

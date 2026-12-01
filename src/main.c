@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -33,6 +34,27 @@ static void main_turn(void* arg) {
   w2c_WebClient_0x5F_main_argc_argv((w2c_WebClient*)arg, 0, 0);
 }
 #endif
+
+// Monotonic nanoseconds for the startup/frame benchmark.  wall_ms() is a
+// calendar clock, which an NTP step can move; a timing number must not be.
+static long long now_ns(void) {
+#ifdef _WIN32
+  static LARGE_INTEGER frequency;
+  static int have_frequency;
+  if (!have_frequency) {
+    QueryPerformanceFrequency(&frequency);
+    have_frequency = 1;
+  }
+  LARGE_INTEGER counter;
+  QueryPerformanceCounter(&counter);
+  if (frequency.QuadPart == 0) return 0;
+  return (long long)(counter.QuadPart * 1000000000LL / frequency.QuadPart);
+#else
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
+}
 
 static long long wall_ms(void) {
 #ifdef _WIN32
@@ -112,6 +134,7 @@ static void free_memory(void) {
 }
 
 int main(void) {
+  const long long t_start = now_ns();
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("CPP_BEGIN\n");
   wasm_rt_init();
@@ -126,21 +149,38 @@ int main(void) {
   gl_init(weblox_window_gl_loader());
   webgpu_init();
   wt_init();
+  const long long t_preinit = now_ns();
 
   w2c_WebClient inst;
   memset(&inst, 0, sizeof inst);
   wasm2c_WebClient_instantiate(&inst, &g_env, &g_wasi);
   weblox_instance = &inst;
+  const long long t_instantiate = now_ns();
   printf("SMOKE_OK mem=%llu\n", (unsigned long long)g_mem.size);
+  // `instantiate` is the engine-dependent part of startup: it materialises the
+  // data segments and the function tables.  Machine-readable so two engine
+  // archives can be compared without parsing prose.
+  printf("BENCH startup_ms=%lld preinit_ms=%lld instantiate_ms=%lld\n",
+         (t_instantiate - t_start) / 1000000,
+         (t_preinit - t_start) / 1000000,
+         (t_instantiate - t_preinit) / 1000000);
 
   const char* run_ms = getenv("WEBLOX_RUN_MS");
   if (run_ms && *run_ms && weblox_instance) {
 #ifdef WEBLOX_HAVE_SDL3
+    // ctors is the one 1.2 M-line run-once function; timing it separately is
+    // what tells an opt-level change on that function apart from the run loop.
+    const long long t_ctors_begin = now_ns();
     w2c_WebClient_0x5F_wasm_call_ctors(&inst);
+    const long long t_ctors = now_ns();
     weblox_thread_maybe_init_main(&inst);
     if (weblox_prepare(&inst) != 0) fprintf(stderr, "prepare failed\n");
+    const long long t_prepare = now_ns();
     void* root = weblox_run_on_root(&inst, main_turn, &inst);
+    const long long t_root = now_ns();
     int turns = 0;
+    long long first_frame_ns = 0;
+    const long long t_loop = now_ns();
     long long deadline = wall_ms() + atoi(run_ms);
     while (wall_ms() < deadline) {
       weblox_window_pump();
@@ -150,6 +190,7 @@ int main(void) {
 #endif
       wt_pump();
       weblox_window_present();
+      if (first_frame_ns == 0) first_frame_ns = now_ns() - t_root;
       ++turns;
       if (weblox_window_should_close()) break;
 #ifdef WEBLOX_HAVE_SDL3
@@ -162,6 +203,17 @@ int main(void) {
 #endif
     }
     printf("RUN_TURNS=%d\n", turns);
+    {
+      const long long loop_ns = now_ns() - t_loop;
+      printf("BENCH ctors_ms=%lld prepare_ms=%lld first_frame_ms=%lld"
+             " loop_ms=%lld frame_us=%lld turns=%d\n",
+             (t_ctors - t_ctors_begin) / 1000000,
+             (t_prepare - t_ctors) / 1000000,
+             first_frame_ns / 1000000,
+             loop_ns / 1000000,
+             turns > 0 ? loop_ns / (1000 * (long long)turns) : 0,
+             turns);
+    }
 #ifdef WEBLOX_HAVE_SDL3
     if (root) weblox_root_free(root);
 #endif
