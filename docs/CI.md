@@ -110,7 +110,9 @@ Manual (`workflow_dispatch`) builder for the prebuilt engine bundles. Inputs:
 - `wc0_opt` — optimisation for `WC_0.c` only (default empty, i.e. same as
   `opt`). The name carries the variant
   (`engine-<platform>-static-o3-wc0o0.tar.zst`), so a demoted unit can never
-  replace a pinned all-O3 asset.
+  replace a pinned all-O3 asset. Measured with `opt=O3 wc0_opt=O0
+  publish=false` (run `46713292685`): 43 m 59 s on linux-x64 and 29 m 56 s on
+  windows-x64.
 - `platforms` — comma-separated subset of `linux-x64,macos-arm64,windows-x64`
   (default `all`). A leg outside the list exits in its second step and uploads
   no `timings-<platform>` artifact, so a skipped leg cannot be mistaken for a

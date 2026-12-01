@@ -249,6 +249,36 @@ Measured build-time anchors, same sources, GitHub-hosted runners:
 | whole build at O0 | 17 m 05 s | 16 m 55 s | unknown (leg cancelled) |
 | `WC_0.c` O3/O0 | 23.5x | 23.1x | unknown |
 
+**Demoting `WC_0.c` alone is a 2.2x-2.9x build win on the runners, not 23x.**
+Run `46713292685` (commit `3756ea6`) dispatched `build-engine` with `opt=O3`,
+`wc0_opt=O0`, `publish=false` and `platforms=linux-x64,windows-x64`; nothing
+was published, and the macOS leg exited in 8 s without producing timings:
+
+```
+gh workflow run build-engine.yml -f opt=O3 -f wc0_opt=O0 \
+  -f publish=false -f platforms=linux-x64,windows-x64
+```
+
+| Leg | `WC_0.c` at O0 | leg wall clock | same leg at all-O3 | speed-up |
+| --- | --- | --- | --- | --- |
+| linux-x64 | **206 s** | **43 m 59 s** | 1 h 38 m 13 s | 2.23x |
+| windows-x64 | **193 s** | **29 m 56 s** | 1 h 27 m 24 s | 2.92x |
+| macos-arm64 | not dispatched | 8 s (skipped) | 5 h 02 m 41 s | — |
+
+With `WC_0.c` demoted the leg stops being one-unit-bound: the slowest unit is
+`WC_18.c` (405 s) on Linux and `WC_30.c` (264 s) on Windows, and the four-job
+floor becomes the remaining 31 units — `max(405, 8,366/4)` = 2,092 s on Linux
+and `max(264, 5,461/4)` = 1,365 s on Windows, against 2,639 s and 1,796 s of
+wall clock. The rest is pack-out of the tail. Those two totals (8,366 s and
+5,461 s) are summed per-TU wall times under four concurrent jobs, not CPU time,
+so they are comparable only with the all-O3 total measured the same way
+(10,393 s and 9,109 s).
+
+That makes the trade explicit: whole-TU O0 takes the leg to 17 m 05 s /
+16 m 55 s, and demoting only `WC_0.c` lands at 44 m / 30 m with every other
+unit still at O3. The runtime side of the `WC_0.c` demotion alone is the ~4 us
+per turn measured below.
+
 **The surgical variant is measured, and it is worth little.** On the 8-core
 x86-64 dev box, back to back in one session with the same clang 19.1.7 and the
 same `-O3`, `WC_0.c` took **5,855 s** as generated and **4,531 s** with

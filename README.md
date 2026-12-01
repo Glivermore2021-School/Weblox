@@ -222,6 +222,14 @@ local build is the same code is checkable: the pinned archive's `WC_0.o` is
 66,612,528 B and the local O3 object is 66,661,552 B, 0.07% apart on a
 different clang version.
 
+On the runners the same demotion is a **2.2x-2.9x** build win, not 25x: with
+`WC_0.c` at O0 and the other 31 units at O3, linux-x64 took **43 m 59 s**
+(1 h 38 m 13 s at all-O3) and windows-x64 **29 m 56 s** (1 h 27 m 24 s). Run
+`46713292685`, `build-engine` with `opt=O3 wc0_opt=O0 publish=false`; macOS was
+not dispatched. `WC_0.c` itself was 206 s and 193 s, and the slowest remaining
+unit is `WC_18.c` at 405 s, so the leg is no longer one-unit-bound. Details in
+[`docs/ENGINE.md`](docs/ENGINE.md#an-opt-level-escape-for-the-one-giant-function).
+
 **Runtime does not object to O0.** Three interleaved 600-turn runs per build,
 the pinned archive with only `WC_0.o` swapped, so every other object is
 byte-identical:
