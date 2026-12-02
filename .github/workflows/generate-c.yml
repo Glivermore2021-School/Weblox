@@ -102,7 +102,13 @@ jobs:
         run: |
           set -euo pipefail
           start=$SECONDS
-          tar -C build-wasm2c/generated -cf - . | zstd -T0 -19 -q > generated-c.tar.zst
+          # Deterministic archive: tar otherwise records each generated file's
+          # mtime, so the same code produced a different SHA-256 on every run
+          # (measured cfed6d03 then 803ec4ba on 2026-12-02), which makes
+          # GENERATED_C_SHA256 impossible to pin before packaging.
+          tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 \
+              --numeric-owner -C build-wasm2c/generated -cf - . \
+            | zstd -T0 -19 -q > generated-c.tar.zst
           echo "packaging: $((SECONDS - start)) s"
           ls -l generated-c.tar.zst
           echo "sha256 $(sha256sum generated-c.tar.zst | cut -d' ' -f1)"
