@@ -58,6 +58,20 @@ jobs:
           cp scripts/standalone.gclient .gclient
           gclient sync
 
+      - name: Define WGPU_SHARED_LIBRARY for the generated C entry points
+        working-directory: dawn
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('src/dawn/native/BUILD.gn')
+          s = p.read_text()
+          needle = 'source_set("webgpu_dawn_native_proc_sources") {\n'
+          assert needle in s, 'webgpu_dawn_native_proc_sources moved'
+          define = '  defines = [ "WGPU_SHARED_LIBRARY" ]\n'
+          assert define not in s, 'WGPU_SHARED_LIBRARY already set'
+          p.write_text(s.replace(needle, needle + define, 1))
+          PY
+
       - name: Build one shared webgpu_dawn library (Vulkan only)
         working-directory: dawn
         run: |
@@ -86,8 +100,10 @@ jobs:
           cp include/webgpu/webgpu.h ../stage/include/webgpu/
           test -f out/Release/gen/include/dawn/webgpu.h
           cp -r out/Release/gen/include/dawn/. ../stage/include/dawn/
-          lib=$(find out/Release -name 'libwebgpu_dawn.so' -print -quit)
-          test -n "$lib"
+          lib=out/Release/libwebgpu_dawn.so
+          test -f "$lib"
+          nm -D --defined-only "$lib" | grep -q ' T wgpuCreateInstance$'
+          echo "lib=$lib size=$(stat -c%s "$lib") exports=$(nm -D --defined-only "$lib" | grep -c ' T ')"
           cp "$lib" ../stage/lib/
           {
             echo "dawn_version=$DAWN_VERSION"
@@ -96,6 +112,7 @@ jobs:
             echo "backends=vulkan"
             echo "is_debug=false"
             echo "use_custom_libcxx=false"
+            echo "patched=WGPU_SHARED_LIBRARY for webgpu_dawn_native_proc_sources"
             echo "runner=ubuntu-24.04"
           } > ../stage/BUILD.txt
           find ../stage -type f -printf '%P %s bytes\n' | sort
