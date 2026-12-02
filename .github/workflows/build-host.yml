@@ -16,7 +16,29 @@ name: build-host
 
 on:
   workflow_dispatch:
+    inputs:
+      engine_mode:
+        description: 'prebuilt (release archive) or source (compile generated C)'
+        required: false
+        default: 'prebuilt'
+        type: choice
+        options: [prebuilt, source]
+      engine_opt:
+        description: 'Generated-C opt level; O0 for debugging, O3 for production'
+        required: false
+        default: 'O3'
+        type: choice
+        options: [O0, O1, O2, O3]
   workflow_call:
+    inputs:
+      engine_mode:
+        required: false
+        default: 'prebuilt'
+        type: string
+      engine_opt:
+        required: false
+        default: 'O3'
+        type: string
 
 permissions:
   contents: read
@@ -69,7 +91,11 @@ jobs:
       - name: Configure
         run: |-
           set -euo pipefail
+          ENGINE_MODE="${{ inputs.engine_mode }}"; ENGINE_MODE="${ENGINE_MODE:-prebuilt}"
+          ENGINE_OPT="${{ inputs.engine_opt }}"; ENGINE_OPT="${ENGINE_OPT:-O3}"
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DWEBLOX_ENGINE_MODE="$ENGINE_MODE" \
+            -DWEBLOX_ENGINE_OPT="$ENGINE_OPT" \
             -DCMAKE_INSTALL_PREFIX="$PWD/stage" 2>&1 | tee ci-logs/configure.log
 
       - name: Build
