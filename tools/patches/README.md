@@ -1,5 +1,17 @@
 # wasm2c patches
 
+## Patch application is verified (2026-12-02)
+
+`apply_patches.py` used to prefer `git apply` whenever `git` existed. FetchContent
+extracts WABT under `build-wasm2c/_deps/`, which is inside the Weblox worktree,
+so `git apply` resolved `a/src/c-writer.cc` against the Weblox root and returned
+0 without touching the WABT tree; `--reverse --check` also returned 0, so the
+script reported every patch "already applied". The 0.749 module uses
+`memory.atomic.notify`/`wait32`, and the skipped `0001` patch made `wasm2c`
+abort in the `AtomicWait`/`AtomicNotify` `UNIMPLEMENTED` case. The script now
+prefers `patch(1)` (which applies relative to the source directory) and
+reverse-checks the tree after applying, so a silent no-op fails the build.
+
 WABT's stock `wasm2c` (1.0.42) aborts on this module's
 `memory.atomic.wait32/wait64/notify`, and its SIMD helpers only accept
 unshared memories.  These three patches make the generator emit C for the
@@ -8,6 +20,10 @@ Roblox WebClient and make the generated C compile against WABT 1.0.42.
 `tools/wasm2c/CMakeLists.txt` applies them via FetchContent's `PATCH_COMMAND`;
 `tools/apply_patches.py` is that command and is idempotent. The normal path is
 one command, and it also builds the generator from the pinned tarball:
+
+**Build scope.** The patches are tied to WABT 1.0.42 and to the client build
+that exposed the bugs. Re-test them on every generator or client update; a
+clean `1ef` run is not a guarantee for the next module.
 
 ```sh
 tools/gen_engine.sh /path/to/WebClient.wasm

@@ -34,6 +34,17 @@ def patch_tool() -> str | None:
     return shutil.which("patch")
 
 
+def choose_tool() -> str | None:
+    # `git apply` resolves patch paths against the repository root, not the
+    # current directory.  FetchContent extracts WABT under
+    # build-wasm2c/_deps/, which is inside the Weblox worktree, so `git apply`
+    # targets the wrong tree and can even return 0 for a reverse check without
+    # changing anything.  `patch -p1` applies relative to the source directory,
+    # which is what this script needs.  Prefer it; keep git only as a fallback
+    # for environments without patch(1).
+    return "patch" if patch_tool() else ("git" if git_tool() else None)
+
+
 def reverse_check(tool: str, patch: Path, cwd: Path) -> bool:
     if tool == "git":
         return run(["git", "apply", "--reverse", "--check", str(patch)],
@@ -71,7 +82,7 @@ def main() -> int:
         print(f"error: {source} is not a WABT source tree", file=sys.stderr)
         return 1
 
-    tool = "git" if git_tool() else ("patch" if patch_tool() else None)
+    tool = choose_tool()
     if tool is None:
         print("error: neither git nor patch is available", file=sys.stderr)
         return 1
@@ -92,6 +103,13 @@ def main() -> int:
         if result.returncode != 0:
             print(f"{patch.name}: apply failed", file=sys.stderr)
             print(result.stdout, file=sys.stderr)
+            return 1
+        # A successful exit is not enough: git-apply can resolve paths against
+        # a parent repository and do nothing.  The patch must now reverse-check
+        # cleanly against the tree we just modified.
+        if not reverse_check(tool, patch, source):
+            print(f"{patch.name}: apply reported success but the tree is unchanged",
+                  file=sys.stderr)
             return 1
         print(f"{patch.name}: applied")
 
