@@ -55,7 +55,7 @@ windows-x64 (1 h 27 m -> 30 m), for ~4 us/turn (+5.6%) on the fixed-turn
 harness — see
 [An opt-level escape](#an-opt-level-escape-for-the-one-giant-function).
 
-Two traps, both verified:
+Two endpoint traps, both verified:
 
 - **`WindowsPlayer` is the wrong endpoint.** Same client version, different
   upload hash (`version-2c6fd5e09aaf4cfa`), and both `WebClient.wasm` and

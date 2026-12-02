@@ -63,7 +63,6 @@ jobs:
         run: |
           gn gen out/Release --args='
             is_debug=false
-            dawn_complete_static_libs=true
             use_custom_libcxx=false
             dawn_use_swiftshader=false
             angle_enable_swiftshader=false
@@ -95,7 +94,6 @@ jobs:
             echo "target=webgpu_dawn_shared"
             echo "backends=vulkan"
             echo "is_debug=false"
-            echo "dawn_complete_static_libs=true"
             echo "use_custom_libcxx=false"
             echo "runner=ubuntu-24.04"
           } > ../stage/BUILD.txt

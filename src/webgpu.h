@@ -1,7 +1,6 @@
-// WebGPU backend behind Dawn's C API.  The pinned 1ef WC.h declares the wgpu*
-// imports, but they are still generated stubs: this facade is the single place
-// the future import definitions can be wired to, so no other host file needs
-// to know about Dawn.
+// WebGPU backend behind Dawn's C API.  The 0.749 WC.h declares the wgpu* and
+// emwgpu* imports; this facade is the single translation point, so no other
+// host file needs to know about Dawn.
 #ifndef WEBLOX_WEBGPU_H
 #define WEBLOX_WEBGPU_H
 

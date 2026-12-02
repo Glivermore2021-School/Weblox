@@ -16,10 +16,12 @@
 // of {ptr,len}); they are decoded field by field and never memcpy'd into the
 // native structs, whose pointers are 64-bit.
 //
-// Remaining gap: the render/compute pipeline descriptors (large nested unions)
-// are not translated yet; those two calls log once and return 0.  Everything
-// else in the 57-call import set is forwarded.  Without a linked library the
-// whole layer stays inert and only logs.
+// Render/compute pipeline descriptors, colour targets and buffer mapping are
+// decoded from the loader's makeRenderPipelineDesc/makeComputePipelineDesc and
+// xc/yc bodies.  The pre-initialized-device path (`emscripten_webgpu_get_device`)
+// returns the host device-table handle, but the engine has not reached it in a
+// measured run yet.  Without a linked library the whole layer stays inert and
+// only logs.
 #include "host.h"
 #include "guest.h"
 #include "webgpu.h"
