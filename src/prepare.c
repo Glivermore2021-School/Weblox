@@ -15,6 +15,7 @@
 #include <yyjson.h>
 #endif
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,12 +108,33 @@ static char* json_string(const char* s) {
  *                          gamejoin replies; the key is still present)
  *   joinScriptUrl      = the reply's one-shot Join.ashx URL
  * The response wrapper is not written: the engine reads JoinScript as the
- * joinScript object itself and ignores the other top-level fields. */
+ * joinScript object itself and ignores the other top-level fields.
+ *
+ * `ticket` is raw JSON text: since 2026-12-02 the live reply sends
+ * `{SerializedClientFields, EncryptedServerFields}`.  The page hands the
+ * object through unchanged, so the default is to embed it as an object;
+ * WC_JOIN_TICKET=string embeds the same JSON as a quoted string for
+ * comparison.  An empty ticket becomes `{}` / `""`. */
+static char* dup_text(const char* s) {
+  size_t n = strlen(s ? s : "") + 1;
+  char* out = (char*)malloc(n);
+  if (out) memcpy(out, s ? s : "", n);
+  return out;
+}
+
 static char* inject_join(const char* settings, const char* script,
                          const char* ticket, const char* job,
                          const char* url) {
+  const char* mode = getenv("WC_JOIN_TICKET");
+  const int as_string = mode && !strcmp(mode, "string");
   char* s = json_string(script);
-  char* t = json_string(ticket);
+  char* t = NULL;
+  if (as_string)
+    t = json_string(ticket ? ticket : "");
+  else if (ticket && *ticket)
+    t = dup_text(ticket);
+  else
+    t = dup_text("{}");
   char* j = json_string(job);
   char* u = json_string(url ? url : "");
   if (!s || !t || !j || !u) {
@@ -139,7 +161,12 @@ static char* inject_join(const char* settings, const char* script,
     if (brace) app_off = (size_t)(brace - settings) + 1;
   }
 
-  const size_t add = strlen(s) + strlen(t) + strlen(j) + strlen(u) + 160;
+  /* The injected block is written twice (root and applicationSettings) and
+   * names `u` twice (`JoinScriptUrl` and `joinScriptUrl`).  Counting `u` once
+   * under-allocated by ~1.5 KB per block; with a 7,702 B ticket the 2.9 KB
+   * overrun landed on an unmapped page and killed the run at the second
+   * APPEND (found 2026-12-02 under gdb). */
+  const size_t add = strlen(s) + strlen(t) + strlen(j) + 2 * strlen(u) + 256;
   const size_t cap = strlen(settings) + 2 * add + 1;
   char* out = (char*)malloc(cap);
   if (!out) {
@@ -268,6 +295,10 @@ int weblox_prepare(w2c_WebClient* inst) {
     failures += !call(inst, "set_roblox_base_url",
                       weblox_arg_string("https://www.roblox.com/"));
     failures += !call(inst, "set_channel", weblox_arg_string(""));
+    /* The page passes the RBXTracker cookie value here.  The host has no
+     * cookie, and a synthetic 19-digit id did not fill the 0.749 SignalR URL
+     * (`userhub/?id=`) in the 2026-12-02 run, so keep the empty value rather
+     * than inventing an identity. */
     failures += !call(inst, "set_browser_tracker_id", weblox_arg_string(""));
     if (!weblox_embind_call(inst, "set_account_locales",
                             weblox_arg_string("en-us"),

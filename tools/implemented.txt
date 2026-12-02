@@ -20,6 +20,8 @@ emscripten_get_num_gamepads
 emscripten_request_pointerlock
 emscripten_sample_gamepad_data
 emscripten_set_blur_callback_on_thread
+emscripten_get_visibility_status
+emscripten_set_visibilitychange_callback_on_thread
 emscripten_set_canvas_element_size
 emscripten_set_focus_callback_on_thread
 emscripten_set_gamepadconnected_callback_on_thread
@@ -194,6 +196,7 @@ preallocate_emscripten_key_event_buffer
 shift_canvas
 report_crash
 set_crash_attribute
+clear_crash_attribute
 # time.h shims (src/time_js.c)
 0x5Fgmtime_js
 0x5Flocaltime_js

@@ -634,13 +634,27 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
     yyjson_val* root = yyjson_doc_get_root(doc);
     const int status = (int)yyjson_get_int(yyjson_obj_get(root, "status"));
     yyjson_val* js = yyjson_obj_get(root, "joinScript");
-    const char* jt = yyjson_get_str(yyjson_obj_get(root, "joinTicket"));
+    /* 2026-12-02: `joinTicket` is an *object*, `{SerializedClientFields,
+     * EncryptedServerFields}`, not the 0-2 B string the earlier builds
+     * returned.  yyjson_get_str on it returns NULL, which is why the host used
+     * to inject an empty ticket.  Keep the raw JSON text; prepare.c chooses
+     * whether the engine sees an object or a JSON string. */
+    yyjson_val* jt_val = yyjson_obj_get(root, "joinTicket");
+    size_t jt_len = 0;
+    char* jt_json = NULL;
+    if (yyjson_is_str(jt_val))
+      jt_json = dup_str(yyjson_get_str(jt_val));
+    else if (yyjson_is_obj(jt_val) || yyjson_is_arr(jt_val))
+      jt_json = yyjson_val_write(jt_val, 0, &jt_len);
+    else
+      jt_json = dup_str("");
     const char* job = yyjson_get_str(yyjson_obj_get(root, "jobId"));
     const char* ju = yyjson_get_str(yyjson_obj_get(root, "joinScriptUrl"));
-    if (status == 2 && yyjson_is_obj(js)) {
+    if (status == 2 && yyjson_is_obj(js) && jt_json) {
       size_t js_len = 0;
       char* out_js = yyjson_val_write(js, 0, &js_len);
-      char* out_jt = dup_str(jt ? jt : "");
+      char* out_jt = jt_json;
+      jt_json = NULL; /* ownership moves to out_jt */
       char* out_job = dup_str(job ? job : "");
       char* out_ju = dup_str(ju ? ju : "");
       if (out_js && out_jt && out_job && out_ju) {
@@ -650,8 +664,8 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
         if (join_url) *join_url = out_ju;
         fprintf(stderr,
                 "[http] gamejoin status=2 http=%ld joinScript=%zu jobId=%d "
-                "joinTicket=%d joinScriptUrl=%zu fqdn=%s\n",
-                code, js_len, job && *job, jt && *jt, ju ? strlen(ju) : 0,
+                "joinTicket=%zu joinScriptUrl=%zu fqdn=%s\n",
+                code, js_len, job && *job, strlen(out_jt), ju ? strlen(ju) : 0,
                 g_last_fqdn);
         yyjson_doc_free(doc);
         return 0;
@@ -661,6 +675,7 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
       free(out_job);
       free(out_ju);
     }
+    free(jt_json);
     fprintf(stderr, "[http] gamejoin status=%d http=%ld (attempt %d)\n", status,
             code, attempt + 1);
     yyjson_doc_free(doc);

@@ -242,21 +242,42 @@ set(WEBLOX_HAVE_DAWN_SURFACE FALSE)
 if(WEBLOX_HAVE_DAWN AND WEBLOX_DAWN_SURFACE)
   include(CheckCSourceCompiles)
   set(CMAKE_REQUIRED_INCLUDES "${WEBLOX_WEBGPU_HEADER}")
+  # Current webgpu.h renamed the platform source structs (SurfaceSourceXxx);
+  # older Dawn/wgpu-native headers only have SurfaceDescriptorFromXxx.
   check_c_source_compiles("
     #include <webgpu/webgpu.h>
     int main(void) {
     #if defined(_WIN32)
-      WGPUSurfaceDescriptorFromWindowsHWND s;
-      s.chain.sType = WGPUSType_SurfaceDescriptorFromWindowsHWND;
+      WGPUSurfaceSourceWindowsHWND s;
+      s.chain.sType = WGPUSType_SurfaceSourceWindowsHWND;
     #elif defined(__APPLE__)
-      WGPUSurfaceDescriptorFromMetalLayer s;
-      s.chain.sType = WGPUSType_SurfaceDescriptorFromMetalLayer;
+      WGPUSurfaceSourceMetalLayer s;
+      s.chain.sType = WGPUSType_SurfaceSourceMetalLayer;
     #else
-      WGPUSurfaceDescriptorFromXlibWindow s;
-      s.chain.sType = WGPUSType_SurfaceDescriptorFromXlibWindow;
+      WGPUSurfaceSourceXlibWindow s;
+      s.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
     #endif
       (void)s; return 0;
-    }" WEBLOX_HAVE_DAWN_SURFACE)
+    }" WEBLOX_HAVE_DAWN_SURFACE_MODERN)
+  if(NOT WEBLOX_HAVE_DAWN_SURFACE_MODERN)
+    check_c_source_compiles("
+      #include <webgpu/webgpu.h>
+      int main(void) {
+      #if defined(_WIN32)
+        WGPUSurfaceDescriptorFromWindowsHWND s;
+        s.chain.sType = WGPUSType_SurfaceDescriptorFromWindowsHWND;
+      #elif defined(__APPLE__)
+        WGPUSurfaceDescriptorFromMetalLayer s;
+        s.chain.sType = WGPUSType_SurfaceDescriptorFromMetalLayer;
+      #else
+        WGPUSurfaceDescriptorFromXlibWindow s;
+        s.chain.sType = WGPUSType_SurfaceDescriptorFromXlibWindow;
+      #endif
+        (void)s; return 0;
+      }" WEBLOX_HAVE_DAWN_SURFACE)
+  else()
+    set(WEBLOX_HAVE_DAWN_SURFACE TRUE)
+  endif()
   unset(CMAKE_REQUIRED_INCLUDES)
 endif()
 

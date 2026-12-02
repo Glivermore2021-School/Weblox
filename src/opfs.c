@@ -58,14 +58,136 @@ static u32 malloc_copy(const unsigned char* data, size_t len, u32 out_len) {
   return ptr;
 }
 
+/* Guest-side allocation that is not tied to an out-length parameter. */
+static u32 alloc_guest(const void* data, size_t len, int nul) {
+  w2c_WebClient* inst = weblox_instance;
+  if (!inst || !data) return 0;
+  u32 ptr = w2c_WebClient_malloc(inst, (u32)(len + (nul ? 1u : 0u)));
+  if (!ptr) return 0;
+  unsigned char* dst = guest_ptr(ptr, len + (nul ? 1u : 0u));
+  if (!dst) return 0;
+  memcpy(dst, data, len);
+  if (nul) dst[len] = 0;
+  return ptr;
+}
+
+/* ---- directory enumeration --------------------------------------------
+ * The browser's OPFS layer has one directory per category
+ * (`rbx-storage-<category>`), files directly inside it, and skips empty files
+ * in every listing.  The host mirrors that with subdirectories of opfs_root().
+ * SDL_EnumerateDirectory keeps this free of POSIX/Win32 pairs. */
+
+typedef struct {
+  char* buf;
+  size_t len, cap;
+  u64 total;
+  u32 count;
+  int sized;
+  const char* prefix; /* category name for the "category/file" form */
+} opfs_list;
+
+static void list_add(opfs_list* L, u64 size, const char* file) {
+  char line[1200];
+  int n = L->sized ? snprintf(line, sizeof line, "%llu\t%s/%s",
+                             (unsigned long long)size, L->prefix, file)
+                   : snprintf(line, sizeof line, "%s/%s", L->prefix, file);
+  if (n <= 0 || (size_t)n >= sizeof line) return;
+  size_t need = L->len + (L->len ? 1u : 0u) + (size_t)n + 1u;
+  if (need > L->cap) {
+    size_t cap = L->cap ? L->cap : 8192;
+    while (cap < need) cap *= 2;
+    char* grown = (char*)realloc(L->buf, cap);
+    if (!grown) return;
+    L->buf = grown;
+    L->cap = cap;
+  }
+  if (L->len) L->buf[L->len++] = '\n';
+  memcpy(L->buf + L->len, line, (size_t)n);
+  L->len += (size_t)n;
+  L->buf[L->len] = 0;
+  L->total += size;
+  ++L->count;
+}
+
+static void opfs_rm_rf(const char* path);
+
+static SDL_EnumerationResult rm_entry(void* userdata, const char* dirname,
+                                     const char* fname) {
+  (void)userdata;
+  char path[1024];
+  int n = snprintf(path, sizeof path, "%s%s", dirname, fname);
+  if (n <= 0 || (size_t)n >= sizeof path) return SDL_ENUM_CONTINUE;
+  opfs_rm_rf(path);
+  return SDL_ENUM_CONTINUE;
+}
+
+static void opfs_rm_rf(const char* path) {
+  SDL_PathInfo info;
+  if (!SDL_GetPathInfo(path, &info)) return;
+  if (info.type == SDL_PATHTYPE_DIRECTORY) SDL_EnumerateDirectory(path, rm_entry, NULL);
+  SDL_RemovePath(path);
+}
+
+static SDL_EnumerationResult list_file(void* userdata, const char* dirname,
+                                       const char* fname) {
+  opfs_list* L = (opfs_list*)userdata;
+  char path[1024];
+  int n = snprintf(path, sizeof path, "%s%s", dirname, fname);
+  if (n <= 0 || (size_t)n >= sizeof path) return SDL_ENUM_CONTINUE;
+  SDL_PathInfo info;
+  if (!SDL_GetPathInfo(path, &info)) return SDL_ENUM_CONTINUE;
+  if (info.type != SDL_PATHTYPE_FILE || info.size == 0) return SDL_ENUM_CONTINUE;
+  list_add(L, info.size, fname);
+  return SDL_ENUM_CONTINUE;
+}
+
+static SDL_EnumerationResult list_category(void* userdata, const char* dirname,
+                                           const char* fname) {
+  opfs_list* L = (opfs_list*)userdata;
+  char path[1024];
+  int n = snprintf(path, sizeof path, "%s%s", dirname, fname);
+  if (n <= 0 || (size_t)n >= sizeof path) return SDL_ENUM_CONTINUE;
+  SDL_PathInfo info;
+  if (!SDL_GetPathInfo(path, &info)) return SDL_ENUM_CONTINUE;
+  if (info.type != SDL_PATHTYPE_DIRECTORY) return SDL_ENUM_CONTINUE;
+  L->prefix = fname;
+  SDL_EnumerateDirectory(path, list_file, L);
+  L->prefix = NULL;
+  return SDL_ENUM_CONTINUE;
+}
+
+static SDL_EnumerationResult clear_category(void* userdata, const char* dirname,
+                                            const char* fname) {
+  (void)userdata;
+  char path[1024];
+  int n = snprintf(path, sizeof path, "%s%s", dirname, fname);
+  if (n <= 0 || (size_t)n >= sizeof path) return SDL_ENUM_CONTINUE;
+  SDL_PathInfo info;
+  if (!SDL_GetPathInfo(path, &info)) return SDL_ENUM_CONTINUE;
+  if (info.type == SDL_PATHTYPE_DIRECTORY) opfs_rm_rf(path);
+  return SDL_ENUM_CONTINUE;
+}
+
+/* WebClient.js: `__asyncjs__rbx_opfs_clear` removes every category directory,
+ * returns 1, and swallows per-directory errors. */
 u32 w2c_env_0x5F_asyncjs_0x5Frbx_opfs_clear(struct w2c_env* env) {
   (void)env;
   ensure_root();
-  char path[1024];
-  // Remove every regular file directly under the root.
-  const char* name = "cache-clear-marker";
-  if (opfs_path(name, path, sizeof path)) remove(path);
+  SDL_EnumerateDirectory(opfs_root(), clear_category, NULL);
   return 1;
+}
+
+/* `rbx_opfs_delete_old_cache` removes the pre-category `rbx-storage` container.
+ * NotFoundError is success: there is nothing left to delete. */
+u32 w2c_env_0x5F_asyncjs_0x5Frbx_opfs_delete_old_cache(struct w2c_env* env) {
+  (void)env;
+  char path[1024];
+  int n = snprintf(path, sizeof path, "%s/rbx-storage", opfs_root());
+  if (n <= 0 || (size_t)n >= sizeof path) return 0;
+  SDL_PathInfo info;
+  if (!SDL_GetPathInfo(path, &info)) return 1;
+  opfs_rm_rf(path);
+  return SDL_GetPathInfo(path, &info) ? 0 : 1;
 }
 
 u32 w2c_env_0x5F_asyncjs_0x5Frbx_opfs_contains(struct w2c_env* env, u32 p) {
@@ -135,25 +257,77 @@ u32 w2c_env_0x5F_asyncjs_0x5Frbx_opfs_get_offset(struct w2c_env* env, u32 p,
   return ptr;
 }
 
-static u32 list_files(u32 totalp, u32 countp) {
-  guest_put_u32(totalp, 0);
+/* Both list imports share the loader's contract: zero the i64 total and the
+ * u32 count, then return a guest pointer to the newline-joined listing, or 0
+ * when there is nothing cached.  `sized` prefixes each line with `<bytes>\t`,
+ * which is the only difference between `rbx_opfs_list` and
+ * `rbx_opfs_list_sized` in WebClient.js. */
+static u32 list_files(u32 totalp, u32 countp, int sized) {
+  guest_put_u64(totalp, 0);
   guest_put_u32(countp, 0);
   ensure_root();
-  // Keep it simple: report no cached files.  The engine treats an empty cache
-  // as a cold start and proceeds with the download path.
-  return 0;
+  opfs_list L;
+  memset(&L, 0, sizeof L);
+  L.sized = sized;
+  SDL_EnumerateDirectory(opfs_root(), list_category, &L);
+  u32 ptr = 0;
+  if (L.count) {
+    ptr = alloc_guest(L.buf ? L.buf : "", L.len, 1);
+    if (ptr) {
+      guest_put_u64(totalp, L.total);
+      guest_put_u32(countp, L.count);
+    }
+  }
+  free(L.buf);
+  return ptr;
+}
+
+/* `__asyncjs__rbx_opfs_category_list(name, with_paths, totalp, countp)` walks
+ * one category.  It always reports size and count; the pointer is only
+ * returned when `with_paths` is set and the category has files. */
+u32 w2c_env_0x5F_asyncjs_0x5Frbx_opfs_category_list(struct w2c_env* env,
+                                                    u32 namep, u32 with_paths,
+                                                    u32 totalp, u32 countp) {
+  (void)env;
+  guest_put_u64(totalp, 0);
+  guest_put_u32(countp, 0);
+  const char* name = guest_str(namep);
+  if (!name || !*name || strchr(name, '/') || strchr(name, '\\') ||
+      strstr(name, ".."))
+    return 0;
+  char dir[1024];
+  int n = snprintf(dir, sizeof dir, "%s/%s", opfs_root(), name);
+  if (n <= 0 || (size_t)n >= sizeof dir) return 0;
+  SDL_PathInfo info;
+  if (!SDL_GetPathInfo(dir, &info) || info.type != SDL_PATHTYPE_DIRECTORY)
+    return 0;
+  opfs_list L;
+  memset(&L, 0, sizeof L);
+  L.prefix = name;
+  SDL_EnumerateDirectory(dir, list_file, &L);
+  guest_put_u64(totalp, L.total);
+  guest_put_u32(countp, L.count);
+  u32 ptr = 0;
+  if (with_paths && L.count) {
+    ptr = alloc_guest(L.buf ? L.buf : "", L.len, 1);
+    /* WebClient.js reports -1 in the count when the listing cannot be
+     * allocated, so the caller does not treat the category as empty. */
+    if (!ptr) guest_put_u32(countp, (u32)-1);
+  }
+  free(L.buf);
+  return ptr;
 }
 
 u32 w2c_env_0x5F_asyncjs_0x5Frbx_opfs_list(struct w2c_env* env, u32 totalp,
                                             u32 countp) {
   (void)env;
-  return list_files(totalp, countp);
+  return list_files(totalp, countp, 0);
 }
 
 u32 w2c_env_0x5F_asyncjs_0x5Frbx_opfs_list_sized(struct w2c_env* env,
                                                   u32 totalp, u32 countp) {
   (void)env;
-  return list_files(totalp, countp);
+  return list_files(totalp, countp, 1);
 }
 
 void w2c_env_0x5F_asyncjs_0x5Frbx_opfs_open(struct w2c_env* env, u32 p, u32 w) {

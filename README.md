@@ -96,6 +96,72 @@ under `docs/`.
 
 Measured against `version-1ef59424f70d4932` unless stated otherwise.
 
+### `joinTicket` is an object, and the host was dropping it
+
+Measured 2026-12-02 against the live `gamejoin` reply (HTTP 200, 14,139 B): the
+top-level `joinTicket` is a **JSON object**, `{SerializedClientFields,
+EncryptedServerFields}`, 7,690–7,710 B in four fresh replies. Earlier notes
+called it a 0–2 B string because `src/http.c` read it with `yyjson_get_str`,
+which returns NULL for an object; the host then injected `JoinTicket: ""`.
+`src/http.c` now serialises the object, and `src/prepare.c` embeds it (the
+4.6 KB `joinScript` is still a JSON string, matching `JSON.stringify`).
+`WC_JOIN_TICKET=string` embeds the same JSON as a quoted string instead.
+
+That larger ticket exposed a **pre-existing heap overflow** in `inject_join`:
+the capacity counted `u` (`joinScriptUrl`) once although the block names it
+twice and is written twice. The 2.9 KB overrun landed on an unmapped page and
+aborted every run at the second `APPEND` (SIGABRT/`SIGSEGV` inside
+`weblox_prepare`); found under gdb. The capacity now counts both copies.
+
+After the fix the join still reaches `join: initialized dm` and now injects
+7,702 B of ticket (`bindings=35`, `failures=0`), but
+`rbx_wasm_rna_connect_js` is **still never called** and no `NetworkClient`
+line appears. See [`docs/JOIN.md`](docs/JOIN.md).
+
+### The 0.749 settings blob is served by the settings CDN
+
+`GET https://clientsettingscdn.roblox.com/v2/settings/application/WebClientApp`
+returned **HTTP 200, 1,440,303 B** on 2026-12-02 (v1 is 404). Its 24,931
+`applicationSettings` keys include 72 that the 1,498,844 B 1ef capture does not
+have; the real values are `FIntWasmMemoryPages=32767` and
+`FFlagWasmPreferWebGPU=True`. The test blob `/tmp/wc-settings-749.json` is that
+response with the page's two overrides (`32768`, `False`) applied. It did not
+change the transport result: still no connect.
+
+### nghttp3 is RFC 9114, not a WebTransport draft
+
+`nghttp3` implements HTTP/3 (RFC 9114), QPACK, extended CONNECT (RFC 9220) and
+HTTP/3 datagrams (RFC 9297). It has **no WebTransport layer and no draft
+version**: draft-02's `SETTINGS_ENABLE_WEBTRANSPORT`, the CONNECT headers and
+the stream framing are ours, in `src/webtransport.c`. The CONNECT probe measured
+`:status 200` for draft-02 SETTINGS, draft-07 SETTINGS and none, so qdmux does
+not enforce a draft; the host sends Chrome's draft-02 shape. The pinned
+nghttp3 1.19 cannot emit `SETTINGS_ENABLE_WEBTRANSPORT`, and the probe shows
+that setting is not required for admission. See
+[`docs/JOIN.md`](docs/JOIN.md).
+
+### WebGPU object table: handles are indices, and a backend can link
+
+The 0.749 loader inlines the emdawnwebgpu glue. It stores every object in a
+dense `Internals.jsObjects` table, and the two import families differ:
+`emwgpuDeviceCreateBuffer(device, desc, handle)` receives the **handle the
+engine chose** and writes the object there, while `wgpuDeviceCreateTexture`
+returns a host-allocated handle. `src/webgpu.c` now mirrors that table, decodes
+the wasm32 guest structs field by field, and forwards the import set. Guest
+struct offsets (`BufferDescriptor`: usage at 16, size at 24; the 88-byte
+bind-group-layout entry; the 56-byte colour attachment; …) come from the loader
+glue, not from a guess.
+
+Measured with wgpu-native v29.0.1.1 on Linux x64: `src/webgpu.c` compiles and
+links against its `webgpu.h`/`libwgpu_native.so`, and `webgpu_init()` reports
+`WebGPU instance/adapter/device ready`. Surface creation then panics inside
+wgpu-native's GLES backend (`wgpu-hal-29.0.3/src/gles/egl.rs:188: BadAccess`)
+because SDL owns the process's EGL context; `WGPU_BACKEND=vulkan` did not change
+the backend. So the table and device path are measured, the swap-chain path is
+not, and the renderer preference stays `False`. The pipeline descriptor
+translation is still missing (it logs and returns 0). See
+[`docs/IMPORTS.md`](docs/IMPORTS.md).
+
 ### The 0.749 engine now has all three O0 static archives
 
 `build-engine` run `46934440397` (2026-12-02, `opt=O0`, `publish=true`,
@@ -114,17 +180,49 @@ the 0.749 `WC_H_SHA256` pin. They are the same module as
 `-DWEBLOX_ENGINE_OPT=O0` selects them. This is the debug engine; O3 is still
 the `1ef` set and is not compatible with the 0.749 header.
 
-The 0.749 header leaves exactly **5 generated stubs**, all new in this client:
-`rbx_opfs_category_list`, `rbx_opfs_delete_old_cache`,
-`clear_crash_attribute`, `emscripten_get_visibility_status` and
-`emscripten_set_visibilitychange_callback_on_thread`. The two WebTransport
-probe imports are implemented in `src/webtransport.c`. 0.749 also changed
-`rbx_opfs_install_helpers` from two `u32` arguments to three; the host's no-op
-implementation was updated to the new signature (the first compile of the O0
-host failed on exactly that mismatch). Every
+The 0.749 header leaves **0 generated stubs** (see the import audit below).
+0.749 also changed `rbx_opfs_install_helpers` from two `u32` arguments to
+three; the host's no-op implementation was updated to the new signature (the
+first compile of the O0 host failed on exactly that mismatch). Every
 count, size and timing below belongs to that build: a client update can change
 imports, asset sizes and runtimes. Re-measure with `docs/ENGINE-UPDATE.md`
 instead of carrying a number forward.
+
+### 0.749 import audit: 348 imports, 0 generated stubs
+
+Measured 2026-12-02 against the 0.749 `WC.h` (290,078 B, `5f58ea91…`): **342
+`env` imports plus 6 WASI imports, 348 total**, and `tools/gen_stubs.py` now
+emits **0** of them. This client added five imports that were stubs before:
+`__asyncjs__rbx_opfs_category_list`, `__asyncjs__rbx_opfs_delete_old_cache`,
+`clear_crash_attribute`, `emscripten_get_visibility_status` and
+`emscripten_set_visibilitychange_callback_on_thread`. The implementations
+follow the 0.749 `WebClient.js` bodies, not a guess: category listings are
+newline-joined `category/file` names with a `u64` total and a `u32` count,
+`list_sized` prefixes each line with `<bytes>\t`, empty files are skipped, and
+`delete_old_cache` treats a missing `rbx-storage` container as success.
+Visibility is the SDL window state (`1` visible, `0` minimized/hidden), and
+crash attributes are a bounded in-memory table because the loader's `Ce`
+object is in-memory too.
+
+The audit also found a **fake** implementation: `rbx_opfs_list` and
+`rbx_opfs_list_sized` were hardcoded to report an empty cache. They now walk
+the OPFS root and report real sizes and paths, so a warm cache is actually
+seen by the engine. `rbx_opfs_clear` used to delete one marker file; it now
+removes the category directories the way the loader does.
+
+"0 stubs" is symbol coverage, not full fidelity. The 57 `wgpu*`/`emwgpu*`
+imports now go through the loader's object-handle table and wasm32 struct
+decoding in `src/webgpu.c` (see the WebGPU finding below), but render/compute
+pipeline descriptors and buffer mapping are not translated yet. The O0
+configure still prints `Dawn backend unavailable; WebGPU imports remain no-op
+stubs`, so in that build the GPU group is linked but not exercised. That is why
+`prepare.c` still pins `FFlagWasmPreferWebGPU=False` and the GL path is the one
+that renders. See [`docs/IMPORTS.md`](docs/IMPORTS.md).
+
+A 30 s 0.749 run after the change still boots normally: `join: initialized dm`,
+`No DM yet` and `Bind workspace now` once each, `RUN_TURNS=112`, 44 draws / 42
+clears, `draw_fbo=0`, and no new `[err ]` or trap. The remaining blocker is
+still that `rbx_wasm_rna_connect_js` is never called.
 
 ### 0.749 O0 live run: DM initializes, transport still absent
 

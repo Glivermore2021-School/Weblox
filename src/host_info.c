@@ -224,11 +224,52 @@ void w2c_env_report_crash(struct w2c_env* env, u32 a, u32 b, u32 c, u32 d,
           guest_str(d));
 }
 
+/* WebClient.js keeps crash attributes in the `Ce` metadata object and
+ * `clear_crash_attribute` deletes one key.  The host mirrors that with a small
+ * in-memory table: the attributes only matter for the report built in the same
+ * run, and nothing here is persisted. */
+#define CRASH_ATTR_MAX 8
+#define CRASH_KEY_MAX 48
+#define CRASH_VALUE_MAX 160
+
+static struct {
+  char key[CRASH_KEY_MAX];
+  char value[CRASH_VALUE_MAX];
+} g_crash_attrs[CRASH_ATTR_MAX];
+static unsigned g_crash_attr_count;
+
 void w2c_env_set_crash_attribute(struct w2c_env* env, u32 key_ptr,
                                  u32 value_ptr) {
   WEBLOX_IMPORT_TRACE_CALL(
       "w2c_env_set_crash_attribute", (u64)(uintptr_t)env, (u64)key_ptr, (u64)value_ptr);
   (void)env;
-  fprintf(stderr, "[host] crash attribute %s=%s\n", guest_str(key_ptr),
-          guest_str(value_ptr));
+  const char* key = guest_str(key_ptr);
+  const char* value = guest_str(value_ptr);
+  if (!key || !*key) return;
+  fprintf(stderr, "[host] crash attribute %s=%s\n", key, value ? value : "");
+  for (unsigned i = 0; i < g_crash_attr_count; ++i) {
+    if (strcmp(g_crash_attrs[i].key, key) == 0) {
+      snprintf(g_crash_attrs[i].value, CRASH_VALUE_MAX, "%s", value ? value : "");
+      return;
+    }
+  }
+  if (g_crash_attr_count == CRASH_ATTR_MAX) return;
+  snprintf(g_crash_attrs[g_crash_attr_count].key, CRASH_KEY_MAX, "%s", key);
+  snprintf(g_crash_attrs[g_crash_attr_count].value, CRASH_VALUE_MAX, "%s",
+           value ? value : "");
+  ++g_crash_attr_count;
+}
+
+void w2c_env_clear_crash_attribute(struct w2c_env* env, u32 key_ptr) {
+  WEBLOX_IMPORT_TRACE_CALL(
+      "w2c_env_clear_crash_attribute", (u64)(uintptr_t)env, (u64)key_ptr);
+  (void)env;
+  const char* key = guest_str(key_ptr);
+  if (!key || !*key) return;
+  for (unsigned i = 0; i < g_crash_attr_count; ++i) {
+    if (strcmp(g_crash_attrs[i].key, key) != 0) continue;
+    g_crash_attrs[i] = g_crash_attrs[g_crash_attr_count - 1];
+    --g_crash_attr_count;
+    return;
+  }
 }

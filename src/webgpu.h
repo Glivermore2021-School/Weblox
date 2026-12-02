@@ -22,6 +22,11 @@ void* webgpu_instance_handle(void);
 bool webgpu_create_surface(void* native_window, void* native_display);
 void* webgpu_surface_handle(void);
 
+// presentBrowserFrame: the engine hands the device handle, the texture it
+// rendered into and a finished command buffer.  Copies the texture to the
+// native surface and presents it.  No-op without a surface.
+void webgpu_present(u32 device, u32 texture, u32 command_buffer);
+
 // Generic import entry point: arguments are raw wasm ABI values from WC.h.
 // Each u64 holds one argument; f32/f64 arrive as their bit pattern and pointer
 // arguments as (uintptr_t)args[i].  Recognised names call the matching Dawn C

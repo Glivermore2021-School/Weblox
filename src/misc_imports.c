@@ -259,11 +259,9 @@ void w2c_env_presentBrowserFrame(struct w2c_env* env, u32 encoder, u32 texture,
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_presentBrowserFrame", (u64)(uintptr_t)env,
                            (u64)encoder, (u64)texture, (u64)command_buffer);
   (void)env;
-  (void)encoder;
-  (void)texture;
-  (void)command_buffer;
-  /* Browser-only: copies the WebGPU canvas texture.  The native surface path
-   * presents through SDL_GL_SwapWindow instead. */
+  /* The first argument is the WGPUDevice handle (the browser glue calls
+   * device.createCommandEncoder()); the name is inherited from the loader. */
+  webgpu_present(encoder, texture, command_buffer);
 }
 
 u32 w2c_env_getWebGpuTimestampInterval(struct w2c_env* env) {

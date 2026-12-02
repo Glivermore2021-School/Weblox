@@ -1,7 +1,8 @@
-# Import surface (pinned `1ef`)
+# Import surface
 
-**Build scope:** every count and behaviour here was measured against
-`version-1ef59424f70d4932` (`WC.h` SHA-256 `d44188d6…`). A new client build
+**Build scope:** the `1ef` numbers below were measured against
+`version-1ef59424f70d4932` (`WC.h` SHA-256 `d44188d6…`); the 0.749 section at
+the end was measured against `WC.h` 290,078 B / `5f58ea91…`. A new client build
 changes the header and the list; re-run `tools/wasm_imports.py` and
 `tools/gen_stubs.py` before trusting these numbers.
 
@@ -24,6 +25,33 @@ device / default interval 4).
 `tools/implemented.txt` is the authoritative skip list; CMake appends the
 feature groups (OPFS, HTTP, fibers) when those backends are built. A new import
 that is not listed still gets a generated stub that traps and names itself.
+
+## 0.749
+
+Measured 2026-12-02 on the 0.749 header (290,078 B, SHA-256 `5f58ea91…`):
+**342 `env` imports + 6 WASI imports = 348**, `tools/gen_stubs.py` emits **0**.
+The five imports new in this client are implemented, not stubbed:
+
+| Import | Behaviour (from `WebClient.js`) |
+| --- | --- |
+| `__asyncjs__rbx_opfs_category_list` | one category: `u64` total bytes, `u32` file count, and a newline-joined `category/file` listing when `with_paths` is set |
+| `__asyncjs__rbx_opfs_delete_old_cache` | recursive remove of the pre-category `rbx-storage` container; missing counts as success |
+| `clear_crash_attribute` | deletes one key from the crash-attribute table |
+| `emscripten_get_visibility_status` | `1` while the window is visible, `0` when minimized or hidden |
+| `emscripten_set_visibilitychange_callback_on_thread` | registers the callback and fires it on SDL minimize/hide/restore/show |
+
+`rbx_opfs_list` / `list_sized` were previously hardcoded to an empty cache.
+They now enumerate `<opfs root>/<category>/<file>`, skip zero-byte files, sum
+sizes and return the joined listing, which is what the loader does. Category
+directories are the host's equivalent of the browser's
+`rbx-storage-<category>` directories; `rbx_opfs_clear` removes them
+recursively.
+
+Symbol coverage is not semantic coverage. The WebGPU group now has the
+loader's object table and wasm32 struct decoding, but pipeline descriptors and
+buffer mapping are still missing, so the renderer preference stays
+`FFlagWasmPreferWebGPU=False` (GL path). Do not read "0 stubs" as "WebGPU
+works".
 
 ## Time and timezone
 
@@ -119,33 +147,62 @@ The old hardcoded `llvmpipe` host info measured 1,906 draws / 1,106 clears in
 ## WebGPU
 
 The 57 `wgpu*`/`emwgpu*` wrappers forward their raw wasm arguments to
-`webgpu_dispatch()`; the two scalar hooks noted above answer directly. Without
-Dawn compiled in, each dispatch call logs once and returns 0; with Dawn the
-facade executes the calls it recognises (instance/device creation,
-buffer/texture/shader/encoder creation, queue submit, releases).
+`webgpu_dispatch()`, which owns the object table and the guest-struct decoding.
+Without a WebGPU library linked, each call logs once and returns 0.
 
-**Known gap:** the browser implementation keys every object by a JS handle
-allocated by the loader. The native facade has no handle table yet, so it cannot
-translate every descriptor or object for the remaining entry points. Those log
-once and return 0. This is partial Dawn coverage, not full WebGPU parity.
+### Handles are table indices, with two allocation rules
 
-### Handles, not pointers
+The 0.749 loader inlines emdawnwebgpu's glue, so the table semantics are
+recorded there rather than inferred. Every object lives in a dense JS array
+(`Internals.jsObjects`); the imports split into two families:
 
-`WGPUBuffer` and the other WebGPU objects are 32-bit IDs, not JS pointers. The
-table belongs to the host; the wasm only carries the index. The browser
-implementation in emdawnwebgpu stores the created object pointer as the key in
-`library_webgpu.js`'s object table; wasmerio/webgpu uses
-`(generation << 24) | (index + 1)` with zero for null and a type tag per slot;
-`native-dawn` exposes `register(pointer, object)` / `forget(pointer)` to a
-program built against emdawnwebgpu; and Emscripten's
-`WebGPU.importJsTexture(obj)` puts the object in the wasm table and returns its
-ID.
+| Import shape | Who chooses the slot | 0.749 example |
+| --- | --- | --- |
+| `emwgpuDeviceCreateBuffer(device, desc, handle)` -> bool | **the engine** passes the handle; the host stores the object at that slot | `emwgpuDeviceCreateBuffer`, `emwgpuDeviceCreateShaderModule` |
+| `wgpuDeviceCreateTexture(device, desc)` -> handle | the host allocates the next free slot and returns it | `wgpuDeviceCreateTexture`, `wgpuDeviceCreateBindGroup` |
 
-In C that is one array of `{ void* object; uint32_t type; uint32_t generation;
-}`, handle `index + 1`, and a lookup that checks both tag and generation.
-`src/webgpu.c` still casts real Dawn pointers with `(u32)(uintptr_t)`, so it
-only serves the calls it recognises. The table is the missing piece; it cannot
-be exercised until a Dawn library is linked (`WEBLOX_DAWN_LIBRARY`).
+`src/webgpu.c` mirrors that: `gpu_put(object, want)` uses `want` when the
+engine supplied one and scans for a free slot otherwise; `gpu_get(handle)`
+resolves both families. Returning a raw host pointer cast to `u32` would be
+wrong — the engine reuses small integer slots.
+
+### Guest structs are wasm32, native structs are not
+
+The guest was compiled against emdawnwebgpu's `webgpu.h`: pointers are 32-bit,
+labels are `WGPUStringView {ptr,len}` at offset 4, and `u64` fields are
+8-byte aligned. They cannot be memcpy'd into native structs (64-bit pointers),
+so each descriptor is decoded field by field. The offsets come from the loader
+bodies, for example:
+
+| Struct | Fields used |
+| --- | --- |
+| `WGPUBufferDescriptor` (40 B) | usage u64 @16, size u64 @24, mappedAtCreation @32 |
+| `WGPUTextureDescriptor` | usage @16, dimension @24, size @28, format @40, mips @44, samples @48, viewFormats @52/56 |
+| `WGPUSamplerDescriptor` | address modes @12/16/20, filters @24/28/32, lod @36/40, compare @44, anisotropy @48 |
+| bind-group-layout entry (88 B) | binding @4, visibility @8, buffer @24, sampler @48, texture @56, storage @72 |
+| bind-group entry (40 B) | binding @4, buffer @8, offset @16, size @24, sampler @32, view @36 |
+| colour attachment (56 B) | view @4, depthSlice @8, resolve @12, load @16, store @20, clear f64x4 @24 |
+
+### Measured backend status
+
+Compiled and linked on Linux x64 against **wgpu-native v29.0.1.1**
+(`webgpu-linux-x86_64-release.zip`, 15,962,605 B): `src/webgpu.c` builds with
+`WEBLOX_HAVE_DAWN=1` against its `webgpu.h`, `weblox_window_init` links, and
+`webgpu_init()` prints `WebGPU instance/adapter/device ready`. Adapter and
+device creation therefore work against a real implementation.
+
+Surface creation panics inside wgpu-native's GLES backend
+(`wgpu-hal-29.0.3/src/gles/egl.rs:188: BadAccess`) because SDL owns the
+process's EGL context; moving `webgpu_init()` before `weblox_window_init()` let
+the adapter/device succeed but not the surface, and `WGPU_BACKEND=vulkan` did
+not change the chosen backend. Dawn's Vulkan backend does not share this
+limitation but was not built here (its GN build needs depot_tools).
+
+**Still missing:** render-pipeline and compute-pipeline descriptors are not
+translated (`makeRenderPipelineDesc` is a large nested union); those two calls
+log and return 0. Buffer mapping (`getConstMappedRange`/`mapAsync`) needs a
+guest allocator and is also logged. So WebGPU is not render-capable yet, and
+`FFlagWasmPreferWebGPU` stays `False`; the GL path is the one that draws.
 
 ## Cross-platform notes
 

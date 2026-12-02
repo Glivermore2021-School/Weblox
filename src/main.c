@@ -169,9 +169,13 @@ int main(void) {
 #ifdef WEBLOX_HAVE_SDL3
   weblox_fibers_init();
 #endif
+  /* Ask for a WebGPU adapter before SDL creates its EGL/GLES context: some
+   * WebGPU implementations (wgpu-native's GLES backend) fail with BadAccess
+   * once another EGL context exists on the thread.  Dawn/Vulkan does not care
+   * either way, so this order is safe for both. */
+  webgpu_init();
   weblox_window_init(1280, 720);
   gl_init(weblox_window_gl_loader());
-  webgpu_init();
   wt_init();
   const long long t_preinit = now_ns();
 

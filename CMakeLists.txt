@@ -112,7 +112,9 @@ set(HTTP_SOURCES src/opfs.c)
 set(IMPLEMENTED_FILE "${CMAKE_CURRENT_LIST_DIR}/tools/implemented.txt")
 file(READ "${IMPLEMENTED_FILE}" IMPLEMENTED_TEXT0)
 string(CONCAT OPFS_IMPORTS
+  "0x5F_asyncjs_0x5Frbx_opfs_category_list\n"
   "0x5F_asyncjs_0x5Frbx_opfs_clear\n"
+  "0x5F_asyncjs_0x5Frbx_opfs_delete_old_cache\n"
   "0x5F_asyncjs_0x5Frbx_opfs_contains\n"
   "0x5F_asyncjs_0x5Frbx_opfs_file_size\n"
   "0x5F_asyncjs_0x5Frbx_opfs_get\n"

@@ -54,9 +54,12 @@ sends all of `0x08`, `0x33`, `0xffd277`, `0xc671706a`, `0x2b603743` and
 `0x2b603742`, because Deno's built-in WebTransport cannot add the draft-02
 request header.
 
-**nghttp3 gap.** Pinned `nghttp3` 1.19.0 implements RFC 9114 and RFC 9204, plus
-RFC 9220 extended CONNECT and RFC 9297 datagrams; it has no WebTransport
-session layer and no API for custom SETTINGS (upstream issue #501). The host
+**nghttp3 is not a draft.** Pinned `nghttp3` 1.19.0 implements RFC 9114 and
+RFC 9204, plus RFC 9220 extended CONNECT and RFC 9297 datagrams. It is not a
+WebTransport implementation and has no draft version of its own: the draft-02
+SETTINGS, CONNECT headers and stream framing in `src/webtransport.c` are the
+host's. nghttp3 has no WebTransport session layer and no API for custom
+SETTINGS (upstream issue #501). The host
 now sends `:protocol: webtransport` and `sec-webtransport-http3-draft02: 1` and
 sets `enable_connect_protocol`/`h3_datagram`, but it cannot yet emit
 `SETTINGS_ENABLE_WEBTRANSPORT` through nghttp3. Finishing draft-02 needs either
@@ -71,7 +74,7 @@ does the join and then hands four values to `WasmPlayer` through
 | Key | Value |
 | --- | --- |
 | `JoinScript` | `JSON.stringify(joinScript)` — the `joinScript` **object**, not the response wrapper |
-| `JoinTicket` | the response's top-level `joinTicket` (0–2 B in the measured replies) |
+| `JoinTicket` | the response's top-level `joinTicket` **object** (`{SerializedClientFields, EncryptedServerFields}`, 7,690–7,710 B in the 2026-12-02 replies) |
 | `JobId` | the response's top-level `jobId` |
 | `AuthenticationTicket` | the response's `authenticationTicket` (absent/empty in the measured replies) |
 | `joinScriptUrl` / `JoinScriptUrl` | the response's one-shot `Join.ashx` URL; the host adds both spellings, but the 0.749 engine never fetched it (see below) |
@@ -101,12 +104,36 @@ Referer: https://play.roblox.com/
  "browserTrackerId":"","playSessionId":"<uuid4>","joinAttemptOrigin":"PlayButton"}
 ```
 
-Measured replies (four fresh attempts, place 1818): **HTTP 200, 8,804–8,814 B**,
-`status=2`, `joinScript` **4,625–4,629 B**, `jobId` present, `joinTicket`
-**0–2 B**, `authenticationTicket` **absent/0 B**.
+Measured replies: **HTTP 200, 8,804–8,814 B** on the earlier four attempts
+(2026-11-29) and **14,139 B** on 2026-12-02, `status=2`, `joinScript`
+**4,625–4,649 B**, `jobId` a 36-character GUID string, `joinTicket` an object
+of 7,690–7,710 B, `authenticationTicket` **absent/0 B**. The earlier notes
+called `joinTicket` a 0–2 B string because `yyjson_get_str` was used on an
+object; that was a measurement error, corrected 2026-12-02.
 
 `POST https://gamejoin.roblox.com/v1/join` is **404**; the endpoint is
 `/v1/join-game`.
+
+### Draft status upstream (checked 2026-12-02)
+
+`draft-ietf-webtrans-http3-17` (2026-11-02) is the current IETF revision and is
+in WG Last Call. Browser support is not the latest revision:
+
+| Client | WebTransport-over-H3 draft |
+| --- | --- |
+| Chrome / Chromium (QUICHE) | draft-02 only (`kDraft02`; draft-07 is behind `kEnableWebTransportDraft07`) |
+| Firefox | draft-02 |
+| Safari 26 | draft-07 |
+| IETF latest | draft-17 |
+
+Roblox's Web Play client constructs the browser's native `WebTransport`, so on
+Chrome it speaks **draft-02**. That is why this host targets draft-02; a
+draft-17 implementation would not match the client the server is built for, and
+nghttp3 has no WebTransport framing at all, so the draft choice is entirely
+ours. The CONNECT probe (measured 2026-12-02) showed qdmux answering
+`:status 200` for draft-02, draft-07 and no WebTransport SETTINGS, so the server
+does not enforce a draft at CONNECT. End-to-end data flow on any draft is still
+unmeasured because the client connect has not run yet.
 
 ### `gameFqdn`
 
@@ -154,6 +181,13 @@ With the host pre-join:
 [http] gamejoin status=2 http=200 joinScript=4629 jobId=1 joinTicket=0 fqdn=…
 [prep] gamejoin injected: JoinScript=4629 B JobId=… JoinTicket=0 B
 [prep] place=1818 settings_bytes=1492432 bindings=31 failures=0
+```
+
+`joinTicket=0` in these earlier lines is the host's parse failure, not an empty
+reply: the value is an object (see the 2026-12-02 bullet below). After the fix
+the same lines read `joinTicket=7,698` B and `bindings=35`.
+
+```
 … UgcExperienceController: join: initialized dm 0x…
 … SurfaceController [_:1]::replaceDataModel: (stage:0, window = 0x0)
 … SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...
@@ -211,12 +245,30 @@ further than the 1ef runs above:
   so the render job is running; the frame is still black.
 - `set_authenticated_user_id(UserId)` returns `ok` but does not start the
   transport.
-- The settings blob is still `/tmp/wc-settings-1ef.json` (1,498,844 B at
-  `[prep]`), not a 0.749-specific capture. A settings mismatch is therefore not
-  excluded from this result.
+- The 0.749 settings blob was captured on 2026-12-02 from
+  `GET https://clientsettingscdn.roblox.com/v2/settings/application/WebClientApp`
+  (**HTTP 200, 1,440,303 B**, 24,931 keys; v1 returns 404). It has 72 keys the
+  1ef blob lacks, and the real values `FIntWasmMemoryPages=32767`,
+  `FFlagWasmPreferWebGPU=True`. With those two overridden by the page values
+  (`32768`, `False`) the run behaves the same: `[prep] settings_bytes=1472544`,
+  transport initialized, no connect.
 - The engine **never requests** the injected `joinScriptUrl`: the only `[http]`
   line is the host's `gamejoin` POST. Its own launch path is therefore not
   consuming this settings key.
+- **`JoinTicket` was empty until 2026-12-02.** The live reply's top-level
+  `joinTicket` is an object, not a string; `src/http.c` read it with
+  `yyjson_get_str` (NULL) and the host injected `""`. It now serialises the
+  object (7,702 B injected) and `inject_join`'s capacity bug, which aborted
+  every run at the second `APPEND` once the ticket grew, is fixed. Result:
+  `bindings=35`, `failures=0`, still no `rbx_wasm_rna_connect_js`.
+- One deferred task still traps with `Unaligned atomic memory access` once per
+  run (usually 1–3 s after `submitStartGameTask`), then the loop continues for
+  thousands of turns. It is not fatal but is unexplained; see the open
+  questions.
+- A synthetic `browserTrackerId` does **not** fill the SignalR `?id=`: the URL
+  stays `wss://realtime-signalr.roblox.com/userhub/?id=` and still times out.
+  The page's real `RBXTracker` cookie was not available, so the id source is
+  unknown.
 - `rbx_wasm_rna_connect_js` is still never called. `[wt]` prints only
   `ngtcp2/nghttp3 RNA layer ready (ALPN h3)`.
 - The engine opens `wss://realtime-signalr.roblox.com/userhub/?id=` with an
@@ -265,9 +317,10 @@ committed. The cookie file is not committed either.
    creates an engine window; the page passes the DOM `<canvas>` to the module
    and has no window-handle API. The key count also matches exactly: 55 keys
    in `WebClient.js`, 55 `case` labels in `src/asm_const.c`.
-3. The latest replies have a 0 B `joinTicket`; one earlier reply had 2 B and
-   produced 14,294 draws, but still a black frame. The ticket alone is not the
-   difference.
+3. ~~The latest replies have a 0 B `joinTicket`.~~ **Closed 2026-12-02:** the
+   reply carries a 7.7 KB object; the host read it with `yyjson_get_str` and
+   injected an empty string. The ticket is now injected and the result is
+   unchanged (no connect), so the ticket alone is not the difference.
 4. Why does the 0.749 engine open SignalR `/userhub/?id=` with an empty id and
    never send a `negotiate` request? The host WebSocket layer sees the empty-id
    URL and curl returns error 22.

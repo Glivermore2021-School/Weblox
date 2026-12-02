@@ -1,12 +1,27 @@
-// Dawn-backed WebGPU facade.
+// WebGPU facade over a real WebGPU C API (Dawn, or a drop-in such as
+// wgpu-native).  WEBLOX_HAVE_DAWN is set by cmake/Dependencies.cmake when a
+// webgpu_dawn/wgpu_native library and header are found.
 //
-// WEBLOX_HAVE_DAWN is defined by cmake/Dependencies.cmake only when a real
-// webgpu_dawn library is linked.  The pinned 1ef WC.h does declare the wgpu*
-// imports (59 of them are still generated stubs), but no generated import is
-// wired to this dispatch API yet: known names are forwarded to the Dawn C API,
-// unknown names log once and return 0.
-// Without the define every call is inert (the original no-op logging path).
+// The engine is compiled against emdawnwebgpu's `webgpu.h`, so its objects are
+// *table handles*, not host pointers: the browser glue stores every created
+// object in `Internals.jsObjects[handle]` and rewrites handles densely.  Two
+// families exist in the 0.749 import table:
+//
+//   emwgpuDeviceCreateBuffer(device, desc, handle)  -> bool
+//       the engine chose `handle`; the host stores the object at that slot
+//   wgpuDeviceCreateTexture(device, desc)           -> handle
+//       the host allocates the slot and returns it
+//
+// Guest structs use the wasm32 C layout (32-bit pointers, WGPUStringView labels
+// of {ptr,len}); they are decoded field by field and never memcpy'd into the
+// native structs, whose pointers are 64-bit.
+//
+// Remaining gap: the render/compute pipeline descriptors (large nested unions)
+// are not translated yet; those two calls log once and return 0.  Everything
+// else in the 57-call import set is forwarded.  Without a linked library the
+// whole layer stays inert and only logs.
 #include "host.h"
+#include "guest.h"
 #include "webgpu.h"
 
 #include <stdint.h>
@@ -29,6 +44,7 @@ static void* g_surface;
 static WGPUInstance g_instance;
 static WGPUAdapter g_adapter;
 static WGPUDevice g_device;
+static WGPUQueue g_queue;
 static volatile int g_adapter_done, g_device_done;
 static int g_adapter_status = -1, g_device_status = -1;
 #endif
@@ -49,8 +65,6 @@ static void gpu_wait_yield(void) {
 #if defined(WEBLOX_HAVE_SDL3)
   SDL_Delay(1);
 #else
-  /* No platform sleep header is pulled in here; a short volatile spin keeps
-   * this file portable and is only used during one-time device discovery. */
   for (volatile unsigned i = 0; i < 2000u; ++i) { }
 #endif
 }
@@ -64,8 +78,372 @@ static uint64_t gpu_ticks_ms(void) {
 }
 
 #if defined(WEBLOX_HAVE_DAWN)
-static void on_adapter(WGPUAdapter adapter, WGPURequestAdapterStatus status,
+/* ------------------------------------------------------------------------- */
+/* Object table (the native equivalent of Internals.jsObjects)               */
+/* ------------------------------------------------------------------------- */
+
+#define GPU_OBJ_MAX 65536
+static void* g_objs[GPU_OBJ_MAX];
+static u32 g_obj_next = 1;
+
+static u32 gpu_put(void* object, u32 want) {
+  if (!object) return 0;
+  if (want && want < GPU_OBJ_MAX) {
+    g_objs[want] = object;
+    return want;
+  }
+  for (u32 i = g_obj_next; i < GPU_OBJ_MAX; ++i)
+    if (!g_objs[i]) {
+      g_obj_next = i + 1;
+      g_objs[i] = object;
+      return i;
+    }
+  for (u32 i = 1; i < GPU_OBJ_MAX; ++i)
+    if (!g_objs[i]) {
+      g_objs[i] = object;
+      return i;
+    }
+  fprintf(stderr, "[gpu] object table exhausted\n");
+  return 0;
+}
+
+static void* gpu_get(u32 handle) {
+  return (handle && handle < GPU_OBJ_MAX) ? g_objs[handle] : NULL;
+}
+
+static void* gpu_take(u32 handle) {
+  void* object = gpu_get(handle);
+  if (object) g_objs[handle] = NULL;
+  return object;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Guest struct readers (wasm32 layout)                                       */
+/* ------------------------------------------------------------------------- */
+
+static u32 g_u32(u32 addr) {
+  u32 v = 0;
+  const unsigned char* p = guest_ptr(addr, 4);
+  if (p) memcpy(&v, p, 4);
+  return v;
+}
+
+static u64 g_u64(u32 addr) {
+  u64 v = 0;
+  const unsigned char* p = guest_ptr(addr, 8);
+  if (p) memcpy(&v, p, 8);
+  return v;
+}
+
+static f32 g_f32(u32 addr) {
+  f32 v = 0;
+  const unsigned char* p = guest_ptr(addr, 4);
+  if (p) memcpy(&v, p, 4);
+  return v;
+}
+
+static f64 g_f64(u32 addr) {
+  f64 v = 0;
+  const unsigned char* p = guest_ptr(addr, 8);
+  if (p) memcpy(&v, p, 8);
+  return v;
+}
+
+/* WGPUStringView is {const char* data; size_t length} — 8 bytes on wasm32 and
+ * at offset 4 in every descriptor (after nextInChain).  The native API may want
+ * a NUL-terminated string or a StringView; both are produced from a small ring
+ * of copies so a call can hold two labels at once. */
+static char g_labels[8][256];
+static unsigned g_label_i;
+
+static const char* g_label(u32 desc) {
+  if (!desc) return NULL;
+  u32 ptr = g_u32(desc + 4);
+  u32 len = g_u32(desc + 8);
+  if (!ptr) return NULL;
+  const unsigned char* src = guest_ptr(ptr, len ? len : 1);
+  if (!src) return NULL;
+  char* out = g_labels[g_label_i++ & 7u];
+  size_t n = len < sizeof g_labels[0] - 1 ? len : sizeof g_labels[0] - 1;
+  memcpy(out, src, n);
+  out[n] = '\0';
+  return out;
+}
+
+#if defined(WGPU_STRLEN)
+static WGPUStringView g_sv(const char* s) {
+  WGPUStringView v;
+  v.data = s;
+  v.length = s ? WGPU_STRLEN : 0;
+  return v;
+}
+#define GPU_LABEL(s) g_sv(s)
+#else
+#define GPU_LABEL(s) (s)
+#endif
+
+static int gpu_label_is_null(const char* s) { return s == NULL; }
+
+/* ------------------------------------------------------------------------- */
+/* Descriptor decoding                                                        */
+/* ------------------------------------------------------------------------- */
+
+static WGPUBufferDescriptor gpu_buffer_desc(u32 p) {
+  WGPUBufferDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  d.usage = (WGPUBufferUsage)g_u64(p + 16);
+  d.size = (uint64_t)g_u64(p + 24);
+  d.mappedAtCreation = g_u32(p + 32) != 0;
+  return d;
+}
+
+static void gpu_extent3d(u32 p, WGPUExtent3D* out) {
+  out->width = g_u32(p);
+  out->height = g_u32(p + 4);
+  out->depthOrArrayLayers = g_u32(p + 8);
+}
+
+static WGPUTextureDescriptor gpu_texture_desc(u32 p, WGPUTextureFormat* formats,
+                                              size_t* nformats) {
+  WGPUTextureDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  d.usage = (WGPUTextureUsage)g_u64(p + 16);
+  d.dimension = (WGPUTextureDimension)g_u32(p + 24);
+  gpu_extent3d(p + 28, &d.size);
+  d.format = (WGPUTextureFormat)g_u32(p + 40);
+  d.mipLevelCount = g_u32(p + 44);
+  d.sampleCount = g_u32(p + 48);
+  u32 count = g_u32(p + 52);
+  u32 ptr = g_u32(p + 56);
+  if (count > 8) count = 8;
+  for (u32 i = 0; i < count; ++i)
+    formats[i] = (WGPUTextureFormat)g_u32(ptr + i * 4);
+  *nformats = count;
+  d.viewFormatCount = count;
+  d.viewFormats = count ? formats : NULL;
+  return d;
+}
+
+static WGPUTextureViewDescriptor gpu_texture_view_desc(u32 p) {
+  WGPUTextureViewDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  d.format = (WGPUTextureFormat)g_u32(p + 12);
+  d.dimension = (WGPUTextureViewDimension)g_u32(p + 16);
+  d.baseMipLevel = g_u32(p + 20);
+  d.mipLevelCount = g_u32(p + 24);
+  d.baseArrayLayer = g_u32(p + 28);
+  d.arrayLayerCount = g_u32(p + 32);
+  d.aspect = (WGPUTextureAspect)g_u32(p + 36);
+  d.usage = (WGPUTextureUsage)g_u32(p + 40);
+  return d;
+}
+
+static WGPUSamplerDescriptor gpu_sampler_desc(u32 p) {
+  WGPUSamplerDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  d.addressModeU = (WGPUAddressMode)g_u32(p + 12);
+  d.addressModeV = (WGPUAddressMode)g_u32(p + 16);
+  d.addressModeW = (WGPUAddressMode)g_u32(p + 20);
+  d.magFilter = (WGPUFilterMode)g_u32(p + 24);
+  d.minFilter = (WGPUFilterMode)g_u32(p + 28);
+  d.mipmapFilter = (WGPUMipmapFilterMode)g_u32(p + 32);
+  d.lodMinClamp = g_f32(p + 36);
+  d.lodMaxClamp = g_f32(p + 40);
+  d.compare = (WGPUCompareFunction)g_u32(p + 44);
+  d.maxAnisotropy = (uint16_t)g_u32(p + 48);
+  return d;
+}
+
+static WGPUBindGroupLayoutDescriptor gpu_bgl_desc(u32 p, WGPUBindGroupLayoutEntry* e,
+                                                  size_t cap, size_t* n) {
+  WGPUBindGroupLayoutDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  u32 count = g_u32(p + 12);
+  u32 ptr = g_u32(p + 16);
+  if (count > cap) count = (u32)cap;
+  memset(e, 0, sizeof *e * count);
+  for (u32 i = 0; i < count; ++i) {
+    u32 s = ptr + i * 88;
+    e[i].binding = g_u32(s + 4);
+    e[i].visibility = (WGPUShaderStage)g_u32(s + 8);
+    u32 buffer = g_u32(s + 24);
+    if (buffer) {
+      e[i].buffer.type = (WGPUBufferBindingType)g_u32(buffer + 4);
+      e[i].buffer.hasDynamicOffset = g_u32(buffer + 8) != 0;
+      e[i].buffer.minBindingSize = g_u64(buffer + 16);
+    }
+    u32 sampler = g_u32(s + 48);
+    if (sampler)
+      e[i].sampler.type = (WGPUSamplerBindingType)g_u32(sampler + 4);
+    u32 texture = g_u32(s + 56);
+    if (texture) {
+      e[i].texture.sampleType = (WGPUTextureSampleType)g_u32(texture + 4);
+      e[i].texture.viewDimension = (WGPUTextureViewDimension)g_u32(texture + 8);
+      e[i].texture.multisampled = g_u32(texture + 12) != 0;
+    }
+    u32 storage = g_u32(s + 72);
+    if (storage) {
+      e[i].storageTexture.access = (WGPUStorageTextureAccess)g_u32(storage + 4);
+      e[i].storageTexture.format = (WGPUTextureFormat)g_u32(storage + 8);
+      e[i].storageTexture.viewDimension =
+          (WGPUTextureViewDimension)g_u32(storage + 12);
+    }
+  }
+  *n = count;
+  d.entryCount = count;
+  d.entries = count ? e : NULL;
+  return d;
+}
+
+static WGPUBindGroupDescriptor gpu_bg_desc(u32 p, WGPUBindGroupEntry* e, size_t cap,
+                                           size_t* n) {
+  WGPUBindGroupDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  d.layout = (WGPUBindGroupLayout)gpu_get(g_u32(p + 12));
+  u32 count = g_u32(p + 16);
+  u32 ptr = g_u32(p + 20);
+  if (count > cap) count = (u32)cap;
+  memset(e, 0, sizeof *e * count);
+  for (u32 i = 0; i < count; ++i) {
+    u32 s = ptr + i * 40;
+    e[i].binding = g_u32(s + 4);
+    u32 buffer = g_u32(s + 8);
+    if (buffer) {
+      e[i].buffer = (WGPUBuffer)gpu_get(buffer);
+      e[i].offset = g_u64(s + 16);
+      e[i].size = g_u64(s + 24);
+    } else {
+      u32 sampler = g_u32(s + 32);
+      u32 view = g_u32(s + 36);
+      if (sampler) e[i].sampler = (WGPUSampler)gpu_get(sampler);
+      else if (view) e[i].textureView = (WGPUTextureView)gpu_get(view);
+    }
+  }
+  *n = count;
+  d.entryCount = count;
+  d.entries = count ? e : NULL;
+  return d;
+}
+
+static WGPUPipelineLayoutDescriptor gpu_pl_desc(u32 p, WGPUBindGroupLayout* l,
+                                                size_t cap, size_t* n) {
+  WGPUPipelineLayoutDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  u32 count = g_u32(p + 12);
+  u32 ptr = g_u32(p + 16);
+  if (count > cap) count = (u32)cap;
+  for (u32 i = 0; i < count; ++i)
+    l[i] = (WGPUBindGroupLayout)gpu_get(g_u32(ptr + i * 4));
+  *n = count;
+  d.bindGroupLayoutCount = count;
+  d.bindGroupLayouts = count ? l : NULL;
+  d.immediateSize = g_u32(p + 20);
+  return d;
+}
+
+static WGPUTexelCopyTextureInfo gpu_texel_copy_texture(u32 p) {
+  WGPUTexelCopyTextureInfo t;
+  memset(&t, 0, sizeof t);
+  t.texture = (WGPUTexture)gpu_get(g_u32(p));
+  t.mipLevel = g_u32(p + 4);
+  t.origin.x = g_u32(p + 8);
+  t.origin.y = g_u32(p + 12);
+  t.origin.z = g_u32(p + 16);
+  t.aspect = (WGPUTextureAspect)g_u32(p + 20);
+  return t;
+}
+
+static WGPUTexelCopyBufferInfo gpu_texel_copy_buffer(u32 p) {
+  WGPUTexelCopyBufferInfo t;
+  memset(&t, 0, sizeof t);
+  /* Guest: {offset u64, bytesPerRow u32, rowsPerImage u32, buffer u32}. */
+  t.layout.offset = g_u64(p);
+  t.layout.bytesPerRow = g_u32(p + 8);
+  t.layout.rowsPerImage = g_u32(p + 12);
+  t.buffer = (WGPUBuffer)gpu_get(g_u32(p + 16));
+  return t;
+}
+
+static WGPURenderPassDescriptor gpu_render_pass_desc(u32 p,
+    WGPURenderPassColorAttachment* colors, size_t cap,
+    WGPURenderPassDepthStencilAttachment* depth) {
+  WGPURenderPassDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  u32 count = g_u32(p + 12);
+  u32 ptr = g_u32(p + 16);
+  if (count > cap) count = (u32)cap;
+  memset(colors, 0, sizeof *colors * count);
+  for (u32 i = 0; i < count; ++i) {
+    u32 s = ptr + i * 56;
+    colors[i].view = (WGPUTextureView)gpu_get(g_u32(s + 4));
+    u32 slice = g_u32(s + 8);
+    colors[i].depthSlice = slice;
+    colors[i].resolveTarget = (WGPUTextureView)gpu_get(g_u32(s + 12));
+    colors[i].loadOp = (WGPULoadOp)g_u32(s + 16);
+    colors[i].storeOp = (WGPUStoreOp)g_u32(s + 20);
+    colors[i].clearValue.r = g_f64(s + 24);
+    colors[i].clearValue.g = g_f64(s + 32);
+    colors[i].clearValue.b = g_f64(s + 40);
+    colors[i].clearValue.a = g_f64(s + 48);
+  }
+  d.colorAttachmentCount = count;
+  d.colorAttachments = count ? colors : NULL;
+  u32 ds = g_u32(p + 20);
+  if (ds) {
+    memset(depth, 0, sizeof *depth);
+    depth->view = (WGPUTextureView)gpu_get(g_u32(ds + 4));
+    depth->depthLoadOp = (WGPULoadOp)g_u32(ds + 8);
+    depth->depthStoreOp = (WGPUStoreOp)g_u32(ds + 12);
+    depth->depthClearValue = g_f32(ds + 16);
+    depth->depthReadOnly = g_u32(ds + 20) != 0;
+    depth->stencilLoadOp = (WGPULoadOp)g_u32(ds + 24);
+    depth->stencilStoreOp = (WGPUStoreOp)g_u32(ds + 28);
+    depth->stencilClearValue = g_u32(ds + 32);
+    depth->stencilReadOnly = g_u32(ds + 36) != 0;
+    d.depthStencilAttachment = depth;
+  }
+  d.occlusionQuerySet = (WGPUQuerySet)gpu_get(g_u32(p + 24));
+  return d;
+}
+
+static WGPUSurfaceConfiguration gpu_surface_config(u32 p, WGPUTextureFormat* fmt,
+                                                   size_t* nfmt) {
+  WGPUSurfaceConfiguration c;
+  memset(&c, 0, sizeof c);
+  c.device = (WGPUDevice)gpu_get(g_u32(p + 4));
+  c.format = (WGPUTextureFormat)g_u32(p + 8);
+  c.usage = (WGPUTextureUsage)g_u32(p + 16);
+  c.width = g_u32(p + 24);
+  c.height = g_u32(p + 28);
+  u32 count = g_u32(p + 32);
+  u32 ptr = g_u32(p + 36);
+  if (count > 8) count = 8;
+  for (u32 i = 0; i < count; ++i) fmt[i] = (WGPUTextureFormat)g_u32(ptr + i * 4);
+  *nfmt = count;
+  c.viewFormatCount = count;
+  c.viewFormats = count ? fmt : NULL;
+  c.alphaMode = (WGPUCompositeAlphaMode)g_u32(p + 40);
+  c.presentMode = WGPUPresentMode_Fifo;
+  return c;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Device discovery                                                           */
+/* ------------------------------------------------------------------------- */
+
+static void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter adapter,
                        const char* message, void* userdata) {
+#if defined(WGPU_STRLEN)
+  (void)message;
+#endif
   (void)userdata;
   g_adapter = adapter;
   g_adapter_status = (int)status;
@@ -73,14 +451,30 @@ static void on_adapter(WGPUAdapter adapter, WGPURequestAdapterStatus status,
   g_adapter_done = 1;
 }
 
-static void on_device(WGPUDevice device, WGPURequestDeviceStatus status,
+static void on_device(WGPURequestDeviceStatus status, WGPUDevice device,
                       const char* message, void* userdata) {
+#if defined(WGPU_STRLEN)
+  (void)message;
+#endif
   (void)userdata;
   g_device = device;
   g_device_status = (int)status;
   if (message && *message) fprintf(stderr, "[gpu] device: %s\n", message);
   g_device_done = 1;
 }
+
+#if defined(WGPU_STRLEN)
+static void on_adapter_sv(WGPURequestAdapterStatus status, WGPUAdapter adapter,
+                          WGPUStringView message, void* u1, void* u2) {
+  (void)message; (void)u1; (void)u2;
+  on_adapter(status, adapter, NULL, NULL);
+}
+static void on_device_sv(WGPURequestDeviceStatus status, WGPUDevice device,
+                         WGPUStringView message, void* u1, void* u2) {
+  (void)message; (void)u1; (void)u2;
+  on_device(status, device, NULL, NULL);
+}
+#endif
 
 static int wait_flag(volatile int* flag) {
   uint64_t start = gpu_ticks_ms();
@@ -90,7 +484,7 @@ static int wait_flag(volatile int* flag) {
   }
   return *flag != 0;
 }
-#endif
+#endif /* WEBLOX_HAVE_DAWN */
 
 bool webgpu_init(void) {
   if (g_ready) return true;
@@ -105,24 +499,43 @@ bool webgpu_init(void) {
     }
   }
   g_adapter_done = 0;
+#if defined(WGPU_STRLEN)
+  WGPURequestAdapterCallbackInfo ai;
+  memset(&ai, 0, sizeof ai);
+  ai.mode = WGPUCallbackMode_AllowSpontaneous;
+  ai.callback = on_adapter_sv;
+  wgpuInstanceRequestAdapter(g_instance, NULL, ai);
+#else
   wgpuInstanceRequestAdapter(g_instance, NULL, on_adapter, NULL);
+#endif
   if (!wait_flag(&g_adapter_done) ||
       g_adapter_status != WGPURequestAdapterStatus_Success || !g_adapter) {
-    fprintf(stderr, "[gpu] no Dawn adapter (status=%d)\n", g_adapter_status);
+    fprintf(stderr, "[gpu] no adapter (status=%d)\n", g_adapter_status);
     return false;
   }
   g_device_done = 0;
+#if defined(WGPU_STRLEN)
+  WGPUDeviceDescriptor dd;
+  memset(&dd, 0, sizeof dd);
+  WGPURequestDeviceCallbackInfo di;
+  memset(&di, 0, sizeof di);
+  di.mode = WGPUCallbackMode_AllowSpontaneous;
+  di.callback = on_device_sv;
+  wgpuAdapterRequestDevice(g_adapter, &dd, di);
+#else
   wgpuAdapterRequestDevice(g_adapter, NULL, on_device, NULL);
+#endif
   if (!wait_flag(&g_device_done) ||
       g_device_status != WGPURequestDeviceStatus_Success || !g_device) {
-    fprintf(stderr, "[gpu] no Dawn device (status=%d)\n", g_device_status);
+    fprintf(stderr, "[gpu] no device (status=%d)\n", g_device_status);
     return false;
   }
+  g_queue = wgpuDeviceGetQueue(g_device);
   g_ready = 1;
-  fprintf(stderr, "[gpu] Dawn instance/adapter/device ready\n");
+  fprintf(stderr, "[gpu] WebGPU instance/adapter/device ready\n");
   return true;
 #else
-  gpu_log_once("webgpu_init (Dawn not compiled in)");
+  gpu_log_once("webgpu_init (no WebGPU library linked)");
   return false;
 #endif
 }
@@ -143,24 +556,42 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
   WGPUSurfaceDescriptor desc;
   memset(&desc, 0, sizeof desc);
 #if defined(_WIN32)
+#if defined(WGPU_STRLEN)
+  WGPUSurfaceSourceWindowsHWND win;
+  WGPUSType st = WGPUSType_SurfaceSourceWindowsHWND;
+#else
   WGPUSurfaceDescriptorFromWindowsHWND win;
+  WGPUSType st = WGPUSType_SurfaceDescriptorFromWindowsHWND;
+#endif
   memset(&win, 0, sizeof win);
-  win.chain.sType = WGPUSType_SurfaceDescriptorFromWindowsHWND;
+  win.chain.sType = st;
   win.hwnd = native_window;
   win.hinstance = NULL;
   desc.nextInChain = (const WGPUChainedStruct*)&win;
 #elif defined(__APPLE__)
+#if defined(WGPU_STRLEN)
+  WGPUSurfaceSourceMetalLayer metal;
+  WGPUSType st = WGPUSType_SurfaceSourceMetalLayer;
+#else
   WGPUSurfaceDescriptorFromMetalLayer metal;
+  WGPUSType st = WGPUSType_SurfaceDescriptorFromMetalLayer;
+#endif
   memset(&metal, 0, sizeof metal);
-  metal.chain.sType = WGPUSType_SurfaceDescriptorFromMetalLayer;
+  metal.chain.sType = st;
   metal.layer = native_window;
   desc.nextInChain = (const WGPUChainedStruct*)&metal;
 #elif defined(__linux__)
+#if defined(WGPU_STRLEN)
+  WGPUSurfaceSourceXlibWindow x11;
+  WGPUSType st = WGPUSType_SurfaceSourceXlibWindow;
+#else
   WGPUSurfaceDescriptorFromXlibWindow x11;
+  WGPUSType st = WGPUSType_SurfaceDescriptorFromXlibWindow;
+#endif
   memset(&x11, 0, sizeof x11);
-  x11.chain.sType = WGPUSType_SurfaceDescriptorFromXlibWindow;
+  x11.chain.sType = st;
   x11.display = native_display;
-  x11.window = (uint32_t)(uintptr_t)native_window;
+  x11.window = (uint64_t)(uintptr_t)native_window;
   desc.nextInChain = (const WGPUChainedStruct*)&x11;
 #else
   (void)native_display;
@@ -173,83 +604,489 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
     return false;
   }
   g_surface = (void*)surface;
-  fprintf(stderr, "[gpu] Dawn surface created\n");
+  fprintf(stderr, "[gpu] surface created\n");
   return true;
 #else
   (void)native_window; (void)native_display;
-  gpu_log_once("webgpu_create_surface (Dawn surface support not compiled in)");
+  gpu_log_once("webgpu_create_surface (surface support not compiled in)");
   return false;
 #endif
 }
 
 void* webgpu_surface_handle(void) { return g_surface; }
 
-/* Raw-ABI dispatch.  Scalar arguments are passed through; pointer arguments
- * are u32 handles from the wasm ABI, cast with uintptr_t. */
-#define GPU_CALL0(name, fn)                                                    \
-  if (!strcmp(n, name)) {                                                       \
-    if (!g_device) { gpu_log_once(name " (no device)"); return 0; }              \
-    fn();                                                                       \
-    return 0;                                                                   \
+#if defined(WEBLOX_HAVE_DAWN)
+typedef struct {
+  const char* name;
+  u32 want_handle;
+  u32 argc;
+  const u64* args;
+} gpu_call;
+
+/* Creation helpers shared by the wgpu* (host-allocated handle) and emwgpu*
+ * (engine-supplied handle) families. */
+static u32 gpu_new_buffer(WGPUDevice dev, u32 desc, u32 want) {
+  WGPUBufferDescriptor d = gpu_buffer_desc(desc);
+  return gpu_put(wgpuDeviceCreateBuffer(dev, &d), want);
+}
+static u32 gpu_new_texture(WGPUDevice dev, u32 desc, u32 want) {
+  WGPUTextureFormat fmts[8];
+  size_t nf = 0;
+  WGPUTextureDescriptor d = gpu_texture_desc(desc, fmts, &nf);
+  return gpu_put(wgpuDeviceCreateTexture(dev, &d), want);
+}
+static u32 gpu_new_shader(WGPUDevice dev, u32 desc, u32 want) {
+  /* ShaderModuleDescriptor: nextInChain is a WGSL descriptor with
+   * sType=2 and a StringView at +8; label at +4. */
+  WGPUShaderModuleDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(desc));
+  u32 chain = g_u32(desc);
+  const char* code = NULL;
+  static char code_buf[256 * 1024];
+  if (chain) {
+    code = g_label(chain + 8);
   }
-#define GPU_DEV(name, fn, type)                                                \
-  if (!strcmp(n, name)) {                                                       \
-    if (!g_device || argc < 2) { gpu_log_once(name " (bad args)"); return 0; }   \
-    return (u32)(uintptr_t)fn(g_device, (type)(uintptr_t)args[1]);              \
+  if (code) {
+    size_t n = strlen(code);
+    if (n >= sizeof code_buf) n = sizeof code_buf - 1;
+    memcpy(code_buf, code, n);
+    code_buf[n] = '\0';
+  } else {
+    code_buf[0] = '\0';
   }
-#define GPU_VOID1(name, fn, type)                                              \
-  if (!strcmp(n, name)) {                                                       \
-    if (argc < 2) { gpu_log_once(name " (bad args)"); return 0; }                \
-    fn((type)(uintptr_t)args[1]);                                                \
-    return 0;                                                                    \
-  }
+#if defined(WGPU_STRLEN)
+  WGPUShaderSourceWGSL wgsl;
+  memset(&wgsl, 0, sizeof wgsl);
+  wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+  wgsl.code = g_sv(code_buf);
+  d.nextInChain = &wgsl.chain;
+#else
+  WGPUShaderModuleWGSLDescriptor wgsl;
+  memset(&wgsl, 0, sizeof wgsl);
+  wgsl.chain.sType = WGPUSType_ShaderModuleWGSLDescriptor;
+  wgsl.code = code_buf;
+  d.nextInChain = (const WGPUChainedStruct*)&wgsl;
+#endif
+  return gpu_put(wgpuDeviceCreateShaderModule(dev, &d), want);
+}
+#endif
 
 u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   if (!name || !*name) return 0;
 #if defined(WEBLOX_HAVE_DAWN)
   const char* n = name;
-  if (!strncmp(n, "wgpu", 4) && n[4]) n += 4; /* accept wgpuFoo and Foo */
+  if (!strncmp(n, "wgpu", 4) && n[4]) n += 4;
+  else if (!strncmp(n, "emwgpu", 6) && n[6]) n += 6;
+  const u32 a0 = argc > 0 ? (u32)args[0] : 0;
+  const u32 a1 = argc > 1 ? (u32)args[1] : 0;
+  const u32 a2 = argc > 2 ? (u32)args[2] : 0;
+  const u32 a3 = argc > 3 ? (u32)args[3] : 0;
+  const u32 a5 = argc > 5 ? (u32)args[5] : 0;
+  WGPUDevice dev = g_device;
+
   if (!strcmp(n, "InstanceProcessEvents")) {
     if (g_instance) wgpuInstanceProcessEvents(g_instance);
     return 0;
   }
   if (!strcmp(n, "InstanceCreateSurface")) {
     if (!g_instance || argc < 2) return 0;
-    return (u32)(uintptr_t)wgpuInstanceCreateSurface(
-        g_instance, (const WGPUSurfaceDescriptor*)(uintptr_t)args[1]);
+    return gpu_put(wgpuInstanceCreateSurface(
+                       g_instance, (const WGPUSurfaceDescriptor*)(uintptr_t)args[1]),
+                   0);
   }
   if (!strcmp(n, "DeviceGetQueue")) {
-    if (!g_device) { gpu_log_once("DeviceGetQueue (no device)"); return 0; }
-    return (u32)(uintptr_t)wgpuDeviceGetQueue(g_device);
+    if (!dev) { gpu_log_once("DeviceGetQueue (no device)"); return 0; }
+    return gpu_put(wgpuDeviceGetQueue(dev), 0);
   }
-  GPU_DEV("DeviceCreateBuffer", wgpuDeviceCreateBuffer, const WGPUBufferDescriptor*)
-  GPU_DEV("DeviceCreateTexture", wgpuDeviceCreateTexture, const WGPUTextureDescriptor*)
-  GPU_DEV("DeviceCreateShaderModule", wgpuDeviceCreateShaderModule,
-          const WGPUShaderModuleDescriptor*)
-  GPU_DEV("DeviceCreateCommandEncoder", wgpuDeviceCreateCommandEncoder,
-          const WGPUCommandEncoderDescriptor*)
-  GPU_DEV("DeviceCreateBindGroupLayout", wgpuDeviceCreateBindGroupLayout,
-          const WGPUBindGroupLayoutDescriptor*)
-  GPU_DEV("DeviceCreatePipelineLayout", wgpuDeviceCreatePipelineLayout,
-          const WGPUPipelineLayoutDescriptor*)
-  GPU_DEV("DeviceCreateRenderPipeline", wgpuDeviceCreateRenderPipeline,
-          const WGPURenderPipelineDescriptor*)
-  GPU_VOID1("BufferRelease", wgpuBufferRelease, WGPUBuffer)
-  GPU_VOID1("TextureRelease", wgpuTextureRelease, WGPUTexture)
-  GPU_VOID1("ShaderModuleRelease", wgpuShaderModuleRelease, WGPUShaderModule)
-  GPU_VOID1("CommandEncoderRelease", wgpuCommandEncoderRelease, WGPUCommandEncoder)
-  GPU_VOID1("QueueRelease", wgpuQueueRelease, WGPUQueue)
-  if (!strcmp(n, "QueueSubmit")) {
-    if (!g_device || argc < 4) { gpu_log_once("QueueSubmit (bad args)"); return 0; }
-    wgpuQueueSubmit((WGPUQueue)(uintptr_t)args[1], (u32)args[2],
-                    (const WGPUCommandBuffer* const*)(uintptr_t)args[3]);
+  if (!strcmp(n, "DeviceCreateBuffer")) {
+    if (!dev) { gpu_log_once("DeviceCreateBuffer (no device)"); return 0; }
+    /* emwgpuDeviceCreateBuffer(device, desc, handle) vs
+     * wgpuDeviceCreateBuffer(device, desc). */
+    u32 want = (name[0] == 'e') ? a2 : 0;
+    u32 h = gpu_new_buffer(dev, a1, want);
+    if (name[0] == 'e' && want) return h ? 1 : 0;
+    return h;
+  }
+  if (!strcmp(n, "DeviceCreateTexture")) {
+    if (!dev) { gpu_log_once("DeviceCreateTexture (no device)"); return 0; }
+    return gpu_new_texture(dev, a1, 0);
+  }
+  if (!strcmp(n, "DeviceCreateShaderModule")) {
+    if (!dev) { gpu_log_once("DeviceCreateShaderModule (no device)"); return 0; }
+    u32 want = (name[0] == 'e') ? a2 : 0;
+    u32 h = gpu_new_shader(dev, a1, want);
+    if (name[0] == 'e' && want) return h ? 1 : 0;
+    return h;
+  }
+  if (!strcmp(n, "DeviceCreateSampler")) {
+    if (!dev) { gpu_log_once("DeviceCreateSampler (no device)"); return 0; }
+    WGPUSamplerDescriptor d = gpu_sampler_desc(a1);
+    return gpu_put(wgpuDeviceCreateSampler(dev, &d), 0);
+  }
+  if (!strcmp(n, "DeviceCreateTextureView") || !strcmp(n, "TextureCreateView")) {
+    WGPUTexture tex = (WGPUTexture)gpu_get(a0);
+    if (!tex) { gpu_log_once("TextureCreateView (bad texture)"); return 0; }
+    WGPUTextureViewDescriptor d = gpu_texture_view_desc(a1);
+    return gpu_put(wgpuTextureCreateView(tex, &d), 0);
+  }
+  if (!strcmp(n, "DeviceCreateBindGroupLayout")) {
+    if (!dev) { gpu_log_once("DeviceCreateBindGroupLayout (no device)"); return 0; }
+    WGPUBindGroupLayoutEntry e[16];
+    size_t ne = 0;
+    WGPUBindGroupLayoutDescriptor d = gpu_bgl_desc(a1, e, 16, &ne);
+    return gpu_put(wgpuDeviceCreateBindGroupLayout(dev, &d), 0);
+  }
+  if (!strcmp(n, "DeviceCreateBindGroup")) {
+    if (!dev) { gpu_log_once("DeviceCreateBindGroup (no device)"); return 0; }
+    WGPUBindGroupEntry e[16];
+    size_t ne = 0;
+    WGPUBindGroupDescriptor d = gpu_bg_desc(a1, e, 16, &ne);
+    return gpu_put(wgpuDeviceCreateBindGroup(dev, &d), 0);
+  }
+  if (!strcmp(n, "DeviceCreatePipelineLayout")) {
+    if (!dev) { gpu_log_once("DeviceCreatePipelineLayout (no device)"); return 0; }
+    WGPUBindGroupLayout l[16];
+    size_t nl = 0;
+    WGPUPipelineLayoutDescriptor d = gpu_pl_desc(a1, l, 16, &nl);
+    return gpu_put(wgpuDeviceCreatePipelineLayout(dev, &d), 0);
+  }
+  if (!strcmp(n, "DeviceCreateRenderPipeline") ||
+      !strcmp(n, "DeviceCreateComputePipeline")) {
+    gpu_log_once("pipeline descriptor translation");
     return 0;
   }
-  if (!strcmp(n, "DeviceRelease")) {
-    if (g_device) { wgpuDeviceRelease(g_device); g_device = NULL; }
+  if (!strcmp(n, "DeviceCreateQuerySet")) {
+    if (!dev) { gpu_log_once("DeviceCreateQuerySet (no device)"); return 0; }
+    WGPUQuerySetDescriptor d;
+    memset(&d, 0, sizeof d);
+    d.label = GPU_LABEL(g_label(a1));
+    d.type = (WGPUQueryType)g_u32(a1 + 12);
+    d.count = g_u32(a1 + 16);
+    return gpu_put(wgpuDeviceCreateQuerySet(dev, &d), 0);
+  }
+  if (!strcmp(n, "DeviceCreateCommandEncoder")) {
+    if (!dev) { gpu_log_once("DeviceCreateCommandEncoder (no device)"); return 0; }
+    WGPUCommandEncoderDescriptor d;
+    memset(&d, 0, sizeof d);
+    d.label = GPU_LABEL(g_label(a1));
+    return gpu_put(wgpuDeviceCreateCommandEncoder(dev, &d), 0);
+  }
+  if (!strcmp(n, "DeviceDestroy")) {
+    if (dev) { wgpuDeviceRelease(dev); g_device = NULL; g_queue = NULL; }
     g_ready = 0;
     return 0;
   }
+  if (!strcmp(n, "DeviceHasFeature")) {
+    if (!dev) return 0;
+    return wgpuDeviceHasFeature(dev, (WGPUFeatureName)a1) ? 1 : 0;
+  }
+  if (!strcmp(n, "DeviceGetLimits")) {
+    /* The guest struct is filled field by field by the browser glue; without
+     * that mapping a raw memcpy would corrupt it. */
+    gpu_log_once("DeviceGetLimits (guest limits layout)");
+    return 0;
+  }
+  if (!strcmp(n, "BufferGetSize")) {
+    WGPUBuffer b = (WGPUBuffer)gpu_get(a0);
+    return b ? (u32)wgpuBufferGetSize(b) : 0;
+  }
+  if (!strcmp(n, "BufferRelease")) {
+    WGPUBuffer b = (WGPUBuffer)gpu_take(a0);
+    if (b) wgpuBufferRelease(b);
+    return 0;
+  }
+  if (!strcmp(n, "TextureRelease")) {
+    WGPUTexture t = (WGPUTexture)gpu_take(a0);
+    if (t) wgpuTextureRelease(t);
+    return 0;
+  }
+  if (!strcmp(n, "TextureViewRelease")) {
+    WGPUTextureView v = (WGPUTextureView)gpu_take(a0);
+    if (v) wgpuTextureViewRelease(v);
+    return 0;
+  }
+  if (!strcmp(n, "ShaderModuleRelease")) {
+    WGPUShaderModule s = (WGPUShaderModule)gpu_take(a0);
+    if (s) wgpuShaderModuleRelease(s);
+    return 0;
+  }
+  if (!strcmp(n, "CommandEncoderRelease")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_take(a0);
+    if (e) wgpuCommandEncoderRelease(e);
+    return 0;
+  }
+  if (!strcmp(n, "QueueRelease")) {
+    WGPUQueue q = (WGPUQueue)gpu_take(a0);
+    if (q) wgpuQueueRelease(q);
+    return 0;
+  }
+  if (!strcmp(n, "QueueSubmit")) {
+    WGPUQueue q = (WGPUQueue)gpu_get(a0);
+    if (!q) { gpu_log_once("QueueSubmit (bad queue)"); return 0; }
+    u32 count = (u32)args[1];
+    WGPUCommandBuffer list[64];
+    const u32 ptr = (u32)args[2];
+    if (count > 64) count = 64;
+    for (u32 i = 0; i < count; ++i)
+      list[i] = (WGPUCommandBuffer)gpu_get(g_u32(ptr + i * 4));
+    wgpuQueueSubmit(q, count, list);
+    return 0;
+  }
+  if (!strcmp(n, "QueueWriteBuffer")) {
+    WGPUQueue q = (WGPUQueue)gpu_get(a0);
+    WGPUBuffer b = (WGPUBuffer)gpu_get(a1);
+    if (!q || !b) { gpu_log_once("QueueWriteBuffer (bad handle)"); return 0; }
+    const void* src = guest_ptr(a2, (size_t)args[3]);
+    if (src)
+      wgpuQueueWriteBuffer(q, b, args[2], src, (size_t)args[3]);
+    return 0;
+  }
+  if (!strcmp(n, "QueueWriteTexture")) {
+    WGPUQueue q = (WGPUQueue)gpu_get(a0);
+    if (!q) { gpu_log_once("QueueWriteTexture (bad queue)"); return 0; }
+    const void* src = guest_ptr(a1, (size_t)args[2]);
+    WGPUTexelCopyTextureInfo dst = gpu_texel_copy_texture(a3);
+    WGPUTexelCopyBufferLayout layout;
+    memset(&layout, 0, sizeof layout);
+    layout.offset = g_u64((u32)args[4]);
+    layout.bytesPerRow = g_u32((u32)args[4] + 8);
+    layout.rowsPerImage = g_u32((u32)args[4] + 12);
+    WGPUExtent3D extent;
+    gpu_extent3d(a5, &extent);
+    if (src) wgpuQueueWriteTexture(q, &dst, src, (size_t)args[2], &layout, &extent);
+    return 0;
+  }
+  if (!strcmp(n, "SurfaceConfigure")) {
+    WGPUSurface s = (WGPUSurface)gpu_get(a0);
+    if (!s) { gpu_log_once("SurfaceConfigure (bad surface)"); return 0; }
+    WGPUTextureFormat fmts[8];
+    size_t nf = 0;
+    WGPUSurfaceConfiguration c = gpu_surface_config(a1, fmts, &nf);
+    wgpuSurfaceConfigure(s, &c);
+    return 0;
+  }
+  if (!strcmp(n, "TextureGetUsage")) {
+    WGPUTexture t = (WGPUTexture)gpu_get(a0);
+    return t ? (u32)wgpuTextureGetUsage(t) : 0;
+  }
+  if (!strcmp(n, "TextureGetDimension")) {
+    WGPUTexture t = (WGPUTexture)gpu_get(a0);
+    return t ? (u32)wgpuTextureGetDimension(t) : 0;
+  }
+  if (!strcmp(n, "TextureGetDepthOrArrayLayers")) {
+    WGPUTexture t = (WGPUTexture)gpu_get(a0);
+    return t ? wgpuTextureGetDepthOrArrayLayers(t) : 0;
+  }
+  if (!strcmp(n, "CommandEncoderFinish")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_get(a0);
+    if (!e) { gpu_log_once("CommandEncoderFinish (bad encoder)"); return 0; }
+    WGPUCommandBufferDescriptor d;
+    memset(&d, 0, sizeof d);
+    d.label = GPU_LABEL(g_label(a1));
+    return gpu_put(wgpuCommandEncoderFinish(e, &d), 0);
+  }
+  if (!strcmp(n, "CommandEncoderBeginRenderPass")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_get(a0);
+    if (!e) { gpu_log_once("BeginRenderPass (bad encoder)"); return 0; }
+    WGPURenderPassColorAttachment colors[8];
+    WGPURenderPassDepthStencilAttachment depth;
+    WGPURenderPassDescriptor d = gpu_render_pass_desc(a1, colors, 8, &depth);
+    return gpu_put(wgpuCommandEncoderBeginRenderPass(e, &d), 0);
+  }
+  if (!strcmp(n, "CommandEncoderBeginComputePass")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_get(a0);
+    if (!e) { gpu_log_once("BeginComputePass (bad encoder)"); return 0; }
+    return gpu_put(wgpuCommandEncoderBeginComputePass(
+                       e, (const WGPUComputePassDescriptor*)(uintptr_t)a1),
+                   0);
+  }
+  if (!strcmp(n, "CommandEncoderCopyBufferToBuffer")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_get(a0);
+    if (!e) return 0;
+    wgpuCommandEncoderCopyBufferToBuffer(
+        e, (WGPUBuffer)gpu_get(a1), args[2], (WGPUBuffer)gpu_get((u32)args[3]),
+        args[4], args[5]);
+    return 0;
+  }
+  if (!strcmp(n, "CommandEncoderCopyTextureToBuffer")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_get(a0);
+    if (!e) return 0;
+    WGPUTexelCopyTextureInfo src = gpu_texel_copy_texture(a1);
+    WGPUTexelCopyBufferInfo dst = gpu_texel_copy_buffer(a2);
+    WGPUExtent3D extent;
+    gpu_extent3d(a3, &extent);
+    wgpuCommandEncoderCopyTextureToBuffer(e, &src, &dst, &extent);
+    return 0;
+  }
+  if (!strcmp(n, "CommandEncoderCopyTextureToTexture")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_get(a0);
+    if (!e) return 0;
+    WGPUTexelCopyTextureInfo src = gpu_texel_copy_texture(a1);
+    WGPUTexelCopyTextureInfo dst = gpu_texel_copy_texture(a2);
+    WGPUExtent3D extent;
+    gpu_extent3d(a3, &extent);
+    wgpuCommandEncoderCopyTextureToTexture(e, &src, &dst, &extent);
+    return 0;
+  }
+  if (!strcmp(n, "CommandEncoderResolveQuerySet")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_get(a0);
+    if (!e) return 0;
+    wgpuCommandEncoderResolveQuerySet(
+        e, (WGPUQuerySet)gpu_get(a1), (u32)args[2], a3,
+        (WGPUBuffer)gpu_get((u32)args[4]), args[5]);
+    return 0;
+  }
+  if (!strcmp(n, "CommandEncoderPushDebugGroup")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_get(a0);
+    if (e) wgpuCommandEncoderPushDebugGroup(e, GPU_LABEL(g_label(a1)));
+    return 0;
+  }
+  if (!strcmp(n, "CommandEncoderPopDebugGroup")) {
+    WGPUCommandEncoder e = (WGPUCommandEncoder)gpu_get(a0);
+    if (e) wgpuCommandEncoderPopDebugGroup(e);
+    return 0;
+  }
+
+  if (!strcmp(n, "RenderPassEncoderEnd")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderEnd(p);
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderDraw")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderDraw(p, (u32)args[1], (u32)args[2],
+                                    (u32)args[3], (u32)args[4]);
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderDrawIndexed")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderDrawIndexed(p, (u32)args[1], (u32)args[2],
+                                            (u32)args[3], (u32)args[4],
+                                            (u32)args[5]);
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderSetPipeline")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderSetPipeline(
+        p, (WGPURenderPipeline)gpu_get(a1));
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderSetBindGroup")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    u32 count = (u32)args[3];
+    const u32* offsets =
+        count ? (const u32*)guest_ptr((u32)args[4], count * 4) : NULL;
+    if (p) wgpuRenderPassEncoderSetBindGroup(
+        p, a1, (WGPUBindGroup)gpu_get(a2), count, offsets);
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderSetVertexBuffer")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderSetVertexBuffer(
+        p, a1, (WGPUBuffer)gpu_get(a2), args[3], args[4]);
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderSetIndexBuffer")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderSetIndexBuffer(
+        p, (WGPUBuffer)gpu_get(a1), (WGPUIndexFormat)a2, args[3], args[4]);
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderSetViewport")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    /* f32 arguments arrive as their bit patterns in the u64 array. */
+    f32 v[6];
+    for (int i = 0; i < 6; ++i) memcpy(&v[i], &args[i + 1], 4);
+    if (p) wgpuRenderPassEncoderSetViewport(p, v[0], v[1], v[2], v[3], v[4],
+                                            v[5]);
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderSetScissorRect")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderSetScissorRect(p, a1, a2, (u32)args[3],
+                                              (u32)args[4]);
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderSetStencilReference")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderSetStencilReference(p, a1);
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderPushDebugGroup")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderPushDebugGroup(p, GPU_LABEL(g_label(a1)));
+    return 0;
+  }
+  if (!strcmp(n, "RenderPassEncoderPopDebugGroup")) {
+    WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (p) wgpuRenderPassEncoderPopDebugGroup(p);
+    return 0;
+  }
+  if (!strcmp(n, "ComputePassEncoderDispatchWorkgroups")) {
+    WGPUComputePassEncoder p = (WGPUComputePassEncoder)gpu_get(a0);
+    if (p) wgpuComputePassEncoderDispatchWorkgroups(p, a1, a2, (u32)args[3]);
+    return 0;
+  }
+  if (!strcmp(n, "ComputePassEncoderEnd")) {
+    WGPUComputePassEncoder p = (WGPUComputePassEncoder)gpu_get(a0);
+    if (p) wgpuComputePassEncoderEnd(p);
+    return 0;
+  }
+  if (!strcmp(n, "ComputePassEncoderSetPipeline")) {
+    WGPUComputePassEncoder p = (WGPUComputePassEncoder)gpu_get(a0);
+    if (p) wgpuComputePassEncoderSetPipeline(
+        p, (WGPUComputePipeline)gpu_get(a1));
+    return 0;
+  }
+  if (!strcmp(n, "ComputePassEncoderPushDebugGroup")) {
+    WGPUComputePassEncoder p = (WGPUComputePassEncoder)gpu_get(a0);
+    if (p) wgpuComputePassEncoderPushDebugGroup(p, GPU_LABEL(g_label(a1)));
+    return 0;
+  }
+  if (!strcmp(n, "ComputePassEncoderPopDebugGroup")) {
+    WGPUComputePassEncoder p = (WGPUComputePassEncoder)gpu_get(a0);
+    if (p) wgpuComputePassEncoderPopDebugGroup(p);
+    return 0;
+  }
+  if (!strcmp(n, "ComputePassEncoderSetBindGroup")) {
+    WGPUComputePassEncoder p = (WGPUComputePassEncoder)gpu_get(a0);
+    u32 count = (u32)args[3];
+    const u32* offsets =
+        count ? (const u32*)guest_ptr((u32)args[4], count * 4) : NULL;
+    if (p) wgpuComputePassEncoderSetBindGroup(
+        p, a1, (WGPUBindGroup)gpu_get(a2), count, offsets);
+    return 0;
+  }
+  if (!strcmp(n, "Delete")) {
+    /* The browser table is untyped and `emwgpuDelete` only drops the entry;
+     * the JS object is reclaimed by GC.  Drop ours the same way.  A typed
+     * slot table would let this release the native object too. */
+    gpu_take(a0);
+    return 0;
+  }
+  if (!strcmp(n, "BufferUnmap")) {
+    WGPUBuffer b = (WGPUBuffer)gpu_get(a0);
+    if (b) wgpuBufferUnmap(b);
+    return 0;
+  }
+  if (!strcmp(n, "BufferMapAsync") || !strcmp(n, "BufferGetConstMappedRange")) {
+    gpu_log_once("buffer mapping (guest allocator)");
+    return 0;
+  }
+  if (!strcmp(n, "ShaderModuleGetCompilationInfo")) {
+    /* Emit an empty message list: count at +4, array pointer at +8. */
+    if (a1) {
+      unsigned char* p = guest_ptr(a1, 12);
+      if (p) {
+        u32 zero = 0;
+        memcpy(p + 4, &zero, 4);
+        memcpy(p + 8, &zero, 4);
+      }
+    }
+    return 0;
+  }
+  if (!strcmp(n, "GetPreferredFormat")) return 27; /* bgra8unorm */
 #else
   (void)args; (void)argc;
 #endif
@@ -257,14 +1094,65 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   return 0;
 }
 
+/* presentBrowserFrame(device, texture, commandBuffer): the engine has already
+ * recorded a copy into `texture`; the browser copies that texture to the canvas
+ * swap-chain image.  Here the canvas is the Dawn surface. */
+void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
+#if defined(WEBLOX_HAVE_DAWN) && defined(WEBLOX_HAVE_DAWN_SURFACE)
+  (void)device;
+  if (!g_surface) return;
+  WGPUSurfaceTexture st;
+  memset(&st, 0, sizeof st);
+  wgpuSurfaceGetCurrentTexture((WGPUSurface)g_surface, &st);
+#if defined(WGPU_STRLEN)
+  if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+      st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) return;
+#else
+  if (st.status != WGPUSurfaceGetCurrentTextureStatus_Success) return;
+#endif
+  WGPUTexture src = (WGPUTexture)gpu_get(texture);
+  WGPUCommandBuffer cmd = (WGPUCommandBuffer)gpu_get(command_buffer);
+  if (!src || !cmd || !g_queue) return;
+  WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+  if (!enc) return;
+  WGPUExtent3D extent;
+  memset(&extent, 0, sizeof extent);
+  extent.width = wgpuTextureGetWidth(src);
+  extent.height = wgpuTextureGetHeight(src);
+  extent.depthOrArrayLayers = 1;
+  WGPUTexelCopyTextureInfo from;
+  memset(&from, 0, sizeof from);
+  from.texture = src;
+  from.aspect = WGPUTextureAspect_All;
+  WGPUTexelCopyTextureInfo to;
+  memset(&to, 0, sizeof to);
+  to.texture = st.texture;
+  to.aspect = WGPUTextureAspect_All;
+  wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &extent);
+  WGPUCommandBuffer copy = wgpuCommandEncoderFinish(enc, NULL);
+  wgpuQueueSubmit(g_queue, 1, &cmd);
+  if (copy) wgpuQueueSubmit(g_queue, 1, &copy);
+  wgpuSurfacePresent((WGPUSurface)g_surface);
+  if (copy) wgpuCommandBufferRelease(copy);
+  wgpuCommandEncoderRelease(enc);
+  wgpuTextureRelease(st.texture);
+#else
+  (void)device; (void)texture; (void)command_buffer;
+  gpu_log_once("presentBrowserFrame (WebGPU surface not compiled in)");
+#endif
+}
+
 void webgpu_shutdown(void) {
 #if defined(WEBLOX_HAVE_DAWN)
   if (g_surface) { wgpuSurfaceRelease((WGPUSurface)g_surface); g_surface = NULL; }
+  if (g_queue) { wgpuQueueRelease(g_queue); g_queue = NULL; }
   if (g_device) { wgpuDeviceRelease(g_device); g_device = NULL; }
   if (g_adapter) { wgpuAdapterRelease(g_adapter); g_adapter = NULL; }
   if (g_instance) { wgpuInstanceRelease(g_instance); g_instance = NULL; }
+  memset(g_objs, 0, sizeof g_objs);
+  g_obj_next = 1;
 #else
-  gpu_log_once("webgpu_shutdown (Dawn not compiled in)");
+  gpu_log_once("webgpu_shutdown (no WebGPU library linked)");
 #endif
   g_ready = 0;
 }

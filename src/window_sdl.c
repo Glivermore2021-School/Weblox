@@ -42,12 +42,15 @@ enum {
   CB_MOUSEDOWN, CB_MOUSEUP, CB_MOUSEMOVE, CB_MOUSEENTER, CB_MOUSELEAVE, CB_WHEEL,
   CB_TOUCHSTART, CB_TOUCHEND, CB_TOUCHMOVE, CB_TOUCHCANCEL,
   CB_BLUR, CB_FOCUS, CB_POINTERLOCKERROR,
-  CB_GAMEPAD_CONNECTED, CB_GAMEPAD_DISCONNECTED,
+  CB_GAMEPAD_CONNECTED, CB_GAMEPAD_DISCONNECTED, CB_VISIBILITY,
   CB_COUNT
 };
 
 static u32 g_callbacks[CB_COUNT];
 static u32 g_user_data[CB_COUNT];
+/* document.visibilityState: a window is visible until it is minimized or
+ * hidden, and visible again once it is restored or shown. */
+static int g_visible = 1;
 
 #define WIN_REGISTER(name, kind)                                              \
   u32 w2c_env_##name(struct w2c_env* env, u32 target, u32 user, u32 capture,   \
@@ -73,6 +76,24 @@ WIN_REGISTER(emscripten_set_touchcancel_callback_on_thread, CB_TOUCHCANCEL)
 WIN_REGISTER(emscripten_set_blur_callback_on_thread, CB_BLUR)
 WIN_REGISTER(emscripten_set_focus_callback_on_thread, CB_FOCUS)
 WIN_REGISTER(emscripten_set_pointerlockerror_callback_on_thread, CB_POINTERLOCKERROR)
+
+/* 0.749's loader registers visibilitychange with four arguments
+ * (target, callback, userData, thread), not the six the older DOM event
+ * helpers take.  There is no DOM, so the target is not validated and the
+ * result is always success. */
+u32 w2c_env_emscripten_set_visibilitychange_callback_on_thread(
+    struct w2c_env* env, u32 target, u32 callback, u32 user_data, u32 thread) {
+  (void)env; (void)target; (void)thread;
+  g_callbacks[CB_VISIBILITY] = callback;
+  g_user_data[CB_VISIBILITY] = user_data;
+  return 0;
+}
+
+/* WebClient.js returns 1 for `visibilityState === "visible"`, 0 otherwise. */
+u32 w2c_env_emscripten_get_visibility_status(struct w2c_env* env, u32 arg) {
+  (void)env; (void)arg;
+  return g_visible ? 1u : 0u;
+}
 
 #define WIN_REGISTER_GAMEPAD(name, kind)                                      \
   u32 w2c_env_##name(struct w2c_env* env, u32 user, u32 capture,               \
@@ -402,6 +423,21 @@ static void pump_sdl_events(void) {
         memset(guest_ptr(at, sizeof(EmsTouch)), 0, sizeof(EmsTouch));
         fill_touch(at, (int)event.type, &event.tfinger);
         dispatch(kind, type, at);
+        break;
+      }
+      case SDL_EVENT_WINDOW_MINIMIZED:
+      case SDL_EVENT_WINDOW_HIDDEN:
+      case SDL_EVENT_WINDOW_RESTORED:
+      case SDL_EVENT_WINDOW_SHOWN: {
+        int visible = event.type == SDL_EVENT_WINDOW_RESTORED ||
+                      event.type == SDL_EVENT_WINDOW_SHOWN;
+        if (visible == g_visible) break;
+        g_visible = visible;
+        u32 at = scratch(sizeof(EmsFocus));
+        if (!at) break;
+        memset(guest_ptr(at, sizeof(EmsFocus)), 0, sizeof(EmsFocus));
+        put_str_at(at, offsetof(EmsFocus, nodeName), "document", 128);
+        dispatch(CB_VISIBILITY, 21 /* visibilitychange */, at);
         break;
       }
       case SDL_EVENT_WINDOW_FOCUS_GAINED:
