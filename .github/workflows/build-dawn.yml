@@ -67,7 +67,7 @@ jobs:
           s = p.read_text()
           needle = 'source_set("webgpu_dawn_native_proc_sources") {\n'
           assert needle in s, 'webgpu_dawn_native_proc_sources moved'
-          define = '  defines = [ "WGPU_SHARED_LIBRARY" ]\n'
+          define = '  defines = [ "WGPU_SHARED_LIBRARY", "WGPU_IMPLEMENTATION" ]\n'
           assert define not in s, 'WGPU_SHARED_LIBRARY already set'
           p.write_text(s.replace(needle, needle + define, 1))
           PY
