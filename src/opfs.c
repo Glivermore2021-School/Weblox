@@ -213,8 +213,9 @@ void w2c_env_rbx_opfs_free(struct w2c_env* env, u32 p) {
   if (weblox_instance && p) w2c_WebClient_free(weblox_instance, p);
 }
 
-void w2c_env_rbx_opfs_install_helpers(struct w2c_env* env, u32 a, u32 b) {
-  (void)env; (void)a; (void)b;
+void w2c_env_rbx_opfs_install_helpers(struct w2c_env* env, u32 a, u32 b,
+                                     u32 c) {
+  (void)env; (void)a; (void)b; (void)c;
 }
 
 u32 w2c_env_rbx_opfs_read_sync_if_cached(struct w2c_env* env, u32 p, u32 dst,

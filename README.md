@@ -118,7 +118,10 @@ The 0.749 header leaves exactly **5 generated stubs**, all new in this client:
 `rbx_opfs_category_list`, `rbx_opfs_delete_old_cache`,
 `clear_crash_attribute`, `emscripten_get_visibility_status` and
 `emscripten_set_visibilitychange_callback_on_thread`. The two WebTransport
-probe imports are implemented in `src/webtransport.c`. Every
+probe imports are implemented in `src/webtransport.c`. 0.749 also changed
+`rbx_opfs_install_helpers` from two `u32` arguments to three; the host's no-op
+implementation was updated to the new signature (the first compile of the O0
+host failed on exactly that mismatch). Every
 count, size and timing below belongs to that build: a client update can change
 imports, asset sizes and runtimes. Re-measure with `docs/ENGINE-UPDATE.md`
 instead of carrying a number forward.
