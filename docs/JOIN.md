@@ -211,6 +211,9 @@ further than the 1ef runs above:
   so the render job is running; the frame is still black.
 - `set_authenticated_user_id(UserId)` returns `ok` but does not start the
   transport.
+- The settings blob is still `/tmp/wc-settings-1ef.json` (1,498,844 B at
+  `[prep]`), not a 0.749-specific capture. A settings mismatch is therefore not
+  excluded from this result.
 - The engine **never requests** the injected `joinScriptUrl`: the only `[http]`
   line is the host's `gamejoin` POST. Its own launch path is therefore not
   consuming this settings key.
