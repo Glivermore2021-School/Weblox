@@ -4,6 +4,10 @@ Current pins, release assets and build mechanics live in
 [`ENGINE.md`](ENGINE.md). This file covers the inputs and the internals; it does
 not repeat the hash table, so there is only one place to update a version.
 
+> **Build scope.** The sizes and counts below are for `1ef` unless a section
+> names `f807` (retired). A client update changes the wasm, the fsindex and the
+> import set; re-derive them with `docs/ENGINE-UPDATE.md`.
+
 ## 1. The wasm
 
 URL pattern:
@@ -54,9 +58,17 @@ see `ENGINE-UPDATE.md`).
 
 ## 3. The JS loader is the contract — read it
 
-`WebClient.js` is served next to the wasm. For the current pin it is
-**165,774 bytes, HTTP 200**, SHA-256
+The loader is served next to the wasm. `WasmPlayer.js` is the bootstrap that
+currently names `WebClient.js` and `WebClient.wasm`; the filename is not a
+stable interface, so read the bootstrap each update instead of hardcoding it.
+For the current pin `WebClient.js` is **165,774 bytes, HTTP 200**, SHA-256
 `b4dc7434dec6998c3fbf91e7eac93c2b4a1f4ab0f7d37c434f19c3dbe9f2d3a3`.
+`WasmPlayer.js` is **38,371 bytes**, SHA-256
+`6e4ae8636ceff59449461836103aec0c2eab11deb88bcad5aefa9760d27f8a04`.
+It selects the backend: `?renderer=webgpu|webgl` (behind
+`WebClientRenderQueryParams`) sets `FFlagWasmPreferWebGPU`, and the default
+comes from its `ut()`. It passes `preinitializedWebGPUDevice` into
+`createWebClient` only when WebGPU is selected.
 
 It builds the import object:
 
@@ -91,9 +103,60 @@ it to `rbx_fs_load_index`. That file, not `data/meta.json` (403 on this
 deployment), is the asset list; `tools/fsindex_to_meta.py` converts its
 prefix-compressed records for the host (2,913 assets).
 
-**Read `WebClient.js` whenever you need to know what an import should do** —
+**Read the loader (`WasmPlayer.js` → the `WebClient.js` it names) whenever you need to know what an import should do** —
 return shape, ownership, thread, async behaviour. It is the loader the browser
 runs, so it is the only description that cannot drift from the client.
+
+### The join handoff is `GameLaunch`, not `WasmPlayer`
+
+`WasmPlayer.js` does not call `gamejoin`. The page's `GameLaunch` bundle does,
+then puts `JoinScript` (`JSON.stringify(joinScript)`), `JoinTicket`, `JobId`
+and `AuthenticationTicket` into `__wasmDevSettings`; `WasmPlayer` only reads
+that object. Measured on 2026-12-02: the whole `gamejoin` response as
+`JoinScript` is ignored (`Waiting for an available server`), while the
+`joinScript` object plus `JobId` reaches `join: initialized dm`. The joinScript
+needs a `gameFqdn` derived from an odd UDMUX edge (+1). The response's
+`joinScriptUrl` now returns `assetgame.roblox.com/Game/Join.ashx` → HTTP 301 →
+`www.roblox.com/request-error?code=404`, and no `authenticationUrl` is present,
+so the host pre-joins natively in `src/http.c` / `src/prepare.c`. The join is
+accepted, but the surface still gets `window = 0x0` and never attaches the DM;
+details and the black-frame blocker are in [`JOIN.md`](JOIN.md).
+
+### The asm-const keys are the `Gr` closure table
+
+`emscripten_asm_const_int(key, sig, args)` does not take a wasm index. The
+loader implements it as `qn=(e,r,n)=>{...Gr[e](...t)}`, where `Gr` is a plain
+object of `EM_ASM` closures (`Gr={9098847:()=>..., ...}`). **The keys change
+with the client build.**
+
+Measured for `1ef` (`WebClient.js` 165,774 B, SHA-256 `b4dc7434…`): **55**
+entries, keys **9,098,847–9,120,436**. The host's previous table was `f807`'s
+**52** keys (`8666895`–`8687386`), and **none of the 52 exists in the `1ef`
+table** — every lookup fell through and returned 0. `src/asm_const.c` is now
+keyed to `1ef`; an engine update must re-extract the table before changing a
+key.
+
+```sh
+V=version-<clientVersionUpload>-RobloxWebClient
+curl -fsSL -o /tmp/WebClient.js \
+  "https://setup.rbxcdn.com/webclient/$V/WebClient.js"
+python3 - <<'PY'
+import re
+js = open('/tmp/WebClient.js', encoding='utf-8', errors='replace').read()
+i = js.find('Gr={'); j = js.find('{', i); depth = 0
+for k in range(j, len(js)):
+    if js[k] == '{': depth += 1
+    elif js[k] == '}':
+        depth -= 1
+        if depth == 0: break
+block = js[j:k+1]
+for m in re.finditer(r'(\d{7,8}):', block):
+    print(m.group(1), block[m.end():m.end() + 160].replace('\n', ' '))
+PY
+```
+
+Do not copy a key from a previous build. A wrong key is silent: it falls
+through to `unknown()`, returns 0 and the hook never runs.
 
 ### WebGPU is real; the old f807 bundle removed it
 
@@ -133,10 +196,10 @@ See `ENGINE-PRIOR-ART.md` and `ENGINE-UPDATE.md`.
   it means identifying the right one and pinning it per engine version.
 
 The public C host does **not** execute Luau. The executor is a separate build
-that consumes the host and engine libraries. The reference implementation is
-the Pluto host (`~/pluto-roblox/weblox-windows-host/web_luau.c` and
-`luau_bridge.cpp`), which uses a native Luau 0.748 compiler and a
-hand-maintained opcode mapping:
+that consumes the host and engine libraries. A worked example is the Pluto host
+(`~/pluto-roblox/weblox-windows-host/web_luau.c` and `luau_bridge.cpp`; `f807`,
+Windows-only, **not a copy source**), which uses a native Luau 0.748 compiler
+and a hand-maintained opcode mapping:
 
 ```
 encode = op * 227, inverse enc * 203

@@ -10,7 +10,7 @@ Two blocks, one process.
 │  fibers atomics   minicoro fibers, SDL3 atomics/futexes                  │
 │  thread mailbox   workers, cross-thread mailboxes, deferred queue        │
 │  embind asm_const Emscripten ABI shims                                   │
-│  stubs.c          GENERATED: every remaining WC.h import as a no-op      │
+│  stubs.c          GENERATED: fallback for imports not implemented in src/ │
 └───────────────────────────────┬──────────────────────────────────────────┘
                                 │  w2c_env_* / wasm_rt_*   (C ABI)
 ┌───────────────────────────────▼──────────────────────────────────────────┐
@@ -39,19 +39,24 @@ The pinned `1ef` `WC.h` declares **336** `w2c_env_*` names and resolves all
 **342** wasm imports (**0 missing**). The retired `f807` header declared 273
 unique `w2c_env_*` names, 63 short — the 61-import WebGPU surface plus two
 web-client hooks. That omission was a generated-C provenance issue, not a
-different client build; see `docs/ENGINE-SOURCE.md`. The host satisfies the
-declared imports in three tiers:
+different client build; see `docs/ENGINE-SOURCE.md`. **Build scope:** those
+counts are `1ef`'s, not a rule for the next client: a bump changes the header,
+and `tools/wasm_imports.py` is how the next one is re-checked. The host
+satisfies the declared imports in three tiers:
 
-1. **Implemented for real** — listed in `tools/implemented.txt`, plus groups
-   appended by CMake when a feature is compiled in (OPFS, HTTP, fibers).
-2. **Generated no-ops** — `tools/gen_stubs.py` emits a stub for every import not
-   in that list. A stub traps with `unexpected_import()` and names itself, so a
-   missing feature is loud, not silent.
+1. **Implemented for real** — all 336 `1ef` env names. The list is
+   `tools/implemented.txt` plus groups appended by CMake when a feature is
+   compiled in (OPFS, HTTP, fibers).
+2. **Generated fallback** — `tools/gen_stubs.py` emits a trapping stub for any
+   import not in that list. The pinned `1ef` header currently generates **0**;
+   a future header that adds a name still gets a loud, named stub.
 3. **Tail-call variants** — `wasm_tailcall_*` declarations are matched against
    the direct ones; a mismatch is a configure error.
 
-Feature groups are additive, so a build without SDL3 or libcurl still links —
-the corresponding imports stay as stubs and the smoke test still passes.
+Feature groups are additive, so a build without SDL3 or libcurl still links.
+The imports resolve, but the disabled backend returns the failure value the
+loader would have produced (for example `emscripten_websocket_new` returns
+`-1`); it does not become a silent no-op.
 
 ## Fibers, threads, atomics
 
@@ -97,12 +102,14 @@ WebTransport is host-side work only:
 2. send the native `User-Agent` (`Roblox/WinInet`) — required on both paths,
    because the session the join server hands back depends on the client
    identity that asked for it
-3. provide the `rbx_wasm_rna_*` / `emscripten_websocket_*` WebTransport imports
+3. provide the `rbx_wasm_rna_*` WebTransport imports (`emscripten_websocket_*`
+   now has its own libcurl client in `src/websocket.c`)
 
-No module patching, so a new client version is a rebuild, not a re-port. That
-is why QUIC is a hard dependency here, not an optional backend: `ngtcp2` +
+No module patching, so a new client version is a rebuild, not a re-port. That is why QUIC is a hard dependency here, not an optional backend: `ngtcp2` +
 `nghttp3` are the only non-experimental HTTP/3 stack in curl, and curl is
-already linked for assets.
+already linked for assets. Google's QUICHE is C++ and little-endian only, and
+curl's `quiche` backend is Cloudflare's Rust library, which curl marks
+experimental; neither fits this C11 host.
 
 **Rendering: GL ES and WebGPU, both in the pinned engine.** The wasm imports 59
 GPU hooks and `WebClient.js` provides them. The `1ef` `WC.h` declares all of
@@ -113,9 +120,9 @@ describe it as a property of the current engine. See `docs/ENGINE-SOURCE.md`.
 
 ## Optional backends
 
-These are detected at configure time. When absent, the imports remain stubs and
-`SMOKE_OK` still prints — that is a development convenience so a missing
-library does not block unrelated work. It is **not** a supported configuration:
+These are detected at configure time. When absent, the imports still resolve
+but return the backend's failure value, and `SMOKE_OK` still prints — that is a
+development convenience so a missing library does not block unrelated work. It is **not** a supported configuration:
 without SDL3 there is no window, without curl there are no assets, without
 ngtcp2/nghttp3 there is no transport, and without Dawn there is no WebGPU path.
 

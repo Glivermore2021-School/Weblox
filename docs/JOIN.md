@@ -1,0 +1,222 @@
+# Game join: the loader contract, the host pre-join, and the black frame
+
+Measured 2026-12-02 against `version-1ef59424f70d4932`, Linux x64, Mesa Intel
+UHD 620, live `WebClientApp` settings. Nothing in this file is inferred from a
+previous client build.
+
+## Draft-02 is the client contract, not a server admission rule
+
+Roblox's served clients are **draft-02**. Chrome's QUICHE client, which the
+public-beta `WebClient.js` reaches through native `WebTransport`, still offers
+only `kDraft02`; the values below are from draft-ietf-webtrans-http3-02
+sections 3.1, 3.3 and 6 and Chromium's QUICHE client. qdmux does **not** reject
+another draft at CONNECT: measured 2026-12-02 on a fresh join, the same
+`/wt?X-Rbx-Capabilities=<caps>` request returned `:status 200` with draft-02
+SETTINGS (`0x2b603742=1` plus `sec-webtransport-http3-draft02: 1`), with
+draft-07 SETTINGS (`0xc671706a=1`, no draft header), and with no WebTransport
+SETTINGS at all. `/wt?cap=<caps>` returned **400**. The path is parsed; the
+draft is not. Use Chrome's draft-02 shape anyway, because that is what the
+shipped client sends.
+
+| Item | Value |
+| --- | --- |
+| `SETTINGS_ENABLE_WEBTRANSPORT` | `0x2b603742` = 1, **both directions** |
+| `SETTINGS_ENABLE_CONNECT_PROTOCOL` | `0x08` = 1 |
+| `SETTINGS_H3_DATAGRAM` | `0x33` = 1 |
+| CONNECT request | `:method CONNECT`, `:scheme https`, `:authority`, `:path`, `:protocol: webtransport`, `sec-webtransport-http3-draft02: 1` |
+| CONNECT response | 2xx plus `sec-webtransport-http3-draft: draft02` |
+| streams | unidirectional type `0x54`, bidirectional signal `0x41` |
+| datagram | RFC 9297 quarter-stream-id framing |
+
+Chrome's
+`net/quic/dedicated_web_transport_http3_client.cc` lists only
+`WebTransportHttp3Version::kDraft02` as locally supported (draft-07 is behind
+`kEnableWebTransportDraft07`), and sends exactly the `:protocol` and
+`sec-webtransport-http3-draft02` headers above. The public-beta `0.749`
+`WebClient.js` (171,077 B) does not build those headers itself: it calls the
+browser's native `new WebTransport(url, …)`, so Chrome's draft-02 client supplies
+them. The beta did **not** move to draft-07 or draft-16.
+
+The old-engine `pluto-roblox` tree agrees on the transport shape:
+`pluto-headless/src/proto/rbx_transport.cpp:build_qdmux_url` builds
+`https://<token>-<machine>-<port>.<udmux+1>.qdmux.roblox.com:<NetStackPort>/wt?X%2DRbx%2DCapabilities=<caps>&X-Rbx-Close-Reason=<reason>`
+and drives it with a draft-02 `wtransport` helper over a pipe. That layer is
+engine-version independent, so it is useful as a cross-check; its engine glue
+and Windows-only bridge are not.
+
+The Deno host on `origin/alcohol/experiment/wasm2c`
+(`client/page/draftwt.ts`) hand-rolls this stack over `Deno.connectQuic` and
+sends all of `0x08`, `0x33`, `0xffd277`, `0xc671706a`, `0x2b603743` and
+`0x2b603742`, because Deno's built-in WebTransport cannot add the draft-02
+request header.
+
+**nghttp3 gap.** Pinned `nghttp3` 1.19.0 implements RFC 9114 and RFC 9204, plus
+RFC 9220 extended CONNECT and RFC 9297 datagrams; it has no WebTransport
+session layer and no API for custom SETTINGS (upstream issue #501). The host
+now sends `:protocol: webtransport` and `sec-webtransport-http3-draft02: 1` and
+sets `enable_connect_protocol`/`h3_datagram`, but it cannot yet emit
+`SETTINGS_ENABLE_WEBTRANSPORT` through nghttp3. Finishing draft-02 needs either
+a patched nghttp3 settings writer or the hand-rolled H3 layer the Deno host uses.
+
+## What the engine does not do
+
+The `1ef` engine does **not** call `gamejoin`. The page's `GameLaunch` bundle
+does the join and then hands four values to `WasmPlayer` through
+`__wasmDevSettings`:
+
+| Key | Value |
+| --- | --- |
+| `JoinScript` | `JSON.stringify(joinScript)` — the `joinScript` **object**, not the response wrapper |
+| `JoinTicket` | the response's top-level `joinTicket` (0–2 B in the measured replies) |
+| `JobId` | the response's top-level `jobId` |
+| `AuthenticationTicket` | the response's `authenticationTicket` (absent/empty in the measured replies) |
+
+`src/prepare.c` now performs that handoff in `weblox_prepare`, before
+`set_preloaded_flags`, when `WC_COOKIE_FILE` or `WC_COOKIE` is set. The cookie is
+read only by `src/http.c:cookie_value()`; it is never logged.
+
+## The measured request
+
+```
+POST https://gamejoin.roblox.com/v1/join-game
+Content-Type: application/json
+Accept: application/json
+User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) … Chrome/142.0.0.0 …
+rbx-user-agent: Roblox/Web
+Origin: https://play.roblox.com
+Referer: https://play.roblox.com/
+
+{"placeId":1818,"isTeleport":false,"gameJoinAttemptId":"<uuid4>",
+ "browserTrackerId":"","playSessionId":"<uuid4>","joinAttemptOrigin":"PlayButton"}
+```
+
+Measured replies (four fresh attempts, place 1818): **HTTP 200, 8,804–8,814 B**,
+`status=2`, `joinScript` **4,625–4,629 B**, `jobId` present, `joinTicket`
+**0–2 B**, `authenticationTicket` **absent/0 B**.
+
+`POST https://gamejoin.roblox.com/v1/join` is **404**; the endpoint is
+`/v1/join-game`.
+
+### `gameFqdn`
+
+With `rbx-user-agent: Roblox/Web` the joinScript carries a server-allocated
+`gameFqdn`; the host preserves it (`src/http.c:patch_join`). Measured
+2026-12-02 with a Chrome UA and `Roblox/Web`: places 1818, 189707 and 920587237
+all returned `status=2` and a real `…qdmux.roblox.com` fqdn. `Roblox/Darwin`
+and `Roblox/WinInet` return `status=2` with `gameFqdn=null`; no `rbx-user-agent`
+returns `status=12` (`Unable to join Game 211`). The derivation below remains
+the fallback for a reply without an fqdn:
+
+```
+<NetStackTokenValue first 16 bytes as hex>-<MachineAddress hex>-<NetStackPort %04x>.<udmux last octet + 1>.qdmux.roblox.com
+```
+
+The UDMUX edge must have an **odd** last octet and must not be `255`. An even
+edge cannot be patched; the host retries with fresh UUIDs (four attempts).
+
+## What the loader URL path returns now
+
+The response's `joinScriptUrl` is
+`https://assetgame.roblox.com/Game/Join.ashx?ticketVersion=2&ticket=…`.
+Measured 2026-12-02: **HTTP 301**, then
+`https://www.roblox.com/request-error?code=404` — the legacy endpoint no longer
+serves this join. The response has **no `authenticationUrl`**, so there is no
+loader URL left to fetch. The host must do the join itself.
+
+## What was tried
+
+| `JoinScript` value | Result |
+| --- | --- |
+| the whole `gamejoin` response (joinScript + joinTicket + …) | ignored; `[asm] loading status … "Waiting for an available server"` |
+| the `joinScript` object only, with `gameFqdn` | `join: initialized dm`; no "Waiting"; `No DM yet`; black |
+| `joinScript` + `JoinTicket` + `JobId` + empty `AuthenticationTicket` | `join: initialized dm`; no "Waiting"; 14,294 draws / 7,302 clears / 3,274 turns in 60 s; **still black** |
+
+The whole-response rejection is the measured contract: `JoinScript` is the
+`joinScript` object, not the wrapper.
+
+## Current result and the blocker
+
+With the host pre-join:
+
+```
+[http] gamejoin status=2 http=200 joinScript=4629 jobId=1 joinTicket=0 fqdn=…
+[prep] gamejoin injected: JoinScript=4629 B JobId=… JoinTicket=0 B
+[prep] place=1818 settings_bytes=1492432 bindings=31 failures=0
+… UgcExperienceController: join: initialized dm 0x…
+… SurfaceController [_:1]::replaceDataModel: (stage:0, window = 0x0)
+… SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...
+```
+
+- **The join is accepted**: `join: initialized dm`, stage `UGCGame`. With
+  the 0 B `joinTicket` reply the engine then logs
+  `[asm] loading status source=0 msg="Waiting for an available server"
+  err=-1 status=-1`; the 2 B-ticket manual run did not print that status.
+- **The surface is created, but the data model is not attached to it**: the
+  next lines after `window = 0x0` are `RenderView created[1]` and
+  `SurfaceController::start dataModel(0x…)`, so the null window does not stop
+  the render view. The render job then still reports `No DM yet`.
+- **The null window is not host-specific.** The same wasm contains the string
+  `updateWindowHandle(%p) unimplemented`; the browser build has no native
+  window handle either. `window = 0x0` alone is therefore not evidence of a
+  missing host call.
+- **No WebTransport connect**: `[wt]` prints only the startup
+  `ngtcp2/nghttp3 RNA layer ready (ALPN h3)`; `rbx_wasm_rna_connect_js` is never
+  called. The CONNECT path is now draft-02-correct (`:protocol` plus the offer
+  header, response draft logged), but it cannot run until the engine calls
+  connect — and nghttp3 still cannot emit `SETTINGS_ENABLE_WEBTRANSPORT`.
+- **The GL path is live**: 315–14,294 draws and 192–7,302 clears per run,
+  `last_fbo=0`, `draw_fbo=0`, viewport `0,0,1366,699` (or `0,0,1280,699`).
+  The 14,294-draw run had `frame_us=18,328`; the 315-draw run had
+  `frame_us=410,079`, i.e. the engine was stalled waiting for the server.
+- **The screenshot is black** in every run: 5,029 B for the pre-join run and
+  5,225 B for the 14,294-draw manual run, both showing only the `Weblox` title
+  bar.
+
+This is not an import/stub failure. All 31 embind bindings load with 0
+failures, `tools/gen_stubs.py` generates 0 stubs for this header, the GL
+surface has 0 missing entry points, and all 55 asm-const keys have a host
+case. The missing piece is the handoff from the started data model to the
+render job, plus the server connect — not another `w2c_env_*` implementation.
+
+## How the pre-join is wired
+
+- `src/http.c:weblox_http_prefetch_join()` — POST, `gameFqdn` patch, parse
+  `status`/`joinScript`/`joinTicket`/`jobId`, retry on an unusable UDMUX edge.
+- `src/prepare.c:inject_join()` — adds the four loader keys to the settings at
+  the root and inside `applicationSettings`, before
+  `set_preloaded_flags`.
+- `src/prepare.c:weblox_prepare()` — calls the prefetch once, logs
+  `[http] gamejoin …` and `[prep] gamejoin injected …`; without a cookie it
+  skips and the engine falls back to `Waiting for an available server`.
+
+To reproduce:
+
+```sh
+cmake --build build-static --target weblox -j 8
+WC_SETTINGS=/tmp/wc-settings-1ef.json \
+WC_COOKIE_FILE="$HOME/mizg.txt" \
+WC_PLACE=1818 WEBLOX_RUN_MS=60000 ./build-static/weblox
+```
+
+`/tmp/wc-settings-1ef.json` is the live `WebClientApp` response with
+`FFlagWasmPreferWebGPU=False` and `FIntWasmMemoryPages=32768`; it is not
+committed. The cookie file is not committed either.
+
+## Open questions
+
+1. Why does the render job still report `No DM yet` after
+   `replaceDataModel` and `start dataModel(0x…)` on the same DM? Both the DM
+   and the render view now exist, so the open question is the handoff between
+   them, not the null window.
+2. ~~The page-only `asm_const` keys may create a `WebView`/window.~~ **Closed
+   2026-12-02** by reading the `1ef` closures in `WebClient.js`. The no-op
+   keys are `9099953` (tab-blocked prompt), `9102932`/`9103046`/`9103637`/
+   `9104828`/`9106623`/`9107053` (`rbx-webview-container` tab/iframe UI),
+   `9118661`/`9118718`/`9118945` (`preinitializedWebGPUDevice` probes),
+   `9119019` (`saveIxpSettings`) and `9119194` (MicroProfiler download). None
+   creates an engine window; the page passes the DOM `<canvas>` to the module
+   and has no window-handle API. The key count also matches exactly: 55 keys
+   in `WebClient.js`, 55 `case` labels in `src/asm_const.c`.
+3. The latest replies have a 0 B `joinTicket`; one earlier reply had 2 B and
+   produced 14,294 draws, but still a black frame. The ticket alone is not the
+   difference.

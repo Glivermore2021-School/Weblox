@@ -1,0 +1,414 @@
+// Emscripten WebSocket imports.  libcurl owns the TCP/TLS transport and the
+// RFC 6455 framing, so this works on Linux, macOS and Windows without a
+// socket/Winsock split.  Callbacks are invoked through the engine's exported
+// funcref table, with the same event layouts the browser implementation uses.
+//
+// The handshake is driven by curl_multi_perform from the host frame pump, so a
+// slow server cannot stall the main loop.  All sockets live on the main thread.
+#include "host.h"
+#include "guest.h"
+#include "websocket.h"
+#include "abort_debug.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(WEBLOX_USE_HTTP)
+#include <curl/curl.h>
+#if LIBCURL_VERSION_NUM >= 0x075600
+#define WEBLOX_HAVE_WS 1
+#endif
+#endif
+
+#ifndef WEBLOX_HAVE_WS
+#define WEBLOX_HAVE_WS 0
+#endif
+
+#define WS_MAX 32
+#define WS_MSG_MAX (1024u * 1024u)
+
+typedef struct {
+  CURL* easy;
+  char* url;
+  struct curl_slist* headers;
+  u32 onopen, onerror, onclose, onmessage;
+  u32 user_open, user_error, user_close, user_message;
+  int state; /* 0 free, 1 connecting, 2 open, 3 closing */
+  int added;
+  unsigned char* msg;
+  size_t msg_len;
+  int msg_text;
+} ws_t;
+
+static ws_t g_ws[WS_MAX];
+#if WEBLOX_HAVE_WS
+static CURLM* g_multi;
+#endif
+
+// strdup is POSIX; MSVC calls it _strdup.  Keep one portable copy.
+static char* dup_string(const char* s) {
+  size_t n = strlen(s) + 1;
+  char* p = (char*)malloc(n);
+  if (p) memcpy(p, s, n);
+  return p;
+}
+
+static ws_t* get_socket(u32 handle) {
+  if (!handle || handle > WS_MAX) return NULL;
+  ws_t* w = &g_ws[handle - 1];
+  return w->state ? w : NULL;
+}
+
+static u32 invoke(u32 callback, u32 user, u32 event) {
+  if (!callback || !weblox_instance) return 0;
+  wasm_rt_funcref_table_t* table =
+      w2c_WebClient_0x5F_indirect_function_table(weblox_instance);
+  if (!table || callback >= table->size) return 0;
+  wasm_rt_funcref_t fn = table->data[callback];
+  if (!fn.func) return 0;
+  typedef u32 (*cb_t)(void*, int, u32, u32);
+  return ((cb_t)fn.func)(fn.module_instance, 0, event, user);
+}
+
+static u32 alloc_event(u32 size) {
+  if (!weblox_instance) return 0;
+  u32 p = w2c_WebClient_malloc(weblox_instance, size);
+  if (p) memset(guest_ptr(p, size), 0, size);
+  return p;
+}
+
+static void free_event(u32 p) {
+  if (p && weblox_instance) w2c_WebClient_free(weblox_instance, p);
+}
+
+static void cleanup(ws_t* w) {
+#if WEBLOX_HAVE_WS
+  if (!w->easy) return;
+  if (w->added && g_multi) curl_multi_remove_handle(g_multi, w->easy);
+  curl_easy_cleanup(w->easy);
+#endif
+  free(w->url);
+  free(w->msg);
+#if WEBLOX_HAVE_WS
+  if (w->headers) curl_slist_free_all(w->headers);
+#endif
+  memset(w, 0, sizeof *w);
+}
+
+static void fire_error(ws_t* w) {
+  u32 ev = alloc_event(16);
+  invoke(w->onerror, w->user_error, ev);
+  free_event(ev);
+}
+
+static void fire_close(ws_t* w, int was_clean, unsigned code, const char* reason) {
+  u32 ev = alloc_event(520);
+  if (!ev) return;
+  unsigned char* p = guest_ptr(ev, 520);
+  if (p) {
+    p[4] = (unsigned char)(was_clean != 0);
+    p[6] = (unsigned char)(code & 0xff);
+    p[7] = (unsigned char)((code >> 8) & 0xff);
+    if (reason) {
+      size_t n = strlen(reason);
+      if (n > 511) n = 511;
+      memcpy(p + 8, reason, n);
+      p[8 + n] = 0;
+    }
+  }
+  invoke(w->onclose, w->user_close, ev);
+  free_event(ev);
+}
+
+static void deliver_message(ws_t* w) {
+  u32 ev = alloc_event(16);
+  if (!ev) {
+    w->msg_len = 0;
+    return;
+  }
+  u32 payload = 0;
+  size_t len = w->msg_len + (w->msg_text ? 1 : 0);
+  if (len && weblox_instance) {
+    payload = w2c_WebClient_malloc(weblox_instance, (u32)len);
+    if (payload) {
+      unsigned char* dst = guest_ptr(payload, (u32)len);
+      if (dst) {
+        memcpy(dst, w->msg, w->msg_len);
+        if (w->msg_text) dst[w->msg_len] = 0;
+      }
+    }
+  }
+  unsigned char* ep = guest_ptr(ev, 16);
+  if (ep) {
+    memcpy(ep + 4, &payload, 4);
+    u32 n = (u32)len;
+    memcpy(ep + 8, &n, 4);
+    ep[12] = (unsigned char)(w->msg_text != 0);
+  }
+  invoke(w->onmessage, w->user_message, ev);
+  if (payload && weblox_instance) w2c_WebClient_free(weblox_instance, payload);
+  free_event(ev);
+  w->msg_len = 0;
+  w->msg_text = 0;
+}
+
+static int append_message(ws_t* w, const void* data, size_t len, int text,
+                          int fin) {
+  if (w->msg_len + len > WS_MSG_MAX) {
+    w->msg_len = 0;
+    return 0;
+  }
+  if (!w->msg_len) w->msg_text = text;
+  unsigned char* p = realloc(w->msg, w->msg_len + len);
+  if (!p) return 0;
+  w->msg = p;
+  memcpy(w->msg + w->msg_len, data, len);
+  w->msg_len += len;
+  if (fin) deliver_message(w);
+  return 1;
+}
+
+u32 w2c_env_emscripten_websocket_new(struct w2c_env* env, u32 attrs) {
+  WEBLOX_IMPORT_TRACE_CALL("w2c_env_emscripten_websocket_new",
+                           (u64)(uintptr_t)env, (u64)attrs);
+  (void)env;
+#if !WEBLOX_HAVE_WS
+  (void)attrs;
+  return (u32)-1;
+#else
+  const unsigned char* p = guest_ptr(attrs, 8);
+  if (!p) return (u32)-5;
+  u32 url_ptr = 0, proto_ptr = 0;
+  memcpy(&url_ptr, p, 4);
+  memcpy(&proto_ptr, p + 4, 4);
+  if (!url_ptr) return (u32)-5;
+  const char* url = guest_str(url_ptr);
+  if (!*url) return (u32)-5;
+
+  int slot = -1;
+  for (int i = 0; i < WS_MAX; ++i)
+    if (!g_ws[i].state) {
+      slot = i;
+      break;
+    }
+  if (slot < 0) return (u32)-1;
+
+  ws_t* w = &g_ws[slot];
+  memset(w, 0, sizeof *w);
+  w->easy = curl_easy_init();
+  if (!w->easy) return (u32)-1;
+  w->url = dup_string(url);
+  if (!w->url) {
+    cleanup(w);
+    return (u32)-1;
+  }
+  if (proto_ptr) {
+    char header[512];
+    snprintf(header, sizeof header, "Sec-WebSocket-Protocol: %s",
+             guest_str(proto_ptr));
+    w->headers = curl_slist_append(NULL, header);
+    if (w->headers) curl_easy_setopt(w->easy, CURLOPT_HTTPHEADER, w->headers);
+  }
+  curl_easy_setopt(w->easy, CURLOPT_URL, w->url);
+  curl_easy_setopt(w->easy, CURLOPT_CONNECT_ONLY, 2L);
+  curl_easy_setopt(w->easy, CURLOPT_NOSIGNAL, 1L);
+  w->state = 1;
+  return (u32)(slot + 1);
+#endif
+}
+
+u32 w2c_env_emscripten_websocket_send_binary(struct w2c_env* env, u32 socket,
+                                             u32 ptr, u32 len) {
+  WEBLOX_IMPORT_TRACE_CALL("w2c_env_emscripten_websocket_send_binary",
+                           (u64)(uintptr_t)env, (u64)socket, (u64)ptr,
+                           (u64)len);
+  (void)env;
+  ws_t* w = get_socket(socket);
+  if (!w || w->state != 2) return (u32)-3;
+  const void* data = guest_ptr(ptr, len);
+  if (!data && len) return (u32)-3;
+#if WEBLOX_HAVE_WS
+  size_t off = 0;
+  while (off < len) {
+    size_t sent = 0;
+    CURLcode rc = curl_ws_send(w->easy, (const char*)data + off, len - off,
+                               &sent, 0, CURLWS_BINARY);
+    if (rc != CURLE_OK || !sent) return (u32)-3;
+    off += sent;
+  }
+#endif
+  return 0;
+}
+
+u32 w2c_env_emscripten_websocket_send_utf8_text(struct w2c_env* env,
+                                                u32 socket, u32 ptr) {
+  WEBLOX_IMPORT_TRACE_CALL("w2c_env_emscripten_websocket_send_utf8_text",
+                           (u64)(uintptr_t)env, (u64)socket, (u64)ptr);
+  (void)env;
+  ws_t* w = get_socket(socket);
+  if (!w || w->state != 2) return (u32)-3;
+  const char* text = guest_str(ptr);
+  size_t len = strlen(text);
+#if WEBLOX_HAVE_WS
+  size_t off = 0;
+  while (off < len) {
+    size_t sent = 0;
+    CURLcode rc = curl_ws_send(w->easy, text + off, len - off, &sent, 0,
+                               CURLWS_TEXT);
+    if (rc != CURLE_OK || !sent) return (u32)-3;
+    off += sent;
+  }
+#else
+  (void)len;
+#endif
+  return 0;
+}
+
+u32 w2c_env_emscripten_websocket_close(struct w2c_env* env, u32 socket,
+                                       u32 code, u32 reason_ptr) {
+  WEBLOX_IMPORT_TRACE_CALL("w2c_env_emscripten_websocket_close",
+                           (u64)(uintptr_t)env, (u64)socket, (u64)code,
+                           (u64)reason_ptr);
+  (void)env;
+  ws_t* w = get_socket(socket);
+  if (!w) return (u32)-3;
+#if WEBLOX_HAVE_WS
+  unsigned char payload[125];
+  size_t n = 0;
+  if (code) {
+    payload[0] = (unsigned char)((code >> 8) & 0xff);
+    payload[1] = (unsigned char)(code & 0xff);
+    n = 2;
+    const char* reason = reason_ptr ? guest_str(reason_ptr) : "";
+    size_t rn = strlen(reason);
+    if (rn > sizeof payload - 2) rn = sizeof payload - 2;
+    memcpy(payload + 2, reason, rn);
+    n += rn;
+  }
+  size_t sent = 0;
+  curl_ws_send(w->easy, payload, n, &sent, 0, CURLWS_CLOSE);
+#endif
+  w->state = 3;
+  return 0;
+}
+
+u32 w2c_env_emscripten_websocket_delete(struct w2c_env* env, u32 socket) {
+  WEBLOX_IMPORT_TRACE_CALL("w2c_env_emscripten_websocket_delete",
+                           (u64)(uintptr_t)env, (u64)socket);
+  (void)env;
+  ws_t* w = get_socket(socket);
+  if (!w) return (u32)-3;
+  cleanup(w);
+  return 0;
+}
+
+#define WS_SETTER(name, field, user_field)                                    \
+  u32 w2c_env_##name(struct w2c_env* env, u32 socket, u32 user, u32 callback,  \
+                     u32 thread) {                                            \
+    WEBLOX_IMPORT_TRACE_CALL("w2c_env_" #name, (u64)(uintptr_t)env,            \
+                             (u64)socket, (u64)user, (u64)callback,            \
+                             (u64)thread);                                     \
+    (void)env;                                                                 \
+    (void)thread;                                                              \
+    ws_t* w = get_socket(socket);                                              \
+    if (!w) return (u32)-3;                                                    \
+    w->field = callback;                                                       \
+    w->user_field = user;                                                      \
+    return 0;                                                                  \
+  }
+
+WS_SETTER(emscripten_websocket_set_onopen_callback_on_thread, onopen, user_open)
+WS_SETTER(emscripten_websocket_set_onerror_callback_on_thread, onerror, user_error)
+WS_SETTER(emscripten_websocket_set_onclose_callback_on_thread, onclose, user_close)
+WS_SETTER(emscripten_websocket_set_onmessage_callback_on_thread, onmessage, user_message)
+
+void weblox_websocket_pump(void) {
+#if !WEBLOX_HAVE_WS
+  return;
+#else
+  if (!g_multi) g_multi = curl_multi_init();
+  if (!g_multi) return;
+
+  int connecting = 0;
+  for (int i = 0; i < WS_MAX; ++i) {
+    ws_t* w = &g_ws[i];
+    if (w->state == 1 && !w->added) {
+      if (curl_multi_add_handle(g_multi, w->easy) == CURLM_OK) w->added = 1;
+    }
+    if (w->state == 1) ++connecting;
+  }
+
+  if (connecting) {
+    int running = 0;
+    curl_multi_perform(g_multi, &running);
+    CURLMsg* msg;
+    int left = 0;
+    while ((msg = curl_multi_info_read(g_multi, &left))) {
+      if (msg->msg != CURLMSG_DONE) continue;
+      for (int i = 0; i < WS_MAX; ++i) {
+        ws_t* w = &g_ws[i];
+        if (w->easy != msg->easy_handle) continue;
+        curl_multi_remove_handle(g_multi, w->easy);
+        w->added = 0;
+        if (msg->data.result == CURLE_OK) {
+          w->state = 2;
+          u32 ev = alloc_event(16);
+          invoke(w->onopen, w->user_open, ev);
+          free_event(ev);
+        } else {
+          w->state = 0;
+          fire_error(w);
+          cleanup(w);
+        }
+        break;
+      }
+    }
+  }
+
+  for (int i = 0; i < WS_MAX; ++i) {
+    ws_t* w = &g_ws[i];
+    if (w->state != 2 && w->state != 3) continue;
+    char buf[16384];
+    for (;;) {
+      size_t got = 0;
+      const struct curl_ws_frame* meta = NULL;
+      CURLcode rc = curl_ws_recv(w->easy, buf, sizeof buf, &got, &meta);
+      if (rc == CURLE_AGAIN) break;
+      if (rc != CURLE_OK) {
+        fire_error(w);
+        cleanup(w);
+        break;
+      }
+      if (!meta) break;
+      if (meta->flags & CURLWS_CLOSE) {
+        unsigned code = 0;
+        char reason[512] = {0};
+        if (got >= 2) {
+          code = (unsigned)((unsigned char)buf[0] << 8) |
+                 (unsigned char)buf[1];
+          size_t rn = got > 2 ? got - 2 : 0;
+          if (rn > sizeof reason - 1) rn = sizeof reason - 1;
+          memcpy(reason, buf + 2, rn);
+        }
+        fire_close(w, 1, code, reason);
+        cleanup(w);
+        break;
+      }
+      if (meta->flags & CURLWS_PING) {
+        size_t sent = 0;
+        curl_ws_send(w->easy, buf, got, &sent, 0, CURLWS_PONG);
+        continue;
+      }
+      int text = (meta->flags & CURLWS_TEXT) != 0;
+      int fin = meta->bytesleft == 0;
+      if (!append_message(w, buf, got, text, fin)) {
+        fire_error(w);
+        cleanup(w);
+        break;
+      }
+    }
+  }
+#endif
+}

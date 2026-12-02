@@ -5,6 +5,10 @@ non-obvious and easy to undo by accident. The live workflow is
 `.github/workflows/build-engine.yml`; [`CI.md`](CI.md) describes it as it is
 today.
 
+> **Build scope.** The run numbers and timings here are historical. `1ef` is
+> the current pin and `f807` is retired; a client update is a new engine build,
+> so re-measure rather than quoting these as current.
+
 ## Corrections to the earlier version of this document
 
 The Pluto copy said the `host-c` branch was gone and that the workflow built a

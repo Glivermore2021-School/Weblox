@@ -10,6 +10,7 @@
 #include "host.h"
 #include "abort_debug.h"
 #include "guest.h"
+#include "gl.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,8 +51,10 @@ static const char* info_string(const char* key) {
   if (!strcmp(key, "deviceType")) return "desktop";
   if (!strcmp(key, "browserName")) return "Chrome";
   if (!strcmp(key, "browserVersion")) return "140.0.0.0";
-  if (!strcmp(key, "gpuVendor")) return "Mesa";
-  if (!strcmp(key, "gpuRenderer")) return "llvmpipe";
+  /* WasmPlayer.js reads WEBGL_debug_renderer_info, so report the live driver
+   * strings.  Hardcoding llvmpipe made the engine take its software path. */
+  if (!strcmp(key, "gpuVendor")) return gl_vendor_string();
+  if (!strcmp(key, "gpuRenderer")) return gl_renderer_string();
   if (!strcmp(key, "screenWidthDip") || !strcmp(key, "screenWidthPx"))
     return "1280";
   if (!strcmp(key, "screenHeightDip") || !strcmp(key, "screenHeightPx"))

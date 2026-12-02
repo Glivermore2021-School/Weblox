@@ -14,6 +14,8 @@
 #include "gl.h"
 #include "webtransport.h"
 #include "webgpu.h"
+#include "text_input.h"
+#include "websocket.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -336,6 +338,11 @@ static void pump_sdl_events(void) {
         g_width = event.window.data1;
         g_height = event.window.data2;
         break;
+      case SDL_EVENT_TEXT_INPUT: {
+        if (weblox_text_input_focused())
+          weblox_text_input_set_pending(event.text.text);
+        break;
+      }
       case SDL_EVENT_KEY_DOWN:
       case SDL_EVENT_KEY_UP: {
         bool down = event.type == SDL_EVENT_KEY_DOWN;
@@ -598,6 +605,7 @@ bool weblox_window_init(int width, int height) {
 }
 
 bool weblox_window_pump(void) {
+  weblox_websocket_pump();
   wt_pump();
 #if defined(WEBLOX_HAVE_SDL3)
   if (g_ready) pump_sdl_events();
@@ -616,6 +624,14 @@ void weblox_window_present(void) {
 void weblox_window_size(int* width, int* height) {
   if (width) *width = g_width;
   if (height) *height = g_height;
+}
+
+void* weblox_window_handle(void) {
+#if defined(WEBLOX_HAVE_SDL3)
+  return (void*)g_window;
+#else
+  return NULL;
+#endif
 }
 
 bool weblox_window_should_close(void) { return g_should_close != 0; }

@@ -28,10 +28,15 @@ actually missing before `build-host` can exist.
 
 ## What "not ported" means
 
-`WC.h` contains **zero** audio, video, luau and overlay imports. Those Pluto
-modules therefore do not satisfy wasm imports; they implement engine **exports**
-or host-side services called through other mechanisms. A missing `.c` file is
-not automatically a missing import.
+The pinned `1ef` `WC.h` (`d44188d6…`) contains **zero** audio, video, luau and
+overlay imports. Those Pluto modules therefore do not satisfy wasm imports;
+they implement engine **exports** or host-side services called through other
+mechanisms. A missing `.c` file is not automatically a missing import.
+
+**Build scope:** that zero is a fact about this header, not a rule for every
+future client: imports are added and removed between builds, so re-run
+`tools/wasm_imports.py` (`docs/ENGINE-UPDATE.md`) before assuming a Pluto
+module is or is not needed.
 
 The honest check is:
 
@@ -164,12 +169,24 @@ workflow artifacts; nothing was published.
 the package ships, so the split is covered on all three platforms by every
 push.
 
+## Import status (pinned `1ef`)
+
+All 110 imports that were generated stubs now have definitions: 57 GPU names
+forward to `webgpu_dispatch()`, 12 text-input hooks keep a native state machine,
+9 WebSocket hooks use libcurl's `curl_ws_*`, 4 time/zone hooks use C11 plus
+small `_WIN32` shims, and 28 assorted hooks (including the two scalar GPU hooks)
+have their individual behaviours.
+The details and remaining WebGPU handle-table caveat are in
+`docs/IMPORTS.md`; `tools/implemented.txt` is the list.
+
 ## Port order, when the time comes
 
 1. package the existing host (above) — no new features, just a linkable shape;
 2. verify a consumer can link `host.a` + `engine.a` with `weblox.pc`;
 3. port `web_audio.c` / `web_video.c` only after proving the engine calls them
-   on the native path;
+   on the native path, and re-derive the behavior from the pinned
+   `WebClient.js` (plus Chromium/Blink where the JS delegates to the platform);
+   Pluto is `f807`, Windows-only, and must not be copied 1:1;
 4. `web_games_api.c` / `web_ipc.c` are join/telemetry plumbing; confirm against
    the JS loader before porting;
 5. the executor stays out of the public release.

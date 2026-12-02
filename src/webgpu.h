@@ -1,6 +1,7 @@
-// WebGPU backend behind Dawn's C API.  The pinned WC.h exposes no wgpu*
-// imports yet; this facade is the single place future generated imports can
-// be wired to, so no other host file needs to know about Dawn.
+// WebGPU backend behind Dawn's C API.  The pinned 1ef WC.h declares the wgpu*
+// imports, but they are still generated stubs: this facade is the single place
+// the future import definitions can be wired to, so no other host file needs
+// to know about Dawn.
 #ifndef WEBLOX_WEBGPU_H
 #define WEBLOX_WEBGPU_H
 
@@ -22,8 +23,9 @@ bool webgpu_create_surface(void* native_window, void* native_display);
 void* webgpu_surface_handle(void);
 
 // Generic import entry point: arguments are raw wasm ABI values from WC.h.
-// Pointer-sized arguments are passed as (uintptr_t)args[i].  Recognised names
-// call the matching Dawn C function; unknown names log once and return 0.
-u32 webgpu_dispatch(const char* name, const u32* args, u32 argc);
+// Each u64 holds one argument; f32/f64 arrive as their bit pattern and pointer
+// arguments as (uintptr_t)args[i].  Recognised names call the matching Dawn C
+// function; unknown names log once and return 0.
+u32 webgpu_dispatch(const char* name, const u64* args, u32 argc);
 
 #endif

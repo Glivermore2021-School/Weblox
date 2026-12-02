@@ -24,7 +24,7 @@ on:
         type: choice
         options: [prebuilt, source]
       engine_opt:
-        description: 'Generated-C opt level; O0 for debugging, O3 for production'
+        description: 'Engine opt level; prebuilt selects the matching archive, source compiles generated C'
         required: false
         default: 'O3'
         type: choice

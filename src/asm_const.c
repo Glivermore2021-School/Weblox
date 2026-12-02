@@ -145,21 +145,28 @@ static double eval(u32 key, u32 sigp, u32 argbuf) {
   Arg a[ARG_MAX];
   int n = argbuf ? decode(sigp, argbuf, a) : 0;
 
+  /* The key is an index into the `Gr` closure table in WebClient.js for the
+   * pinned build, not a wasm index, and the table changes every client build.
+   * These are the 1ef keys: 55 entries, 9,098,847-9,120,436. None of f807's
+   * 52 keys exists here. Re-extract on every engine update; a wrong key is
+   * silent (it falls through to unknown() and returns 0). See
+   * docs/ENGINE-SOURCE.md, "The asm-const keys are the Gr closure table". */
   switch (key) {
-    case 8667121: return now_ms();                  /* performance.now() */
-    case 8667344: return 0.0;                       /* wasmPreInitTime */
-    case 8667510: return 0.0;                       /* navigator.webdriver */
-    case 8667550:                                   /* main() entered */
+    /* clock / environment */
+    case 9099687: return now_ms();                  /* performance.now() */
+    case 9099790: return 0.0;                       /* wasmPreInitTime */
+    case 9098847: return 0.0;                       /* navigator.webdriver */
+    case 9098887:                                   /* main() entered */
       fprintf(stderr, "[asm] main entered\n");
       return 0.0;
-    case 8687293: return 0.0;                       /* HaveOffsetConverter */
-    case 8687350: return (double)random_u32();      /* getRandomValue */
-    case 8687386:                                   /* install random helper */
+    case 9119603: return 0.0;                       /* HaveOffsetConverter */
+    case 9120436: return (double)random_u32();      /* getRandomValue */
+    case 9119660:                                   /* install random helper */
       emit("random_init", a, n);
       return 0.0;
 
     /* engine -> page hooks */
-    case 8667715: {                                 /* loading status */
+    case 9099118: {                                 /* loading status */
       fprintf(stderr, "[asm] loading %s source=%d msg=\"%s\" err=%d status=%d\n",
               (n > 0 && a[0].v.i) ? "FAILURE" : "status",
               n > 1 ? arg_int(&a[1]) : -1,
@@ -171,76 +178,83 @@ static double eval(u32 key, u32 sigp, u32 argbuf) {
 #endif
       return 0.0;
     }
-    case 8667386:                                   /* join failed */
+    case 9099717:                                   /* join failed */
       fprintf(stderr, "[asm] JOIN FAILED statusCode=%d\n",
               n ? arg_int(&a[0]) : -1);
       return 0.0;
-    case 8666895:                                   /* teleport failed */
+    case 9099518:                                   /* teleport failed */
       fprintf(stderr, "[asm] TELEPORT FAILED statusCode=%d\n",
               n ? arg_int(&a[0]) : -1);
       return 0.0;
-    case 8679911:                                   /* crash report hook */
+    case 9111863:                                   /* crash report hook */
       fprintf(stderr, "[asm] CRASH type=\"%s\" msg=\"%s\"\n",
               n > 0 ? guest_str(a[0].v.p) : "",
               n > 1 ? guest_str(a[1].v.p) : "");
       return 0.0;
-    case 8667151:                                   /* onExperienceJoined */
+    case 9099832:                                   /* onExperienceJoined */
       fprintf(stderr, "[asm] EXPERIENCE JOINED\n");
       return 0.0;
-    case 8667221:                                   /* onExperienceLeft */
+    case 9099052:                                   /* onExperienceLeft */
       fprintf(stderr, "[asm] EXPERIENCE LEFT\n");
       return 0.0;
-    case 8666972:                                   /* loading screen removed */
+    case 9099595:                                   /* loading screen removed */
       fprintf(stderr, "[asm] loading screen removed\n");
       return 0.0;
-    case 8667459:
-    case 8667064:
-    case 8667287:                                   /* leave / native exit */
+    case 9099902:                                   /* leave */
+    case 9099404:                                   /* native exit */
+    case 9099461:                                   /* native exit */
       fprintf(stderr, "[asm] exit (%u)\n", key);
       return 0.0;
-    case 8686787:                                   /* CORS header warning */
+    case 9119097:                                   /* CORS header warning */
       fprintf(stderr, "[asm] cors: non-allowlisted header %s\n",
               n ? guest_str(a[0].v.p) : "");
       return 0.0;
+    case 9111537:                                   /* fullscreen toggle */
+      fprintf(stderr, "[asm] fullscreen toggle requested\n");
+      return 0.0;
 
     /* FMOD: the mixer lives in an AudioWorklet we do not have; the driver
-     * only needs a plausible sample rate and "no worklet". */
-    case 8683155:
-    case 8686439:
-    case 8680027: return 48000.0;
-    case 8680489:
-    case 8680778:
-    case 8681161: return 0.0;
-    case 8681223:
-    case 8681495:
-    case 8681910:
-    case 8682303:
-    case 8682589:
-    case 8682631:
-    case 8683356:
-    case 8683776:
-    case 8683994:
-    case 8684412:
-    case 8685416:
-    case 8685627:
-    case 8685650:
-    case 8685888:
-    case 8686089:
-    case 8686142:
-    case 8686417:
-    case 8686645: return 0.0;
+     * only needs a plausible sample rate and "no worklet".  The 1ef audio
+     * closures are the 9112xxx-9118xxx range; f807's 868xxxx keys are gone. */
+    case 9115514:
+    case 9117655:
+    case 9118217: return 48000.0;                   /* sample rate */
+    case 9111979: return 0.0;                       /* DSP size override */
+    case 9112441:
+    case 9112730:
+    case 9113734:
+    case 9113952:
+    case 9114224:
+    case 9114286:
+    case 9114701:
+    case 9115094:
+    case 9115715:
+    case 9115926:
+    case 9116344:
+    case 9116868:
+    case 9117251:
+    case 9117293:
+    case 9117579:
+    case 9117632:
+    case 9117856:
+    case 9117920:
+    case 9118195:
+    case 9118423: return 0.0;
 
-    /* webview / tab prompts and page-only settings: no observable effect. */
-    case 8668001:
-    case 8670980:
-    case 8671094:
-    case 8671524:
-    case 8673319:
-    case 8674510:
-    case 8678994:
-    case 8679585:
-    case 8686709:
-    case 8686884: return 0.0;
+    /* webview / tab prompts, WebGPU probes and page-only settings: no
+     * observable effect in the native host. */
+    case 9099953:
+    case 9102932:
+    case 9103046:
+    case 9103637:
+    case 9104828:
+    case 9106623:
+    case 9107053:
+    case 9118661:
+    case 9118718:
+    case 9118945:
+    case 9119019:
+    case 9119194: return 0.0;
 
     default:
       unknown(key, n);

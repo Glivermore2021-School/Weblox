@@ -10,6 +10,10 @@
 #include "embind.h"
 #include "fs.h"
 #include "vfs.h"
+#ifdef WEBLOX_USE_HTTP
+#include "http.h"
+#include <yyjson.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,14 +21,19 @@
 
 /* WebClientApp settings as the page fetches them, with the two keys the page
  * always overrides.  WC_RAKNET selects the variant that disables the native
- * transport, matching v2-wasmtime/src/main.rs::settings. */
+ * transport, matching v2-wasmtime/src/main.rs::settings.
+ *
+ * WasmPlayer.js maps ?renderer=webgpu|webgl to FFlagWasmPreferWebGPU.  The
+ * host's WebGPU surface is not complete (Dawn is unavailable), so pin the
+ * loader's WebGL value instead of letting a client default select a backend
+ * the host cannot serve. */
 #define WEBLOX_SETTINGS_MIN                                                   \
   "{\"applicationSettings\":{\"BaseUrl\":\"https://www.roblox.com/\","        \
-  "\"FIntWasmMemoryPages\":\"32768\"},"                                       \
+  "\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\"False\"},"  \
   "\"RobloxLocaleId\":\"en-us\",\"GameLocaleId\":\"en-us\"}"
 #define WEBLOX_SETTINGS_MIN_RAK                                               \
   "{\"applicationSettings\":{\"BaseUrl\":\"https://www.roblox.com/\","        \
-  "\"FIntWasmMemoryPages\":\"32768\",\"FFlagUseRbxTransportClient3\":"         \
+  "\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\"False\",\"FFlagUseRbxTransportClient3\":"         \
   "\"False\",\"FFlagUseRbxTransportServer\":\"False\"},"                      \
   "\"RobloxLocaleId\":\"en-us\",\"GameLocaleId\":\"en-us\"}"
 
@@ -42,7 +51,9 @@ static const char* settings_json(char** owned) {
   while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
   if (*p == '{') return value;
 
-  enum { CAP = 1024 * 1024 };
+  /* The live WebClientApp response was 1,432,291 B on 2026-12-02; a 1 MiB
+   * cap truncated it and silently fell back to the minimal blob. */
+  enum { CAP = 4 * 1024 * 1024 };
   char* buf = (char*)malloc(CAP);
   if (!buf) return default_settings();
   long n = weblox_fs_read_file(value, buf, CAP - 1);
@@ -55,6 +66,113 @@ static const char* settings_json(char** owned) {
   *owned = buf;
   return buf;
 }
+
+#ifdef WEBLOX_USE_HTTP
+// A JSON string literal, quotes included.  yyjson does the escaping so a
+// joinScript's own quotes and backslashes survive the settings round trip.
+static char* json_string(const char* s) {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(NULL);
+  if (!doc) return NULL;
+  yyjson_mut_val* v = yyjson_mut_strcpy(doc, s ? s : "");
+  if (!v) {
+    yyjson_mut_doc_free(doc);
+    return NULL;
+  }
+  size_t n = 0;
+  char* out = yyjson_mut_val_write(v, 0, &n);
+  yyjson_mut_doc_free(doc);
+  return out;
+}
+
+/* GameLaunch writes these into __wasmDevSettings before WasmPlayer is created:
+ *   JoinScript         = JSON.stringify(joinScript)
+ *   JoinTicket         = joinTicket
+ *   JobId              = jobId
+ *   AuthenticationTicket = authenticationTicket (empty in the measured
+ *                          gamejoin replies; the key is still present)
+ * The response wrapper is not written: the engine reads JoinScript as the
+ * joinScript object itself and ignores the other top-level fields. */
+static char* inject_join(const char* settings, const char* script,
+                         const char* ticket, const char* job) {
+  char* s = json_string(script);
+  char* t = json_string(ticket);
+  char* j = json_string(job);
+  if (!s || !t || !j) {
+    free(s);
+    free(t);
+    free(j);
+    return NULL;
+  }
+  const char* root = strchr(settings, '{');
+  if (!root) {
+    free(s);
+    free(t);
+    free(j);
+    return NULL;
+  }
+  const size_t root_off = (size_t)(root - settings) + 1;
+  size_t app_off = 0;
+  const char* app = strstr(settings, "\"applicationSettings\"");
+  if (app) {
+    const char* colon = strchr(app, ':');
+    const char* brace = colon ? strchr(colon, '{') : NULL;
+    if (brace) app_off = (size_t)(brace - settings) + 1;
+  }
+
+  const size_t add = strlen(s) + strlen(t) + strlen(j) + 96;
+  const size_t cap = strlen(settings) + 2 * add + 1;
+  char* out = (char*)malloc(cap);
+  if (!out) {
+    free(s);
+    free(t);
+    free(j);
+    return NULL;
+  }
+  size_t w = 0;
+#define APPEND(P, N)                                                            \
+  do {                                                                          \
+    memcpy(out + w, (P), (N));                                                  \
+    w += (N);                                                                   \
+  } while (0)
+  APPEND(settings, root_off);
+  int wrote = snprintf(out + w, cap - w,
+                       "\"JoinScript\":%s,\"JoinTicket\":%s,\"JobId\":%s,"
+                       "\"AuthenticationTicket\":\"\",",
+                       s, t, j);
+  if (wrote < 0 || (size_t)wrote >= cap - w) {
+    free(out);
+    free(s);
+    free(t);
+    free(j);
+    return NULL;
+  }
+  w += (size_t)wrote;
+  if (app_off > root_off) {
+    APPEND(settings + root_off, app_off - root_off);
+    wrote = snprintf(out + w, cap - w,
+                     "\"JoinScript\":%s,\"JoinTicket\":%s,\"JobId\":%s,"
+                     "\"AuthenticationTicket\":\"\",",
+                     s, t, j);
+    if (wrote < 0 || (size_t)wrote >= cap - w) {
+      free(out);
+      free(s);
+      free(t);
+      free(j);
+      return NULL;
+    }
+    w += (size_t)wrote;
+    APPEND(settings + app_off, strlen(settings) - app_off);
+  } else {
+    APPEND(settings + root_off, strlen(settings) - root_off);
+  }
+  out[w] = 0;
+#undef APPEND
+  free(s);
+  free(t);
+  free(j);
+  return out;
+}
+#endif
 
 static int64_t place_id(void) {
   const char* e = getenv("WC_PLACE");
@@ -87,6 +205,33 @@ int weblox_prepare(w2c_WebClient* inst) {
   int failures = 0;
   const char* no_bind = getenv("WC_NOBIND");
 
+  // The engine's 1ef build expects the page's GameLaunch pre-join.  Do it
+  // before set_preloaded_flags so the first join sees the settings.
+  char* injected = NULL;
+#ifdef WEBLOX_USE_HTTP
+  const char* cookie_file = getenv("WC_COOKIE_FILE");
+  const char* cookie_inline = getenv("WC_COOKIE");
+  if ((cookie_file && *cookie_file) || (cookie_inline && *cookie_inline)) {
+    char* join_script = NULL;
+    char* join_ticket = NULL;
+    char* job_id = NULL;
+    if (weblox_http_prefetch_join(place, &join_script, &join_ticket, &job_id) ==
+        0) {
+      injected = inject_join(settings, join_script, join_ticket, job_id);
+      if (injected) {
+        fprintf(stderr,
+                "[prep] gamejoin injected: JoinScript=%zu B JobId=%s "
+                "JoinTicket=%zu B\n",
+                strlen(join_script), job_id, strlen(join_ticket));
+        settings = injected;
+      }
+    }
+    free(join_script);
+    free(join_ticket);
+    free(job_id);
+  }
+#endif
+
   if (!no_bind || !*no_bind) {
     failures += !call(inst, "set_pretend_platform", weblox_arg_string("desktop"));
     failures += !call(inst, "set_roblox_base_url",
@@ -111,6 +256,7 @@ int weblox_prepare(w2c_WebClient* inst) {
   fprintf(stderr, "[prep] place=%lld settings_bytes=%u bindings=%d failures=%d\n",
           (long long)place, (unsigned)strlen(settings), weblox_embind_count(),
           failures);
+  free(injected);
   free(owned_settings);
   return failures ? -1 : 0;
 }

@@ -25,6 +25,10 @@ void weblox_window_present(void);
 // Current drawable size, in pixels.
 void weblox_window_size(int* width, int* height);
 
+// Native SDL_Window pointer, or NULL in headless builds.  Used by the text
+// input layer to start/stop SDL text events; callers must not free it.
+void* weblox_window_handle(void);
+
 // True after the user requested a quit.
 bool weblox_window_should_close(void);
 

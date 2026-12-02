@@ -1,5 +1,9 @@
 # Prior art: is there a native C-ABI wasm compiler?
 
+> **Build scope.** Measurements below name their build. `1ef` is the current
+> pin; `f807` is the retired bundle. A client update can change the import set,
+> generated sizes and compile times, so re-check before reusing a number.
+
 The question was whether something already exists that turns the Roblox
 WebClient wasm into native code with a **direct C ABI**, no VMContext and no
 embedded runtime, and supports the features this module uses (exception

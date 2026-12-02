@@ -28,8 +28,11 @@ if the committed file differs, so a stale asset size fails the change that made
 it stale instead of surfacing at boot. Every leg consumes the same prebuilt
 static archive; no leg compiles the engine.
 Source mode (`-DWEBLOX_ENGINE_MODE=source`) remains the validation path for
-generated-C changes and compiles at `WEBLOX_ENGINE_OPT=O0` (default); shipped
-bundles are built at O3 by `build-engine.yml`. A passing test prints
+generated-C changes; `WEBLOX_ENGINE_OPT=auto` (the default) gives it O0.
+`prebuilt` uses the same option to select `engine-<platform>-static-o0` or
+`-static-o3` (auto picks O3), so the 0.749 debug host links the published O0
+archive instead of recompiling 2.3 GB of C. Shipped bundles are built at O3 by
+`build-engine.yml`. A passing test prints
 `SMOKE_OK`. No leg sets `continue-on-error`: a green run means Linux and
 Windows passed.
 

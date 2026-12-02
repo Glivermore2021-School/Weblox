@@ -3,6 +3,10 @@
 The engine is the official Roblox WebClient compiled from WebAssembly to C by
 `wasm2c`, then to a native library. The host links it and never edits it.
 
+> **Build scope.** Numbers in this file name the build they came from (`1ef` is
+> the current pin; `f807` is retired). A client update changes imports, sizes,
+> timings and sometimes the opt-level floor; re-measure, do not scale.
+
 Everything here is addressed by **`version-<clientVersionUpload>-RobloxWebClient`**
 — the exact upstream client build. A library and the wasm it came from can
 therefore never drift apart.
@@ -29,13 +33,37 @@ Verified for the current pin:
 | wasm size | 102,268,042 bytes |
 | wasm SHA-256 | `be370a4446dcfce62635f7e6d271526b15e2099507fb7250b2d3360eacd4a61f` |
 
+**Live build on 2026-12-02, adopted for the O0 test track:**
+`version-aef21dbbee1e453e` (`0.749.0.7491426`) serves `WebClient.wasm` at
+**104,059,139 B**, SHA-256
+`89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2`, and
+`WebClient.js` at **171,077 B**, SHA-256
+`c09b2ddb0466f5945c9ef6fac72637443b79a0629c43d53ceb12d334166c3462`. The C is
+regenerated and pinned: `WC.h` 290,078 B / `5f58ea91…`, 349 imports (7 new),
+32 TUs / 2,409,937,745 B, and `generated-c.tar.zst` `683533f2…`. All three
+platforms have published O0 static archives (run `46934440397`), each carrying
+the same `WC.h`; they are pinned in `deps/pins.env`. The import audit leaves
+**5 stubs**, all new in 0.749: `rbx_opfs_category_list`,
+`rbx_opfs_delete_old_cache`, `clear_crash_attribute`,
+`emscripten_get_visibility_status` and
+`emscripten_set_visibilitychange_callback_on_thread`. The two WebTransport
+probe imports are implemented. The 0.749 O3 archives do
+not exist yet, so `prebuilt` O3 still selects the 1ef set and must not be paired
+with this header. The build lever to take for the O3 run is `opt=O3,
+wc0_opt=O0`: **2.23x** on linux-x64 (1 h 38 m -> 44 m) and **2.92x** on
+windows-x64 (1 h 27 m -> 30 m), for ~4 us/turn (+5.6%) on the fixed-turn
+harness — see
+[An opt-level escape](#an-opt-level-escape-for-the-one-giant-function).
+
 Two traps, both verified:
 
 - **`WindowsPlayer` is the wrong endpoint.** Same client version, different
   upload hash (`version-2c6fd5e09aaf4cfa`), and both `WebClient.wasm` and
   `InExperience.rbxm` return **403** on it.
-- **`play.roblox.com` HTML contains no version.** It is resolved at runtime by
-  the page's own loader. Do not scrape it.
+- **`play.roblox.com` HTML contains no version.** The public-beta
+  `/games/start?placeId=1818` page is a 4,623 B Next.js shell whose
+  `__NEXT_DATA__` has empty `pageProps`; the join runs in its client chunks. It
+  is resolved at runtime by the page's own loader. Do not scrape it.
 
 ## Release assets
 
@@ -43,9 +71,14 @@ One Release per client version, tagged exactly `WASM_VERSION`:
 
 | Asset | What |
 | --- | --- |
-| `engine-<platform>-static-<opt>.tar.zst` | **the supported shape**: `.a`/`.lib` + `WC.h` |
+| `engine-<platform>-static-<opt>.tar.zst` | **the supported shape**: `.a`/`.lib` + `include/WC.h` |
 | `generated-c.tar.zst` | `WC*.c`, `WC.h`, `WC-impl.h` — source mode and rebuilds |
-| `WC.h` | the header alone |
+| `WC.h` | optional standalone header; present on `1ef`, absent on the 0.749 Release |
+
+Prebuilt verifies the archive's `include/WC.h` against `WC_H_SHA256` before
+compiling, so a mismatched engine/header pair fails at configure time instead
+of reaching a stub at run time. Source mode verifies the `WC.h` inside
+`generated-c.tar.zst` the same way.
 
 The opt level is part of the asset name. Without it, a rebuild at a different
 `opt` silently replaces an asset whose SHA-256 is pinned in `deps/pins.env`,
@@ -388,18 +421,18 @@ archives (swap `build/engine/lib/libwebloxengine.a` and relink) so only the
 generated C differs. `weblox_fetch_asset` stamps by hash and will not restore a
 swapped archive, so keep that in a measurement-only build directory.
 
-**The published `-o0` archives are not the pinned module, so they cannot be one
-half of an A/B.** Their `include/WC.h` is 233,354 B / 4,366 lines, SHA-256
-`112c40e4…`, with **0** GPU names, the 13-argument `rbx_wasm_rna_connect_js`,
-no `js_web_client_ms_since_navigation` and 3,032 data-segment flags: the retired
-`f807` surface. The pinned header is 288,369 B / 5,384 lines, `d44188d6…`, 240
-GPU names, 14 arguments, 3,689 flags. The `-o0` assets were uploaded
-2026-11-30 02:04-02:12Z, before the `1ef` generated C (04:56Z) and the `1ef` O3
-archives (06:23-09:16Z). `deps/pins.env` does not pin them and must not: an
-`-o0`-against-`-o3` timing on those files would compare two different modules.
+**The 1ef `-o0` archives are not the pinned module; the 0.749 O0 set is.** The
+1ef `-o0` assets carry `include/WC.h` 233,354 B / 4,366 lines / `112c40e4…`,
+with **0** GPU names, the 13-argument `rbx_wasm_rna_connect_js`, no
+`js_web_client_ms_since_navigation` and 3,032 data-segment flags: the retired
+`f807` surface. The 1ef pinned header is 288,369 B / 5,384 lines / `d44188d6…`,
+240 GPU names, 14 arguments, 3,689 flags. The 0.749 O0 archives (run
+`46934440397`) carry `include/WC.h` 290,078 B / `5f58ea91…`, which is exactly
+the 0.749 pin, so they are a valid half of an A/B on that generation.
 
-The correct A/B today is Linux-only: `prebuilt` (pinned O3) against
-`source -DWEBLOX_ENGINE_OPT=O0`, which compiles the same pinned generated C.
+A 0.749 A/B still needs a 0.749 O3 archive. Until it exists the fair comparison
+is two prebuilt-O0/source-O0 host objects on the same machine, or the 1ef
+prebuilt-O3 against `source -DWEBLOX_ENGINE_OPT=O0` with the 1ef pins.
 
 ```
 cmake -S . -B build-o3 -DCMAKE_BUILD_TYPE=Release
@@ -413,9 +446,10 @@ WEBLOX_RUN_TURNS=600 WEBLOX_WARMUP_TURNS=60 ./build-o0/weblox
 ```
 
 O0 source compilation of the whole bundle measured 17 m 05 s on a 4-vCPU
-runner. For a per-platform O0 archive, publish one from the pinned bundle
-(`build-engine`, `opt=O0`, `force=true`), pin its three hashes, and only then
-compare archives.
+runner. The 0.749 per-platform O0 archives are now published and pinned
+(`build-engine` `46934440397`); select one with `prebuilt` and
+`-DWEBLOX_ENGINE_OPT=O0`. Compare archives only after the same client
+generation has both levels, and check that both carry the same `WC_H_SHA256`.
 
 To measure a demoted `WC_0.c` on the real runners without publishing anything,
 dispatch `build-engine` with `publish=false`, `opt=O3` and `wc0_opt=<level>`.
@@ -425,6 +459,54 @@ per-TU timings artifact is `timings-<platform>-wc0<level>`;
 `platforms=linux-x64,windows-x64` skips the macOS leg, whose compile is the
 long pole. A skipped leg uploads no timings artifact, so it cannot be mistaken
 for a measurement.
+
+## Test builds at O0, production at O3
+
+The policy is explicit: **O0 while debugging, O3 for release.** Both use the
+same pinned generated C; only the opt level and the link shape differ.
+
+Test/debug build (engine `libwc_generated.a` at O0, host `libwebloxhost.a` at
+Release/O3, executable `weblox`):
+
+```sh
+cmake -S . -B build-o0 -DCMAKE_BUILD_TYPE=Release \
+  -DWEBLOX_ENGINE_MODE=source -DWEBLOX_ENGINE_OPT=O0
+cmake --build build-o0 -j2
+```
+
+Production build (default `prebuilt`, auto-selected O3): downloads the pinned
+`engine-<platform>-static-o3.tar.zst`, links it whole-archive, and never
+recompiles generated C:
+
+```sh
+cmake -S . -B build-o3 -DCMAKE_BUILD_TYPE=Release
+cmake --build build-o3 -j
+```
+
+Debug build against the published O0 archive (no generated-C compile):
+
+```sh
+cmake -S . -B build-prebuilt-o0 -DCMAKE_BUILD_TYPE=Release \
+  -DWEBLOX_ENGINE_MODE=prebuilt -DWEBLOX_ENGINE_OPT=O0
+cmake --build build-prebuilt-o0 -j
+```
+
+The 0.749 O3 archives do not exist yet, so this debug build is the current
+0.749 test path; a bare prebuilt configure on this branch still selects 1ef O3
+and fails the `WC.h` check against the 0.749 pin.
+
+Do not ship a `source` build: the O0 development executable was **962 MB**
+because unoptimised generated C plus whole-archive is ~1.1 GB of object code;
+the pinned O3 executable is **296,473,616 B**. The O0 whole-bundle compile
+measured **17 m 05 s** on a 4-vCPU Linux runner. On this 8-core dev box the
+measured peak for `WC_0.c` alone is **4.28 GB**, and total RAM is 7.6 GB, so
+cap `-j` (2 is safe here) rather than starting eight clangs.
+
+The test track is now 0.749: use the 0.749 O0 archive, or source mode on the
+0.749 generated C. Do not pair a 0.749 host with the 1ef O3 archive or the 1ef
+generated C: imports bind by name, and a missing name is a stub, not a compile
+error. `prebuilt` rejects the pair at configure time by checking the archive's
+`include/WC.h` against `WC_H_SHA256`.
 
 ## Linking on macOS
 

@@ -11,6 +11,10 @@ They are separate on purpose. The engine version is not yours to choose; the
 host version is. A host release records the exact engine version it was built
 and tested against in its `meta.json`, so the pairing is never ambiguous.
 
+> **Build scope.** `1ef` appears here as the current example only. The engine
+> stream moves with every client update; a host package names whichever engine
+> it was built against, and its counts are not reusable across pins.
+
 ## Artifacts, per platform
 
 ```

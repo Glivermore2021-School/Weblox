@@ -1,9 +1,10 @@
 // Dawn-backed WebGPU facade.
 //
 // WEBLOX_HAVE_DAWN is defined by cmake/Dependencies.cmake only when a real
-// webgpu_dawn library is linked.  The pinned WC.h has no wgpu* imports, so the
-// generic webgpu_dispatch() API is kept for future generated imports: known
-// names are forwarded to the Dawn C API, unknown names log once and return 0.
+// webgpu_dawn library is linked.  The pinned 1ef WC.h does declare the wgpu*
+// imports (59 of them are still generated stubs), but no generated import is
+// wired to this dispatch API yet: known names are forwarded to the Dawn C API,
+// unknown names log once and return 0.
 // Without the define every call is inert (the original no-op logging path).
 #include "host.h"
 #include "webgpu.h"
@@ -203,7 +204,7 @@ void* webgpu_surface_handle(void) { return g_surface; }
     return 0;                                                                    \
   }
 
-u32 webgpu_dispatch(const char* name, const u32* args, u32 argc) {
+u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   if (!name || !*name) return 0;
 #if defined(WEBLOX_HAVE_DAWN)
   const char* n = name;
@@ -240,7 +241,7 @@ u32 webgpu_dispatch(const char* name, const u32* args, u32 argc) {
   GPU_VOID1("QueueRelease", wgpuQueueRelease, WGPUQueue)
   if (!strcmp(n, "QueueSubmit")) {
     if (!g_device || argc < 4) { gpu_log_once("QueueSubmit (bad args)"); return 0; }
-    wgpuQueueSubmit((WGPUQueue)(uintptr_t)args[1], args[2],
+    wgpuQueueSubmit((WGPUQueue)(uintptr_t)args[1], (u32)args[2],
                     (const WGPUCommandBuffer* const*)(uintptr_t)args[3]);
     return 0;
   }

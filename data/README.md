@@ -8,7 +8,10 @@ starts. The list is generated from the client's own index, not hand-written.
 | `WebClient.fsindex.txt` | verbatim `WebClient.fsindex.txt` from the pinned deployment |
 | `meta.json` | `[{"path","size"}]`, generated from the file above |
 
-Measured for `version-1ef59424f70d4932-RobloxWebClient`:
+**Build scope.** The figures below are for
+`version-1ef59424f70d4932-RobloxWebClient`. A client update replaces the index,
+so regenerate both files and expect different counts and sizes. Measured on
+that build:
 
 ```
 https://setup.rbxcdn.com/webclient/version-1ef59424f70d4932-RobloxWebClient/WebClient.fsindex.txt

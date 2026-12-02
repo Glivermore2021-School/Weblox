@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ===========================================================================
  * Guest struct layout.  Every emscripten_fetch_t / attribute offset used by
@@ -433,10 +434,21 @@ static char* patch_join(const char* body, size_t len, size_t* outlen) {
     yyjson_doc_free(doc);
     return NULL;
   }
+  /* A server-allocated gameFqdn is a bare qdmux hostname, not a URL.  Keep
+   * ANY non-empty value; only derive one when the field is absent/empty. */
   const char* existing = yyjson_get_str(yyjson_obj_get(join, "gameFqdn"));
-  if (existing && !strncmp(existing, "http", 4)) {
+  if (existing && *existing) {
+    /* Nothing to patch, but the caller needs the document back: it frees the
+     * raw reply and treats NULL as "no usable gameFqdn". */
+    char* copy = (char*)malloc(len + 1);
+    if (copy) {
+      memcpy(copy, body, len);
+      copy[len] = '\0';
+      *outlen = len;
+      snprintf(g_last_fqdn, sizeof g_last_fqdn, "%s", existing);
+    }
     yyjson_doc_free(doc);
-    return NULL;
+    return copy;
   }
   char fqdn[sizeof g_last_fqdn];
   if (!derive_fqdn(join, fqdn, sizeof fqdn)) {
@@ -462,6 +474,191 @@ static char* patch_join(const char* body, size_t len, size_t* outlen) {
   snprintf(g_last_fqdn, sizeof g_last_fqdn, "%s", fqdn);
   *outlen = written;
   return out;
+}
+
+// --------------------------------------------------------- gamejoin pre-join --
+// The 1ef engine no longer issues gamejoin itself: the page's GameLaunch bundle
+// does, then hands joinScript/joinTicket/jobId to WasmPlayer, which puts them
+// into __wasmDevSettings.  The host does the same request natively here.
+typedef struct {
+  char* data;
+  size_t len;
+  size_t cap;
+  int overflow;
+} join_buf_t;
+
+static size_t join_write(char* ptr, size_t size, size_t nmemb, void* userdata) {
+  join_buf_t* b = (join_buf_t*)userdata;
+  const size_t n = size * nmemb;
+  if (n > b->cap || b->len > b->cap - n - 1) {
+    b->overflow = 1;
+    return 0;
+  }
+  memcpy(b->data + b->len, ptr, n);
+  b->len += n;
+  b->data[b->len] = 0;
+  return n;
+}
+
+// Two independent UUIDv4s per attempt.  The join server keys the session by
+// these, so a retry must not reuse them.
+static void uuid4(char out[37]) {
+  static unsigned seeded;
+  if (!seeded) {
+    seeded = (unsigned)time(NULL);
+    srand(seeded);
+  }
+  unsigned char b[16];
+  for (int i = 0; i < 16; i += 4) {
+    unsigned r = (unsigned)rand();
+    b[i] = (unsigned char)r;
+    b[i + 1] = (unsigned char)(r >> 8);
+    b[i + 2] = (unsigned char)(r >> 16);
+    b[i + 3] = (unsigned char)(r >> 24);
+  }
+  b[6] = (unsigned char)((b[6] & 0x0f) | 0x40);
+  b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+  snprintf(out, 37,
+           "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+           "%02x%02x%02x%02x%02x%02x",
+           b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10],
+           b[11], b[12], b[13], b[14], b[15]);
+}
+
+int weblox_http_prefetch_join(int64_t place, char** join_script,
+                              char** join_ticket, char** job_id) {
+  if (join_script) *join_script = NULL;
+  if (join_ticket) *join_ticket = NULL;
+  if (job_id) *job_id = NULL;
+  const char* cookie = cookie_value();
+  if (!cookie || !*cookie) {
+    fprintf(stderr, "[http] gamejoin skipped: no WC_COOKIE_FILE\n");
+    return -1;
+  }
+
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    char id1[37], id2[37];
+    uuid4(id1);
+    uuid4(id2);
+    char body[512];
+    int body_len = snprintf(
+        body, sizeof body,
+        "{\"placeId\":%lld,\"isTeleport\":false,"
+        "\"gameJoinAttemptId\":\"%s\",\"browserTrackerId\":\"\","
+        "\"playSessionId\":\"%s\",\"joinAttemptOrigin\":\"PlayButton\"}",
+        (long long)place, id1, id2);
+    if (body_len <= 0 || (size_t)body_len >= sizeof body) return -1;
+
+    CURL* curl = curl_easy_init();
+    if (!curl) return -1;
+    struct curl_slist* list = NULL;
+    size_t cn = strlen(cookie) + 40;
+    char* cookie_hdr = (char*)malloc(cn);
+    if (cookie_hdr) {
+      if (!strncmp(cookie, ".ROBLOSECURITY=", 15))
+        snprintf(cookie_hdr, cn, "Cookie: %s", cookie);
+      else
+        snprintf(cookie_hdr, cn, "Cookie: .ROBLOSECURITY=%s", cookie);
+      list = curl_slist_append(list, cookie_hdr);
+      free(cookie_hdr);
+    }
+    list = curl_slist_append(list, "Content-Type: application/json");
+    list = curl_slist_append(list, "Accept: application/json");
+    /* Web Play beta route allocation needs BOTH a browser UA and
+     * `rbx-user-agent: Roblox/Web`.  With Roblox/WinInet the reply is status 2
+     * but gameFqdn stays null; with Roblox/Darwin it is also null. */
+    list = curl_slist_append(
+        list, "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 "
+              "Safari/537.36");
+    list = curl_slist_append(list, "rbx-user-agent: Roblox/Web");
+    list = curl_slist_append(list, "Origin: https://play.roblox.com");
+    list = curl_slist_append(list, "Referer: https://play.roblox.com/");
+
+    join_buf_t reply;
+    reply.cap = 1u << 20;
+    reply.len = 0;
+    reply.overflow = 0;
+    reply.data = (char*)malloc(reply.cap);
+    if (!reply.data) {
+      curl_slist_free_all(list);
+      curl_easy_cleanup(curl);
+      return -1;
+    }
+    reply.data[0] = 0;
+
+    curl_easy_setopt(curl, CURLOPT_URL,
+                     "https://gamejoin.roblox.com/v1/join-game");
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body_len);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, join_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &reply);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    curl_slist_free_all(list);
+    if (rc != CURLE_OK || reply.overflow || !reply.data) {
+      fprintf(stderr, "[http] gamejoin attempt %d failed (%d)\n", attempt + 1,
+              (int)rc);
+      free(reply.data);
+      continue;
+    }
+
+    size_t patched_len = 0;
+    char* patched = patch_join(reply.data, reply.len, &patched_len);
+    free(reply.data);
+    if (!patched) {
+      fprintf(stderr,
+              "[http] gamejoin attempt %d: reply has no usable gameFqdn\n",
+              attempt + 1);
+      continue;
+    }
+
+    yyjson_doc* doc = yyjson_read(patched, patched_len, 0);
+    free(patched);
+    if (!doc) {
+      fprintf(stderr, "[http] gamejoin attempt %d: patched reply is not JSON\n",
+              attempt + 1);
+      continue;
+    }
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    const int status = (int)yyjson_get_int(yyjson_obj_get(root, "status"));
+    yyjson_val* js = yyjson_obj_get(root, "joinScript");
+    const char* jt = yyjson_get_str(yyjson_obj_get(root, "joinTicket"));
+    const char* job = yyjson_get_str(yyjson_obj_get(root, "jobId"));
+    if (status == 2 && yyjson_is_obj(js)) {
+      size_t js_len = 0;
+      char* out_js = yyjson_val_write(js, 0, &js_len);
+      char* out_jt = dup_str(jt ? jt : "");
+      char* out_job = dup_str(job ? job : "");
+      if (out_js && out_jt && out_job) {
+        if (join_script) *join_script = out_js;
+        if (join_ticket) *join_ticket = out_jt;
+        if (job_id) *job_id = out_job;
+        fprintf(stderr,
+                "[http] gamejoin status=2 http=%ld joinScript=%zu jobId=%d "
+                "joinTicket=%d fqdn=%s\n",
+                code, js_len, job && *job, jt && *jt, g_last_fqdn);
+        yyjson_doc_free(doc);
+        return 0;
+      }
+      free(out_js);
+      free(out_jt);
+      free(out_job);
+    }
+    fprintf(stderr, "[http] gamejoin status=%d http=%ld (attempt %d)\n", status,
+            code, attempt + 1);
+    yyjson_doc_free(doc);
+  }
+  return -1;
 }
 
 // ------------------------------------------------------------ shared GET ---
@@ -569,8 +766,10 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
     }
   }
   if (is_join) {
-    // Native identity is required or gamejoin returns "Playtesters Only".
-    ADD_OWNED("rbx-user-agent: Roblox/Darwin");
+    // Web Play beta: `Roblox/Web` is the only identity that gets a real
+    // gameFqdn for a public place.  `Roblox/Darwin` still returns status 2 but
+    // a null gameFqdn; no rbx-user-agent at all returns status 12.
+    ADD_OWNED("rbx-user-agent: Roblox/Web");
     ADD_OWNED("Origin: https://play.roblox.com");
     ADD_OWNED("Referer: https://play.roblox.com/");
   }

@@ -22,11 +22,18 @@ set(WEBLOX_RELEASE_BASE
 
 set(WEBLOX_ENGINE_MODE "prebuilt" CACHE STRING "prebuilt shared library or generated C source")
 set_property(CACHE WEBLOX_ENGINE_MODE PROPERTY STRINGS prebuilt source)
-# A source-mode build is only a validation gate; O0 keeps it fast.  Shipped
-# bundles are built at O3 by build-engine.yml and are selected by name below,
-# not with this variable.
-set(WEBLOX_ENGINE_OPT "O0" CACHE STRING "optimization for locally compiled generated C")
-set_property(CACHE WEBLOX_ENGINE_OPT PROPERTY STRINGS O0 O1 O2 O3)
+# Selects both the generated-C opt level in source mode and the static engine
+# archive in prebuilt mode.  `auto` keeps the old defaults: O0 for source (the
+# validation gate), O3 for prebuilt (the shipped archive).
+set(WEBLOX_ENGINE_OPT "auto" CACHE STRING "engine opt level: auto, O0, O1, O2 or O3")
+set_property(CACHE WEBLOX_ENGINE_OPT PROPERTY STRINGS auto O0 O1 O2 O3)
+if(WEBLOX_ENGINE_OPT STREQUAL "auto")
+  if(WEBLOX_ENGINE_MODE STREQUAL "source")
+    set(WEBLOX_ENGINE_OPT O0)
+  else()
+    set(WEBLOX_ENGINE_OPT O3)
+  endif()
+endif()
 set(WEBLOX_STACK_DEPTH "4096" CACHE STRING "WABT wasm call-stack depth limit")
 
 # Static is the supported shape: one artifact per platform, no export table and
@@ -35,12 +42,9 @@ set(WEBLOX_STACK_DEPTH "4096" CACHE STRING "WABT wasm call-stack depth limit")
 set(WEBLOX_ENGINE_LINKAGE "static" CACHE STRING "static archive or shared library")
 set_property(CACHE WEBLOX_ENGINE_LINKAGE PROPERTY STRINGS static shared)
 
-# The archive is pinned per opt level by name (`...-static-o3`).  Only O3 is
-# pinned: the published `-o0` set carries a different WC.h (112c40e4… against
-# the pinned d44188d6…), so it is a different generation and cannot be used for
-# an engine-vs-engine comparison.  A/B timing therefore runs as prebuilt O3
-# against `-DWEBLOX_ENGINE_MODE=source -DWEBLOX_ENGINE_OPT=O0`, which compiles
-# the same pinned generated C.  See docs/ENGINE.md, "Comparing engine builds".
+# The archive is pinned per opt level by name (`...-static-o3`, `...-static-o0`).
+# Prebuilt static accepts only the levels that exist as pinned assets; source
+# can compile any level.  See docs/ENGINE.md, "Comparing engine builds".
 # Package identity.  One name per platform, shared by the install tree, the
 # pkg-config file and meta.json; the engine assets use the same three names.
 if(WIN32)
@@ -53,17 +57,28 @@ endif()
 
 if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   if(WIN32)
-    set(BUNDLE engine-windows-x64-static-o3.tar.zst)
-    set(BUNDLE_SHA ${PIN_ENGINE_WINDOWS_STATIC_SHA256})
     set(ENGINE_ARCHIVE lib/webloxengine.lib)
+    set(ENGINE_O0_SHA ${PIN_ENGINE_WINDOWS_STATIC_O0_SHA256})
+    set(ENGINE_O3_SHA ${PIN_ENGINE_WINDOWS_STATIC_SHA256})
   elseif(APPLE)
-    set(BUNDLE engine-macos-arm64-static-o3.tar.zst)
-    set(BUNDLE_SHA ${PIN_ENGINE_MACOS_STATIC_SHA256})
     set(ENGINE_ARCHIVE lib/libwebloxengine.a)
+    set(ENGINE_O0_SHA ${PIN_ENGINE_MACOS_STATIC_O0_SHA256})
+    set(ENGINE_O3_SHA ${PIN_ENGINE_MACOS_STATIC_SHA256})
   else()
-    set(BUNDLE engine-linux-x64-static-o3.tar.zst)
-    set(BUNDLE_SHA ${PIN_ENGINE_LINUX_STATIC_SHA256})
     set(ENGINE_ARCHIVE lib/libwebloxengine.a)
+    set(ENGINE_O0_SHA ${PIN_ENGINE_LINUX_STATIC_O0_SHA256})
+    set(ENGINE_O3_SHA ${PIN_ENGINE_LINUX_STATIC_SHA256})
+  endif()
+  string(TOLOWER "${WEBLOX_ENGINE_OPT}" ENGINE_OPT_TAG)
+  if(NOT ENGINE_OPT_TAG MATCHES "^(o0|o3)$")
+    message(FATAL_ERROR
+      "prebuilt static assets exist only at O0 and O3 (got ${WEBLOX_ENGINE_OPT})")
+  endif()
+  set(BUNDLE engine-${WEBLOX_PLATFORM}-static-${ENGINE_OPT_TAG}.tar.zst)
+  if(ENGINE_OPT_TAG STREQUAL "o0")
+    set(BUNDLE_SHA ${ENGINE_O0_SHA})
+  else()
+    set(BUNDLE_SHA ${ENGINE_O3_SHA})
   endif()
 elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "shared")
   if(WIN32)
@@ -204,7 +219,21 @@ file(MAKE_DIRECTORY "${ENGINE_SRC}")
 
 if(WEBLOX_ENGINE_MODE STREQUAL "prebuilt")
   weblox_fetch_asset("${BUNDLE}" "${BUNDLE_SHA}" "${ENGINE_SRC}")
-  weblox_fetch_asset(WC.h "${PIN_WC_H_SHA256}" "${ENGINE_SRC}")
+  # The archive carries the header it was built against.  Verify it against
+  # WC_H_SHA256 before use, so an archive from another client generation can
+  # never be paired with this pins file.  The separate WC.h asset is a fallback
+  # for older bundles; the 0.749 Release does not publish one.
+  if(EXISTS "${ENGINE_SRC}/include/WC.h")
+    file(SHA256 "${ENGINE_SRC}/include/WC.h" ARCHIVE_WC_H_SHA)
+    if(NOT "${ARCHIVE_WC_H_SHA}" STREQUAL "${PIN_WC_H_SHA256}")
+      message(FATAL_ERROR
+        "${BUNDLE} includes WC.h ${ARCHIVE_WC_H_SHA}, expected ${PIN_WC_H_SHA256}")
+    endif()
+    configure_file("${ENGINE_SRC}/include/WC.h" "${ENGINE_SRC}/WC.h" COPYONLY)
+  endif()
+  if(NOT EXISTS "${ENGINE_SRC}/WC.h")
+    weblox_fetch_asset(WC.h "${PIN_WC_H_SHA256}" "${ENGINE_SRC}")
+  endif()
   if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     set(ENGINE_ARTIFACT "${ENGINE_ARCHIVE}")
   else()
@@ -330,10 +359,12 @@ find_package(Threads REQUIRED)
 set(WEBLOX_HOST_SOURCES
   "${STUBS}"
   "${YYJSON_SOURCE}"
-  src/mem.c src/imports.c src/asm_const.c
+  src/mem.c src/imports.c src/asm_const.c src/time_js.c src/misc_imports.c
+  src/text_input.c src/websocket.c
   src/embind.c src/host_info.c src/prepare.c src/vfs.c
   ${HTTP_SOURCES} ${FIBER_SOURCES}
-  src/window_sdl.c src/gl.c src/webgpu.c src/webtransport.c)
+  src/window_sdl.c src/gl.c src/webgpu.c src/webgpu_imports.c
+  src/webtransport.c)
 
 add_library(webloxhost STATIC ${WEBLOX_HOST_SOURCES})
 target_include_directories(webloxhost PUBLIC
@@ -513,8 +544,7 @@ include(GNUInstallDirs)
 if(WEBLOX_ENGINE_MODE STREQUAL "source")
   set(WEBLOX_ENGINE_OPT_LABEL "${WEBLOX_ENGINE_OPT}")
 elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
-  # The pinned static asset name literally ends in `-static-o3`.
-  set(WEBLOX_ENGINE_OPT_LABEL "O3")
+  set(WEBLOX_ENGINE_OPT_LABEL "${WEBLOX_ENGINE_OPT}")
 else()
   # The legacy shared assets do not record an opt level.
   set(WEBLOX_ENGINE_OPT_LABEL "unknown")
@@ -565,8 +595,8 @@ configure_file(cmake/weblox.pc.in "${CMAKE_BINARY_DIR}/weblox.pc" @ONLY)
 set(WEBLOX_PUBLIC_HEADERS
   src/abort_debug.h src/asm_const.h src/atomics.h src/deferred.h
   src/embind.h src/fibers.h src/fs.h src/gl.h src/guest.h src/host.h
-  src/http.h src/prepare.h src/vfs.h src/webgpu.h src/webtransport.h
-  src/window.h)
+  src/http.h src/prepare.h src/text_input.h src/vfs.h src/webgpu.h
+  src/webtransport.h src/websocket.h src/window.h)
 
 install(TARGETS webloxhost ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(TARGETS weblox RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

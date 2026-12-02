@@ -34,11 +34,13 @@ package extracted into the same prefix; see
 
 | Mode | Flag | What it does | Use |
 | --- | --- | --- | --- |
-| `prebuilt` | default | downloads `engine-<platform>-static-o3.tar.zst`, links the static archive | all three platforms, shipping |
+| `prebuilt` | default | downloads `engine-<platform>-static-<opt>.tar.zst` selected by `WEBLOX_ENGINE_OPT`, links the static archive | all three platforms, shipping and O0 debugging |
 | `source` | `-DWEBLOX_ENGINE_MODE=source` | downloads `generated-c.tar.zst`, compiles 688 MiB of C locally | generated-C validation, debugging |
 
-`source` defaults to `-DWEBLOX_ENGINE_OPT=O0` because it is a validation gate;
-shipped bundles are built at O3 by `build-engine.yml`.
+`WEBLOX_ENGINE_OPT=auto` (the default) picks O3 for `prebuilt` and O0 for
+`source`; both modes accept an explicit O0/O1/O2/O3. Shipped bundles are built
+at O3 by `build-engine.yml`; the 0.749 O0 archives exist and are pinned for the
+debug loop, while the 0.749 O3 archives are not built yet.
 
 Static is the only shipped shape: a `.a`/`.lib` has no export table, so the PE
 65,535-symbol ceiling and the old DLL's missing-`wasm_rt_*` problem do not
@@ -75,6 +77,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/RELEASE.md`](docs/RELEASE.md) | release streams, artifact set, build order |
 | [`docs/CI.md`](docs/CI.md) | all three workflows in detail, dependency pinning |
 | [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md) | what is inside the wasm, the JS loader contract, the WebGPU discrepancy |
+| [`docs/JOIN.md`](docs/JOIN.md) | gamejoin request, loader handoff, host pre-join, the black-frame blocker |
 | [`docs/ENGINE-UPDATE.md`](docs/ENGINE-UPDATE.md) | the per-client engine update runbook |
 | [`data/README.md`](data/README.md) | the client asset index and how to regenerate it |
 | [`docs/INEXPERIENCE.md`](docs/INEXPERIENCE.md) | `InExperience.rbxm` contents, bytecode layout, signatures |
@@ -82,6 +85,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/REFERENCE-BUILDS.md`](docs/REFERENCE-BUILDS.md) | builder history and its non-obvious decisions |
 | [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md) | native C-ABI compiler survey and why patched wasm2c wins |
 | [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md) | Pluto → Weblox module map and the host package |
+| [`docs/IDEAS.md`](docs/IDEAS.md) | open ideas: embedding the asset list, host backlog, deferred engine work, what is reusable from `pluto-roblox` |
 | [`AGENTS.md`](AGENTS.md) | rules for AI agents — documentation duty, hard constraints |
 
 **Contributors and agents: update this README in the same change that produces a
@@ -91,6 +95,89 @@ under `docs/`.
 ## Findings
 
 Measured against `version-1ef59424f70d4932` unless stated otherwise.
+
+### The 0.749 engine now has all three O0 static archives
+
+`build-engine` run `46934440397` (2026-12-02, `opt=O0`, `publish=true`,
+`platforms=all`) built and published the first 0.749 native archives:
+
+| Platform | Asset | Size | SHA-256 |
+| --- | --- | --- | --- |
+| linux-x64 | `engine-linux-x64-static-o0.tar.zst` | 135,690,360 B | `914990cc…` |
+| macos-arm64 | `engine-macos-arm64-static-o0.tar.zst` | 141,644,027 B | `15ec99eb…` |
+| windows-x64 | `engine-windows-x64-static-o0.tar.zst` | 158,905,050 B | `c1ed34ba…` |
+
+All three carry `include/WC.h` at **290,078 B**, SHA-256
+`5f58ea913cfc33bf4177acfa8104ab83c299eb4e539714c418bb6fd5009e2a39`, which is
+the 0.749 `WC_H_SHA256` pin. They are the same module as
+`generated-c.tar.zst` and are pinned in `deps/pins.env`; `prebuilt` with
+`-DWEBLOX_ENGINE_OPT=O0` selects them. This is the debug engine; O3 is still
+the `1ef` set and is not compatible with the 0.749 header.
+
+The 0.749 header leaves exactly **5 generated stubs**, all new in this client:
+`rbx_opfs_category_list`, `rbx_opfs_delete_old_cache`,
+`clear_crash_attribute`, `emscripten_get_visibility_status` and
+`emscripten_set_visibilitychange_callback_on_thread`. The two WebTransport
+probe imports are implemented in `src/webtransport.c`. Every
+count, size and timing below belongs to that build: a client update can change
+imports, asset sizes and runtimes. Re-measure with `docs/ENGINE-UPDATE.md`
+instead of carrying a number forward.
+
+### Live client builds (2026-12-02)
+
+The public Web Play beta rolled a new build. It is **not** the pin yet:
+
+| Field | `1ef` (pin) | `aef21dbbee1e453e` (live beta) |
+| --- | --- | --- |
+| client version | 0.748.0.7481526 | 0.749.0.7491426 |
+| `WebClient.wasm` | 102,268,042 B, SHA-256 `be370a44…` | **104,059,139 B**, SHA-256 `89741c54a…` |
+| `WebClient.js` | 165,774 B | **171,077 B**, SHA-256 `c09b2ddb0…` |
+| fetched | — | 2026-12-02, HTTP 200 from `setup.rbxcdn.com/webclient/` |
+
+The beta `WebClient.js` constructs the browser's native
+`new WebTransport(url, {allowPooling:false, …})`; it contains no
+`sec-webtransport` or `draft0x` literal. The draft is therefore chosen by
+Chrome's QUICHE, which still offers only `kDraft02` in
+`net/quic/dedicated_web_transport_http3_client.cc` (draft-07 is behind
+`kEnableWebTransportDraft07`). The beta wasm still contains
+`SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...` and
+`updateWindowHandle(%p) unimplemented`, plus the new
+`WASM WebTransport requires ConnectConfiguration::gameFqdn`. A 0.749 rebuild is
+required only to run that engine; it does not remove the current render-job
+blocker. See `docs/ENGINE.md` and `docs/JOIN.md`.
+
+### Gamejoin user agent and draft negotiation (2026-12-02)
+
+`gamejoin` binds the WebTransport route to the `rbx-user-agent` value. Measured
+against `/v1/join-game` with a Chrome UA and a fresh join:
+
+| `rbx-user-agent` | Result |
+| --- | --- |
+| `Roblox/Web` | `status=2`, real `gameFqdn` for places 1818, 189707 and 920587237 |
+| `Roblox/Darwin`, `Roblox/WinInet` | `status=2`, `gameFqdn=null` |
+| `Roblox/WebBrowser` | `status=2`, `gameFqdn=null` |
+| absent | `status=12`, `Unable to join Game 211` |
+
+The host now sends `Roblox/Web` and preserves the server-allocated fqdn. The
+public-beta gate is separate: `guac-v2/v1/playtest-access/1818` and `/189707`
+both returned **HTTP 200 `{"hasAccess":false}`** for this account, so the "Play
+in browser" button is account/server-gated, not just UA-gated.
+
+Draft is **not enforced by qdmux at CONNECT**. With a fresh join and
+`:protocol webtransport`, `origin: https://<fqdn>` and `user-agent:
+Roblox/WinInet` on `/wt?X-Rbx-Capabilities=<caps>`:
+
+| Client SETTINGS | Request draft header | Response |
+| --- | --- | --- |
+| draft-02 `0x2b603742=1` | `sec-webtransport-http3-draft02: 1` | `:status 200` |
+| draft-07 `0xc671706a=1` | none | `:status 200` |
+| no WebTransport SETTINGS | `sec-webtransport-http3-draft02: 1` | `:status 200` |
+
+`/wt?cap=<caps>` is **400**, so the path is parsed; the draft is not. Chrome
+still offers only `kDraft02`, so the beta's native `WebTransport` and this host
+use draft-02. The IETF latest (draft-17) is not shipped in Chrome, so it is not
+what the beta exercises. Details and the pluto cross-check:
+[`docs/JOIN.md`](docs/JOIN.md).
 
 ### Build cost (O3, GitHub-hosted runners)
 
@@ -261,14 +348,15 @@ sides: it runs once and costs 45 ms at O3, and the build-side method (O0/O1/O2
 on that one function against all-O3) is in
 [`docs/ENGINE.md`](docs/ENGINE.md#an-opt-level-escape-for-the-one-giant-function).
 
-**The published `-o0` archives cannot be one half of that comparison.** Their
-`include/WC.h` is 233,354 B / 4,366 lines / `112c40e4…`, with 0 GPU names and
-the 13-argument `rbx_wasm_rna_connect_js` — the retired `f807` module — while
-the pinned header is 288,369 B / 5,384 lines / `d44188d6…`. They were uploaded
-2026-11-30 02:04-02:12Z, before the `1ef` generated C existed (04:56Z), so an
-O0-vs-O3 timing on them would compare two different modules. The fair A/B is
-`prebuilt` O3 against `source -DWEBLOX_ENGINE_OPT=O0` until an O0 archive is
-published from the pinned bundle and pinned in `deps/pins.env`.
+**The 0.749 O0 archives are now a valid half of that comparison; the 1ef ones
+are not.** The 1ef `-o0` assets carry `include/WC.h` 233,354 B / 4,366 lines /
+`112c40e4…` — the retired `f807` module — while 1ef's pinned header is
+288,369 B / `d44188d6…`. The 0.749 O0 set was built on 2026-12-02 (run
+`46934440397`) and its header is 290,078 B / `5f58ea91…`, exactly
+`WC_H_SHA256`, so it is the same module as the pinned generated C. An O0-vs-O3
+timing on 0.749 still needs a 0.749 O3 archive; until then the fair A/B is
+`prebuilt -DWEBLOX_ENGINE_OPT=O0` against `source -DWEBLOX_ENGINE_OPT=O0` on
+the same host objects.
 
 ### The host is now a package
 
@@ -505,8 +593,22 @@ Measured on the retired `f807` build:
 So the client is built with both renderers and selects at runtime
 (`preinitializedWebGPUDevice`). The retired `f807` bundle had the whole WebGPU
 surface stripped and predated two client hooks; the pinned `1ef` bundle does
-not. `src/webgpu.c` is a complete Dawn facade with a real import surface behind
-it.
+not. **The host now implements that surface.** All 110 imports that used to be
+generated stubs have definitions: 57 `wgpu*`/`emwgpu*` names route through
+`webgpu_dispatch()` (the two scalar GPU hooks are in the misc file), plus 12
+text-input, 9 WebSocket (libcurl), 4 time/zone and 28 assorted names. The pinned header regenerates **0** stubs. Dawn handle
+translation is still partial: without a JS object-handle table only the calls
+the facade recognises do real work; the rest log once and return 0. See
+`docs/IMPORTS.md`.
+Measurement: `python3 tools/gen_stubs.py build-static/engine/include/WC.h
+build-static/implemented-host2.txt` (header hash `d44188d6…`).
+
+### Import surface is fully implemented
+
+For the pinned `1ef` header the host now defines every one of those 110
+imports and regenerates **0** stubs. The groups, the loader contracts they
+follow, and the remaining WebGPU handle-table caveat are in
+[`docs/IMPORTS.md`](docs/IMPORTS.md).
 
 The new `1ef` generation does not have that gap. WABT 1.0.42 plus
 `tools/patches/0001..0003` produced a `WC.h` with **336 declared imports and 0
@@ -516,6 +618,58 @@ build: the linux archive's `include/WC.h` hashes to `d44188d6…`, the same
 header the host compiles against, so the shipped engine has the full
 336-import surface. Do not say "the engine imports no WebGPU": that was true
 only of the retired `f807` shared bundle.
+
+### The renderer is chosen by `FFlagWasmPreferWebGPU`
+
+`WasmPlayer.js` (38,371 B, SHA-256 `6e4ae863…`) picks the backend before the
+wasm starts. It reads `?renderer=webgpu|webgl` (behind the
+`WebClientRenderQueryParams` flag) and, when the parameter is present, writes
+`applicationSettings.FFlagWasmPreferWebGPU = "True"` or `"False"`. Without
+the parameter it uses its own `ut()` default; for this pin the host's default
+settings took the GL path.
+
+Measured on this box: `"True"` fails with `Mode 4 failed: "WebGPU browser
+device was not initialized"`; `"False"` reaches the GL path. `prepare.c` now
+pins `"False"`, which is the loader's `?renderer=webgl` value. Flip it only
+when the WebGPU handle table (see [`docs/IMPORTS.md`](docs/IMPORTS.md)) and a
+Dawn library are both in place.
+
+### GL `glGen*` wrote through guest addresses
+
+The five `glGenBuffers`, `glGenFramebuffers`, `glGenRenderbuffers`,
+`glGenTextures` and `glGenVertexArrays` wrappers passed the raw `u32` guest
+address to Mesa. Native GL writes through that number, so
+`glGenVertexArrays(1, …)` segfaulted inside `libgallium`; wasm2c's SIGSEGV
+handler then reported it as `main_loop_iteration trapped: Call stack
+exhausted`, which is why the trap looked like a stack-depth bug. All five now
+resolve with `guest_ptr(a2, n * 4)`.
+
+`glGetIntegerv`/`glGetString` are answered from a cache taken in `gl_init` on
+the main thread (Mesa's stack probe crashes when those run on a minicoro
+fibre): `GL_MAX_TEXTURE_SIZE` is 16,384 instead of the old 32,
+`GL_EXTENSIONS` is the `glGetStringi` list, and `GL_VERSION` is the native
+`OpenGL ES 3.2 …` string. The old `"WebGL 2.0 …"` prefix failed the engine's
+ES3 check.
+
+`host_info.c` also reported a hardcoded `llvmpipe`; it now returns the live
+strings, measured here as `Intel` / `Mesa Intel(R) UHD Graphics 620 (KBL GT2)`.
+With the live strings a 20-second run makes **787** `glDraw*` and **487**
+`glClear*` calls, `draw_fbo=0`, viewport `0,0,1280,699`, and 0 missing GL
+entry points. The earlier hardcoded-`llvmpipe` run measured 1,906 draws and
+1,106 clears in 15 s; the count is render-state dependent, but both execute
+GL.
+
+### The window is black until a game joins
+
+The loading screen is `WasmPlayer.js` (HTML/CSS); the host does not render it.
+After `launchUGCGame` the engine logs
+`[asm] loading status … "Waiting for an available server"` and
+`RenderJob::stepDataModelJob: No DM yet` until a join succeeds. With no cookie
+there is no data model, so the native window stays black even though GL calls
+run.
+
+`WC_COOKIE` or `WC_COOKIE_FILE` supplies `.ROBLOSECURITY`; `WC_PLACE` selects
+the place (default `189707`). The cookie file stays outside the repo.
 
 ### Version resolution
 
@@ -528,7 +682,10 @@ https://clientsettings.roblox.com/v2/client-version/WebClientApp
 
 **Not** `WindowsPlayer` — it reports a different hash (`version-2c6fd5e09aaf4cfa`
 at the same client version) and every `webclient/` asset on that hash returns
-403. Do not scrape `play.roblox.com` either; its HTML carries no version.
+403. Do not scrape `play.roblox.com` either: the public-beta
+`/games/start?placeId=1818` page is a 4,623 B Next.js shell ("Roblox Web
+Experience") whose `__NEXT_DATA__` has empty `pageProps`; the join happens in
+its client-side chunks. The version still comes from `clientsettings`.
 
 ### SDL3 is the portability layer
 
@@ -544,6 +701,16 @@ raw UDP sockets in `webtransport.c` (ngtcp2 takes I/O callbacks, not sockets).
 
 ### Decisions: WebTransport, and both renderers
 
+- **The wire protocol is WebTransport draft-02.** Chrome's QUICHE client, which
+the beta `WebClient.js` uses through native `WebTransport`, still offers only
+`kDraft02`, so the client contract is draft-02: `:protocol: webtransport` and
+`sec-webtransport-http3-draft02: 1`, with the server answering
+`sec-webtransport-http3-draft: draft02`. qdmux itself does **not** enforce a
+draft at CONNECT: measured 2026-12-02, draft-02-only, draft-07-only and no
+WebTransport SETTINGS each returned `:status 200`, while `/wt?cap=` returned
+400. `nghttp3` implements no WebTransport draft at all — it supplies RFC
+9114/9220 extended CONNECT and RFC 9297 datagrams — so the session layer is
+ours. See `docs/JOIN.md`.
 - **Transport is WebTransport, not RakNet.** RakNet needs the same native
   `User-Agent` override **and** a patched wasm module; the module's scripts are
   signed, so every client update becomes a re-port. WebTransport needs host work
@@ -558,15 +725,34 @@ raw UDP sockets in `webtransport.c` (ngtcp2 takes I/O callbacks, not sockets).
   below and `docs/ENGINE-SOURCE.md`. SDL3 is required, Dawn is optional
   (`-DWEBLOX_DAWN_LIBRARY`).
 - Chromium does **not** use Cloudflare's `quiche` (Rust); it uses Google's
-  **QUICHE** (C++, little-endian only). Not a fit for a C11 host.
+  **QUICHE**. QUICHE is C++ with Bazel, Abseil, BoringSSL and Protobuf, and its
+  own README says "QUICHE is only supported on little-endian platforms", so it
+  is not a drop-in for a C11/CMake host. There is no canonical HTTP/3
+  implementation — RFC 9114 defines the protocol. For curl the only
+  alternative backend is Cloudflare's Rust `quiche`, which curl marks
+  EXPERIMENTAL ("Only the ngtcp2 backend is not experimental",
+  <https://curl.se/docs/http3.html>); `ngtcp2` + `nghttp3` is the
+  non-experimental C stack.
 
 ### Assets at the CDN root
 
 `WebClient.js` (165,774 B), `WasmPlayer.js` (38,371 B) and
-`audio-processor-fast.js` are served next to `WebClient.wasm`. `WebClient.js`
+`audio-processor-fast.js` are served next to `WebClient.wasm`. Those names are
+current, not stable: `WasmPlayer.js` is the bootstrap that names the loader and
+wasm, so read it each update instead of hardcoding `WebClient.js`. The loader
 builds the `importObject`, so it is the authoritative description of what each
 `w2c_env_*` hook must do. `WasmLoader.js` and `worker-prelude.js` do not exist
 there (403).
+
+### The asm-const keys are build-specific
+
+`WebClient.js` also contains the `Gr` closure table that
+`emscripten_asm_const_*` indexes. Measured for `1ef`: **55** keys,
+**9,098,847–9,120,436**. The host's `f807` table had **52** keys
+(`8666895`–`8687386`), and **none of the 52 exists in `1ef`**, so every
+asm-const call returned 0 until `src/asm_const.c` was re-keyed. Re-extract the
+table on every client update; the recipe is in
+[`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md#the-asm-const-keys-are-the-gr-closure-table).
 
 ### The default branch is `host-c`
 
@@ -625,6 +811,41 @@ byte-identically (measured: `2,913 assets, 129,098,078 B`). A stale size used to
 surface only at boot as `No verified patch could be loaded`; now it fails the
 change that made it stale.
 
+### Game join: the host pre-join, and the black frame (2026-12-02)
+
+The live `WebClientApp` settings response measured **HTTP 200, 1,432,291 B,
+24,867 flags**. `src/prepare.c` now caps the settings file at 4 MiB; at the old
+1 MiB cap the blob was truncated and `RbxStorage` failed with `ENOSYS`.
+
+The `1ef` engine does not call `gamejoin`; the page's `GameLaunch` bundle does.
+Measured against `https://gamejoin.roblox.com/v1/join-game` with the desktop
+body, a Chrome UA and `rbx-user-agent: Roblox/Web`: **HTTP 200, 8,804–8,814 B,
+status=2, joinScript 4,625–4,629 B, jobId present, joinTicket 0–2 B,
+authenticationTicket absent**. The reply now carries a real `gameFqdn`
+(places 1818, 189707 and 920587237 measured); `Roblox/Darwin` and
+`Roblox/WinInet` return `status=2` with `gameFqdn=null`, and no
+`rbx-user-agent` returns `status=12`. `/v1/join` is **404**. The whole response
+as `JoinScript` is ignored; the `joinScript` object (with the preserved
+`gameFqdn`)
+plus `JobId` reaches `UgcExperienceController: join: initialized dm`. The host
+now performs this pre-join in `weblox_prepare` (`[http] gamejoin status=2`,
+`[prep] gamejoin injected`). The reply's `joinScriptUrl` now 404s via
+`assetgame.roblox.com/Game/Join.ashx`, and no `authenticationUrl` is present.
+
+The frame is **still black**. The engine logs
+`SurfaceController ... replaceDataModel: (stage:0, window = 0x0)`, then
+`RenderView created[1]` and `SurfaceController::start dataModel(0x…)`, so the
+null window does not stop the render view from being created; the render job
+still reports `No DM yet`. No `[wt]` connect occurs. Draws were 315–14,294 across runs
+(14,294 draws / 7,302 clears / 3,274 turns in the best manual run), with
+`draw_fbo=0`, so the GL path is live but the data model is not attached. The
+31 embind bindings load with 0 failures and the pinned header generates 0
+stubs, so this is not an import gap. All **55** `1ef` asm-const keys also have
+a host case; the page-only ones are webview-tab and WebGPU-device closures, not
+a window path. The wasm itself contains `updateWindowHandle(%p) unimplemented`,
+so a null window handle is not unique to this host. Details:
+[`docs/JOIN.md`](docs/JOIN.md).
+
 ## Known constraints
 
 - **Two Windows portability bugs, both caught by the gate.**
@@ -632,12 +853,23 @@ change that made it stale.
   C11 `timespec_get(&ts, TIME_UTC)`. `src/opfs.c` used `_mkdir` without
   `<direct.h>` (run 46328475841) — include added. Both are the same class:
   POSIX-only names reached through an unguarded path.
+- **WebGPU dispatch coverage is partial.** All 59 GPU-named imports have
+  definitions (57 route through `webgpu_dispatch()`, two scalar hooks answer
+  directly), but the facade still needs a JS-object handle table before it can
+  translate every descriptor; unrecognised calls log once and return 0. Without
+  Dawn the whole GPU surface is inert by design. Text input is a native state
+  machine, not a DOM overlay; WebSocket needs libcurl >= 7.86 (`curl_ws_*`).
+  `tools/gen_stubs.py` remains the source of truth for any new header: the
+  0.749 header currently generates **5** stubs, all named above; the 1ef
+  header generated **0**.
 - **Generator provenance is pinned.** `deps/wabt/` is 1.0.42, and the generator
   is built from the same release tarball (`WABT_VERSION` +
-  `WABT_SOURCE_SHA256`) with `tools/patches/0001..0003`; it measures 342
-  imports, 336 declared, 0 missing. The pinned O3 archives and `WC.h` are the
-  `1ef` output: the archive's `include/WC.h` hashes to `WC_H_SHA256`. Only the
-  retired `f807` shared bundle's generator is unknown.
+  `WABT_SOURCE_SHA256`) with `tools/patches/0001..0003`; 1ef measured 342
+  imports, 336 declared, 0 missing, and 0.749 measures 349 imports with 5
+  stubs. The pinned O3 archives are the `1ef` output: their `include/WC.h`
+  hashes to `d44188d6…`, not the 0.749 `WC_H_SHA256` (`5f58ea91…`). The 0.749
+  O0 archives and generated C carry the 0.749 header. Only the retired `f807`
+  shared bundle's generator is unknown.
 - **Windows engine-constant lookup was broken by the static switch (fixed).**
   `dll_constant()` in `src/main.c` called `GetModuleHandleA(
   "engine-windows-x64.dll")`, but a static build has no DLL, so every Windows

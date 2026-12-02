@@ -31,7 +31,7 @@
   X(GenFramebuffers) X(GenRenderbuffers) X(GenTextures) X(GenVertexArrays) \
   X(GenerateMipmap) X(GetActiveUniform) X(GetActiveUniformBlockiv) X(GetError) \
   X(GetIntegerv) X(GetProgramInfoLog) X(GetProgramiv) X(GetShaderInfoLog) \
-  X(GetShaderiv) X(GetString) X(GetUniformBlockIndex) X(GetUniformLocation) \
+  X(GetShaderiv) X(GetString) X(GetStringi) X(GetUniformBlockIndex) X(GetUniformLocation) \
   X(InvalidateFramebuffer) X(LinkProgram) X(MapBufferRange) X(PixelStorei) \
   X(PolygonOffset) X(ReadPixels) X(RenderbufferStorage) \
   X(RenderbufferStorageMultisample) X(Scissor) X(ShaderSource) X(StencilFunc) \
@@ -75,9 +75,27 @@ GL_FN_LIST(GL_DECLARE)
 
 static int g_ready;
 static unsigned g_loaded; /* number of resolved GLES entry points */
+static unsigned long g_draws, g_clears;
+static u32 g_last_fbo;
+static u32 g_current_fbo, g_last_draw_fbo;
+static int g_last_viewport[4];
+static int g_viewport_set;
 static void* g_map_host;
 static u32 g_map_guest, g_map_len;
 static u32 g_str_keys[16], g_str_vals[16], g_str_n;
+
+/* Host copies of glGetString results, taken once on the main thread.  gl_init
+ * runs before the engine is instantiated, so guest copies are allocated on
+ * the first glGetString instead; that keeps Mesa out of the fiber path. */
+static struct { u32 name; char* text; } g_host_str[8];
+static u32 g_host_str_n;
+
+/* Limits cached in gl_init; glGetIntegerv serves these without the driver. */
+#define GL_CAP_MAX 40
+static struct { u32 name; int value; } g_caps[GL_CAP_MAX];
+static u32 g_cap_n;
+static int g_viewport[2];
+static int g_viewport_valid;
 
 #define GL_P(name) (p_gl_##name)
 #define GL_V(name, ...) ((void (*)(__VA_ARGS__))GL_P(name))
@@ -114,6 +132,151 @@ static u32 gl_copy_string(const char* text) {
   u32 p = gl_guest_alloc(n);
   if (p) memcpy(guest_ptr(p, n), text, n);
   return p;
+}
+
+static void gl_cap_put(u32 name, int value) {
+  if (g_cap_n < GL_CAP_MAX) {
+    g_caps[g_cap_n].name = name;
+    g_caps[g_cap_n].value = value;
+    ++g_cap_n;
+  }
+}
+
+static int gl_cap_get(u32 name, int* out) {
+  for (u32 i = 0; i < g_cap_n; ++i)
+    if (g_caps[i].name == name) {
+      *out = g_caps[i].value;
+      return 1;
+    }
+  return 0;
+}
+
+static void gl_cache_caps(void) {
+  if (!p_gl_GetIntegerv) return;
+  static const u32 names[] = {
+      0x0D33u, /* GL_MAX_TEXTURE_SIZE */
+      0x851Cu, /* GL_MAX_CUBE_MAP_TEXTURE_SIZE */
+      0x84E8u, /* GL_MAX_RENDERBUFFER_SIZE */
+      0x8872u, /* GL_MAX_TEXTURE_IMAGE_UNITS */
+      0x8869u, /* GL_MAX_VERTEX_ATTRIBS */
+      0x8B4Cu, /* GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS */
+      0x8B4Du, /* GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS */
+      0x0D57u, /* GL_STENCIL_BITS */
+      0x0D56u, /* GL_DEPTH_BITS */
+      0x0D55u, /* GL_ALPHA_BITS */
+      0x0D54u, /* GL_BLUE_BITS */
+      0x0D53u, /* GL_GREEN_BITS */
+      0x0D52u, /* GL_RED_BITS */
+      0x8D57u, /* GL_MAX_SAMPLES */
+      0x80A9u, /* GL_SAMPLES */
+      0x8DFBu, /* GL_MAX_VERTEX_UNIFORM_VECTORS */
+      0x8DFDu, /* GL_MAX_FRAGMENT_UNIFORM_VECTORS */
+      0x8DFCu, /* GL_MAX_VARYING_VECTORS */
+      0x8CDFu, /* GL_MAX_COLOR_ATTACHMENTS */
+      0x8824u, /* GL_MAX_DRAW_BUFFERS */
+      0x8A34u, /* GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT */
+      0x8A30u, /* GL_MAX_UNIFORM_BLOCK_SIZE */
+      0x8A2Du, /* GL_MAX_FRAGMENT_UNIFORM_BLOCKS */
+      0x8A2Bu, /* GL_MAX_VERTEX_UNIFORM_BLOCKS */
+      0x8A2Fu, /* GL_MAX_UNIFORM_BUFFER_BINDINGS */
+      0x80E8u, /* GL_MAX_ELEMENTS_VERTICES */
+      0x80E9u, /* GL_MAX_ELEMENTS_INDICES */
+      0x8073u, /* GL_MAX_3D_TEXTURE_SIZE */
+      0x88FFu, /* GL_MAX_ARRAY_TEXTURE_LAYERS */
+  };
+  for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+    int value = 0;
+    GL_V(GetIntegerv, u32, int*)(names[i], &value);
+    if (value > 0) gl_cap_put(names[i], value);
+  }
+  int dims[2] = {0, 0};
+  GL_V(GetIntegerv, u32, int*)(0x0D3Au /* GL_MAX_VIEWPORT_DIMS */, dims);
+  if (dims[0] > 0 && dims[1] > 0) {
+    g_viewport[0] = dims[0];
+    g_viewport[1] = dims[1];
+    g_viewport_valid = 1;
+  }
+}
+
+static void gl_host_string_set(u32 name, const char* text) {
+  if (!text || !*text) return;
+  size_t n = strlen(text) + 1;
+  char* copy = (char*)malloc(n);
+  if (!copy) return;
+  memcpy(copy, text, n);
+  for (u32 i = 0; i < g_host_str_n; ++i)
+    if (g_host_str[i].name == name) {
+      free(g_host_str[i].text);
+      g_host_str[i].text = copy;
+      return;
+    }
+  if (g_host_str_n < 8) {
+    g_host_str[g_host_str_n].name = name;
+    g_host_str[g_host_str_n].text = copy;
+    ++g_host_str_n;
+  } else {
+    free(copy);
+  }
+}
+
+static const char* gl_host_string_get(u32 name) {
+  for (u32 i = 0; i < g_host_str_n; ++i)
+    if (g_host_str[i].name == name) return g_host_str[i].text;
+  return NULL;
+}
+
+const char* gl_vendor_string(void) {
+  const char* text = gl_host_string_get(0x1F00u /* GL_VENDOR */);
+  return text ? text : "Mesa";
+}
+
+const char* gl_renderer_string(void) {
+  const char* text = gl_host_string_get(0x1F01u /* GL_RENDERER */);
+  return text ? text : "llvmpipe";
+}
+
+static void gl_cache_host_strings(void) {
+  if (!p_gl_GetString) return;
+  static const u32 names[] = {
+      0x1F00u, /* GL_VENDOR */
+      0x1F01u, /* GL_RENDERER */
+      0x1F02u, /* GL_VERSION */
+      0x8B8Cu, /* GL_SHADING_LANGUAGE_VERSION */
+  };
+  for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+    const char* text = (const char*)GL_R(GetString, const char*, u32)(names[i]);
+    gl_host_string_set(names[i], text);
+  }
+  /* ES3 returns NULL for glGetString(GL_EXTENSIONS); the browser's Emscripten
+   * WebGL wrapper always answers with the space-separated extension list. */
+  int count = 0;
+  if (p_gl_GetStringi)
+    GL_V(GetIntegerv, u32, int*)(0x821Du /* GL_NUM_EXTENSIONS */, &count);
+  if (count > 0 && count <= 4096 && p_gl_GetStringi) {
+    size_t total = 1;
+    for (int i = 0; i < count; ++i) {
+      const char* e =
+          (const char*)GL_R(GetStringi, const char*, u32, u32)(0x1F03u, (u32)i);
+      if (e && *e) total += strlen(e) + 1;
+    }
+    char* list = (char*)malloc(total);
+    if (list) {
+      list[0] = 0;
+      for (int i = 0; i < count; ++i) {
+        const char* e = (const char*)GL_R(GetStringi, const char*, u32, u32)(
+            0x1F03u, (u32)i);
+        if (!e || !*e) continue;
+        if (list[0]) strcat(list, " ");
+        strcat(list, e);
+      }
+      gl_host_string_set(0x1F03u /* GL_EXTENSIONS */, list);
+      free(list);
+    }
+  }
+  if (!gl_host_string_get(0x1F03u) && p_gl_GetString) {
+    const char* ext = (const char*)GL_R(GetString, const char*, u32)(0x1F03u);
+    gl_host_string_set(0x1F03u, ext);
+  }
 }
 
 /* GLsync is an opaque host pointer; the guest only carries a u32 handle. */
@@ -175,6 +338,8 @@ bool gl_init(weblox_gl_proc_fn loader) {
             g_loaded);
     return false;
   }
+  gl_cache_caps();
+  gl_cache_host_strings();
   g_ready = 1;
   fprintf(stderr, "[gl] GLES dispatch ready (%u entry points)\n", g_loaded);
   return true;
@@ -189,6 +354,21 @@ void gl_flush(void) {
 void gl_shutdown(void) {
   if (g_map_host && g_map_guest) gl_guest_free(g_map_guest);
   g_map_host = NULL; g_map_guest = 0; g_map_len = 0;
+  fprintf(stderr,
+          "[gl] draws=%lu clears=%lu last_fbo=%u draw_fbo=%u viewport=%d,%d,%d,%d\n",
+          g_draws, g_clears, g_last_fbo, g_last_draw_fbo, g_last_viewport[0],
+          g_last_viewport[1], g_last_viewport[2], g_last_viewport[3]);
+  g_draws = 0;
+  g_clears = 0;
+  g_last_fbo = 0;
+  g_current_fbo = 0;
+  g_last_draw_fbo = 0;
+  g_viewport_set = 0;
+  for (u32 i = 0; i < g_host_str_n; ++i) {
+    free(g_host_str[i].text);
+    g_host_str[i].text = NULL;
+  }
+  g_host_str_n = 0;
   for (u32 i = 0; i < g_str_n; ++i) gl_guest_free(g_str_vals[i]);
   g_str_n = 0; g_sync_n = 0; g_ready = 0; g_loaded = 0;
 #define GL_CLEAR(name) p_gl_##name = NULL;
@@ -298,6 +478,11 @@ void w2c_env_glBindFramebuffer(struct w2c_env* env, u32 a1, u32 a2) {
   (void)env;
   if (!GL_P(BindFramebuffer)) { gl_miss("glBindFramebuffer"); return; }
   GL_V(BindFramebuffer, u32, u32)(a1, a2);
+  /* GL_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER and GL_READ_FRAMEBUFFER. */
+  if (a1 == 0x8D40u || a1 == 0x8CA9u) {
+    g_last_fbo = a2;
+    g_current_fbo = a2;
+  }
 }
 
 
@@ -369,6 +554,7 @@ void w2c_env_glClear(struct w2c_env* env, u32 a1) {
   (void)env;
   if (!GL_P(Clear)) { gl_miss("glClear"); return; }
   GL_V(Clear, u32)(a1);
+  ++g_clears;
 }
 
 
@@ -376,6 +562,7 @@ void w2c_env_glClearBufferfi(struct w2c_env* env, u32 a1, u32 a2, f32 a3, u32 a4
   (void)env;
   if (!GL_P(ClearBufferfi)) { gl_miss("glClearBufferfi"); return; }
   GL_V(ClearBufferfi, u32, u32, f32, u32)(a1, a2, a3, a4);
+  ++g_clears;
 }
 
 
@@ -385,6 +572,7 @@ void w2c_env_glClearBufferfv(struct w2c_env* env, u32 a1, u32 a2, u32 a3) {
   if (!values) { gl_badptr(); return; }
   if (!p_gl_ClearBufferfv) { gl_miss("glClearBufferfv"); return; }
   GL_V(ClearBufferfv, u32, u32, const float*)(a1, a2, values);
+  ++g_clears;
 }
 
 void w2c_env_glClearBufferiv(struct w2c_env* env, u32 a1, u32 a2, u32 a3) {
@@ -393,6 +581,7 @@ void w2c_env_glClearBufferiv(struct w2c_env* env, u32 a1, u32 a2, u32 a3) {
   if (!values) { gl_badptr(); return; }
   if (!p_gl_ClearBufferiv) { gl_miss("glClearBufferiv"); return; }
   GL_V(ClearBufferiv, u32, u32, const int*)(a1, a2, values);
+  ++g_clears;
 }
 
 void w2c_env_glClearColor(struct w2c_env* env, f32 a1, f32 a2, f32 a3, f32 a4) {
@@ -595,6 +784,8 @@ void w2c_env_glDrawArrays(struct w2c_env* env, u32 a1, u32 a2, u32 a3) {
   (void)env;
   if (!GL_P(DrawArrays)) { gl_miss("glDrawArrays"); return; }
   GL_V(DrawArrays, u32, u32, u32)(a1, a2, a3);
+  ++g_draws;
+  g_last_draw_fbo = g_current_fbo;
 }
 
 
@@ -602,6 +793,8 @@ void w2c_env_glDrawArraysInstanced(struct w2c_env* env, u32 a1, u32 a2, u32 a3, 
   (void)env;
   if (!GL_P(DrawArraysInstanced)) { gl_miss("glDrawArraysInstanced"); return; }
   GL_V(DrawArraysInstanced, u32, u32, u32, u32)(a1, a2, a3, a4);
+  ++g_draws;
+  g_last_draw_fbo = g_current_fbo;
 }
 
 
@@ -617,12 +810,16 @@ void w2c_env_glDrawElements(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4)
   (void)env;
   if (!p_gl_DrawElements) { gl_miss("glDrawElements"); return; }
   GL_V(DrawElements, u32, u32, u32, const void*)(a1, a2, a3, (const void*)(uintptr_t)a4);
+  ++g_draws;
+  g_last_draw_fbo = g_current_fbo;
 }
 
 void w2c_env_glDrawElementsInstanced(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5) {
   (void)env;
   if (!p_gl_DrawElementsInstanced) { gl_miss("glDrawElementsInstanced"); return; }
   GL_V(DrawElementsInstanced, u32, u32, u32, const void*, u32)(a1, a2, a3, (const void*)(uintptr_t)a5, a4);
+  ++g_draws;
+  g_last_draw_fbo = g_current_fbo;
 }
 
 void w2c_env_glEnable(struct w2c_env* env, u32 a1) {
@@ -670,36 +867,46 @@ void w2c_env_glFramebufferTextureLayer(struct w2c_env* env, u32 a1, u32 a2, u32 
 
 void w2c_env_glGenBuffers(struct w2c_env* env, u32 a1, u32 a2) {
   (void)env;
+  u32* out = a1 ? (u32*)guest_ptr(a2, (size_t)a1 * 4u) : NULL;
+  if (a1 && !out) { gl_badptr(); return; }
   if (!GL_P(GenBuffers)) { gl_miss("glGenBuffers"); return; }
-  GL_V(GenBuffers, u32, u32)(a1, a2);
+  GL_V(GenBuffers, u32, u32*)(a1, out);
 }
 
 
 void w2c_env_glGenFramebuffers(struct w2c_env* env, u32 a1, u32 a2) {
   (void)env;
+  u32* out = a1 ? (u32*)guest_ptr(a2, (size_t)a1 * 4u) : NULL;
+  if (a1 && !out) { gl_badptr(); return; }
   if (!GL_P(GenFramebuffers)) { gl_miss("glGenFramebuffers"); return; }
-  GL_V(GenFramebuffers, u32, u32)(a1, a2);
+  GL_V(GenFramebuffers, u32, u32*)(a1, out);
 }
 
 
 void w2c_env_glGenRenderbuffers(struct w2c_env* env, u32 a1, u32 a2) {
   (void)env;
+  u32* out = a1 ? (u32*)guest_ptr(a2, (size_t)a1 * 4u) : NULL;
+  if (a1 && !out) { gl_badptr(); return; }
   if (!GL_P(GenRenderbuffers)) { gl_miss("glGenRenderbuffers"); return; }
-  GL_V(GenRenderbuffers, u32, u32)(a1, a2);
+  GL_V(GenRenderbuffers, u32, u32*)(a1, out);
 }
 
 
 void w2c_env_glGenTextures(struct w2c_env* env, u32 a1, u32 a2) {
   (void)env;
+  u32* out = a1 ? (u32*)guest_ptr(a2, (size_t)a1 * 4u) : NULL;
+  if (a1 && !out) { gl_badptr(); return; }
   if (!GL_P(GenTextures)) { gl_miss("glGenTextures"); return; }
-  GL_V(GenTextures, u32, u32)(a1, a2);
+  GL_V(GenTextures, u32, u32*)(a1, out);
 }
 
 
 void w2c_env_glGenVertexArrays(struct w2c_env* env, u32 a1, u32 a2) {
   (void)env;
+  u32* out = a1 ? (u32*)guest_ptr(a2, (size_t)a1 * 4u) : NULL;
+  if (a1 && !out) { gl_badptr(); return; }
   if (!GL_P(GenVertexArrays)) { gl_miss("glGenVertexArrays"); return; }
-  GL_V(GenVertexArrays, u32, u32)(a1, a2);
+  GL_V(GenVertexArrays, u32, u32*)(a1, out);
 }
 
 
@@ -744,15 +951,24 @@ u32 w2c_env_glGetError(struct w2c_env* env) {
 
 void w2c_env_glGetIntegerv(struct w2c_env* env, u32 a1, u32 a2) {
   (void)env;
-  int* out = (int*)guest_ptr(a2, 4);
+  size_t need = (a1 == 0x0D3Au /* GL_MAX_VIEWPORT_DIMS */) ? 2u * sizeof(int)
+                                                           : sizeof(int);
+  int* out = (int*)guest_ptr(a2, need);
   if (!out) { gl_badptr(); return; }
-  // See safe_gl_string(): avoid Mesa fiber-stack crashes for boot-time limits.
-  switch (a1) {
-    case 3379: *out = 32; return;    // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS
-    case 3415: *out = 4096; return;  // GL_MAX_TEXTURE_SIZE
-    case 34930: *out = 8; return;    // GL_MAX_TEXTURE_IMAGE_UNITS
-    case 35660: *out = 16; return;   // GL_MAX_VERTEX_ATTRIBS
-    default: break;
+  // Limits are cached at context creation (gl_cache_caps): llvmpipe's stack
+  // probing crashes when glGetIntegerv runs on a minicoro fiber stack during
+  // Lua startup, so a boot-time query must not reach the driver from there.
+  if (a1 == 0x0D3Au /* GL_MAX_VIEWPORT_DIMS */) {
+    if (g_viewport_valid) {
+      memcpy(out, g_viewport, sizeof g_viewport);
+      return;
+    }
+  } else {
+    int cached;
+    if (gl_cap_get(a1, &cached)) {
+      *out = cached;
+      return;
+    }
   }
   if (!p_gl_GetIntegerv) {
     gl_miss("glGetIntegerv");
@@ -820,8 +1036,9 @@ static const char* safe_gl_string(u32 name) {
   switch (name) {
     case 7936: return "WebKit";                       // GL_VENDOR
     case 7937: return "WebKit WebGL";                 // GL_RENDERER
-    case 7938: return "WebGL 2.0 (OpenGL ES 3.0)";    // GL_VERSION
-    case 7939: return "WebGL GLSL ES 3.00";           // GL_SHADING_LANGUAGE_VERSION
+    case 7938: return "OpenGL ES 3.2";                // GL_VERSION
+    case 7939: return "";                            // GL_EXTENSIONS
+    case 35724: return "OpenGL ES GLSL ES 3.20";      // GL_SHADING_LANGUAGE_VERSION
     default: return NULL;
   }
 }
@@ -830,20 +1047,25 @@ u32 w2c_env_glGetString(struct w2c_env* env, u32 a1) {
   (void)env;
   for (u32 i = 0; i < g_str_n; ++i)
     if (g_str_keys[i] == a1) return g_str_vals[i];
-  const char* safe = safe_gl_string(a1);
-  if (safe) {
-    u32 guest = gl_copy_string(safe);
-    if (g_str_n < 16) {
-      g_str_keys[g_str_n] = a1;
-      g_str_vals[g_str_n] = guest;
-      ++g_str_n;
+  /* The host copy was taken on the main thread in gl_init; allocate its
+   * guest copy here, where the engine's allocator exists. */
+  const char* host = gl_host_string_get(a1);
+  const char* text = host ? host : safe_gl_string(a1);
+  if (text) {
+    u32 guest = gl_copy_string(text);
+    if (guest) {
+      if (g_str_n < 16) {
+        g_str_keys[g_str_n] = a1;
+        g_str_vals[g_str_n] = guest;
+        ++g_str_n;
+      }
+      return guest;
     }
-    return guest;
   }
   if (!p_gl_GetString) { gl_miss("glGetString"); return 0; }
-  const char* text = (const char*)GL_R(GetString, void*, u32)(a1);
-  if (!text || !*text) return 0;
-  u32 guest = gl_copy_string(text);
+  const char* native = (const char*)GL_R(GetString, void*, u32)(a1);
+  if (!native || !*native) return 0;
+  u32 guest = gl_copy_string(native);
   if (g_str_n < 16) {
     g_str_keys[g_str_n] = a1;
     g_str_vals[g_str_n] = guest;
@@ -1086,5 +1308,10 @@ void w2c_env_glViewport(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4) {
   (void)env;
   if (!GL_P(Viewport)) { gl_miss("glViewport"); return; }
   GL_V(Viewport, u32, u32, u32, u32)(a1, a2, a3, a4);
+  g_last_viewport[0] = (int)a1;
+  g_last_viewport[1] = (int)a2;
+  g_last_viewport[2] = (int)a3;
+  g_last_viewport[3] = (int)a4;
+  g_viewport_set = 1;
 }
 

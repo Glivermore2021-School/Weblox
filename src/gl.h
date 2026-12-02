@@ -16,6 +16,11 @@
 
 bool gl_init(weblox_gl_proc_fn loader);
 bool gl_ready(void);
+
+// The driver strings cached at gl_init(), for read_host_info_*().  They fall
+// back to the old browser-style values before the context exists.
+const char* gl_vendor_string(void);
+const char* gl_renderer_string(void);
 void gl_shutdown(void);
 
 // Call once per frame after the engine has drawn (no-op: GL is immediate).

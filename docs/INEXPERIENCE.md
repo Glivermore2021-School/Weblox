@@ -1,7 +1,8 @@
 # InExperience.rbxm — what it is and how we treat it
 
 Everything below was verified against the live WebClient build. Re-verify when
-the pinned client version changes.
+the pinned client version changes; the concrete values shown are a `1ef`
+snapshot, not a property of later clients.
 
 ## Source
 
@@ -99,7 +100,8 @@ unless the private key is available.
 
 The public C host (`~/Weblox`) does not load InExperience or execute Luau; it
 is a runtime host. These constraints apply to any executor built against the
-host, including the Pluto reference implementation.
+host, including the Pluto worked example (`f807`, Windows-only; not a copy
+source).
 
 ## Re-validation checklist
 
