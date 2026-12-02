@@ -72,11 +72,19 @@ the job is a no-op. Otherwise it:
 1. downloads `WebClient.wasm` from the CDN and verifies `WASM_SHA256`;
 2. runs `tools/gen_engine.sh`, the same one command a maintainer runs. It
    configures `tools/wasm2c/CMakeLists.txt`, whose FetchContent verifies
-   `WABT_SOURCE_SHA256` and applies `tools/patches/*.patch`;
+   `WABT_SOURCE_SHA256` and applies `tools/patches/*.patch` with `patch(1)`
+   relative to the extracted tree. Do not switch this back to `git apply`:
+   FetchContent extracts WABT inside the Weblox worktree, so `git apply`
+   resolves paths against the wrong root and can report success without
+   changing anything. That bug skipped all three patches on 2026-12-02 and
+   made 0.749's `memory.atomic.wait32` hit the writer's `UNIMPLEMENTED` case;
 3. translates it, then **fails unless the generated `WC.h` hashes to
    `WC_H_SHA256`** and exactly 32 translation units were produced;
-4. packages, checks the compressed bundle against `GENERATED_C_SHA256`, and
-   uploads `generated-c.tar.zst`.
+4. packages a deterministic archive (`tar --sort=name`, fixed mtime and
+   ownership), checks the compressed bundle against `GENERATED_C_SHA256`, and
+   uploads `generated-c.tar.zst`. Without normalization the same generated
+   code produced a different hash on every run (measured `cfed6d03` then
+   `803ec4ba`), so the pin could never match a fresh generation.
 
 `workflow_dispatch` only appears for a workflow Actions has indexed, which means
 one that exists on the default branch. Since 2026-11-30 that is `host-c`, so a
@@ -94,7 +102,10 @@ changed zstd build fails here with the new hash named instead of breaking every
 consumer later. `force` regenerates an existing asset. `tools/gen_engine.sh`
 prints configure, generator-build and translation times separately, so a
 runner run records all three. Measured on a Linux x86-64 dev machine: 39 s to
-build the generator, 47 s to translate, 32 TUs, ~2.3 GB.
+build the generator, 47 s to translate, 32 TUs, ~2.3 GB. The 0.749 run
+(`46932993883`) measured **20 s** of translation and **2,409,937,745 B** in 32
+units; deterministic packaging took **419 s**. `WC.h` is
+`5f58ea91…` and the reproducible bundle is `683533f2…`.
 
 ## `build-engine.yml`
 
