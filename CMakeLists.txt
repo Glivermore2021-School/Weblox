@@ -373,7 +373,8 @@ target_include_directories(webloxhost PUBLIC
 # Dev builds find the committed asset list (data/meta.json) from any cwd,
 # including ctest in the build directory.  Only used as a VFS fallback.
 target_compile_definitions(webloxhost PRIVATE
-  "WEBLOX_SOURCE_DIR=\"${CMAKE_CURRENT_LIST_DIR}\"")
+  "WEBLOX_SOURCE_DIR=\"${CMAKE_CURRENT_LIST_DIR}\""
+  "WEBLOX_ASSET_VERSION=\"${PIN_WASM_VERSION}\"")
 
 add_executable(weblox src/main.c)
 target_link_libraries(weblox PRIVATE wc_stubs Threads::Threads)

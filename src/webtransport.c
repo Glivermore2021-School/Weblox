@@ -697,6 +697,7 @@ u32 w2c_env_rbx_wasm_rna_is_supported_js(struct w2c_env* env) {
 #if WT_BACKEND_READY
   return 1;
 #else
+  wt_log_once("is_supported_js -> 0 (no backend)");
   return 0;
 #endif
 }

@@ -20,12 +20,14 @@ void weblox_http_drop(u32 fetch);
 // transport, HTTP >= 400, or size-limit failure.
 int weblox_http_get(const char* url, size_t max_bytes, char** out, size_t* out_len);
 
-// Ask gamejoin for a place and return the three pieces WasmPlayer/GameLaunch
-// pass into the engine: the joinScript object (with gameFqdn patched in), the
-// joinTicket and the jobId.  All three are malloc'd on success.  Retries a
-// fresh attempt when the reply has no usable (odd, non-255) UDMUX edge.
-// Needs WC_COOKIE or WC_COOKIE_FILE; returns -1 with a log line when absent.
+// Ask gamejoin for a place and return the pieces WasmPlayer/GameLaunch pass
+// into the engine: the joinScript object (with gameFqdn patched in), the
+// joinTicket, the jobId and the reply's joinScriptUrl.  All four are malloc'd
+// on success.  Retries a fresh attempt when the reply has no usable (odd,
+// non-255) UDMUX edge.  Needs WC_COOKIE or WC_COOKIE_FILE; returns -1 with a
+// log line when absent.
 int weblox_http_prefetch_join(int64_t place, char** join_script,
-                              char** join_ticket, char** job_id);
+                              char** join_ticket, char** job_id,
+                              char** join_url);
 
 #endif

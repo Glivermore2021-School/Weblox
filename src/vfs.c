@@ -23,8 +23,13 @@
 #include <SDL3/SDL.h>
 #endif
 
+/* CMake passes the pinned client version, so the asset base can never drift
+ * from WASM_VERSION the way a second hardcoded version string did. */
+#ifndef WEBLOX_ASSET_VERSION
+#error "WEBLOX_ASSET_VERSION must come from CMake"
+#endif
 #define WEBLOX_ASSET_BASE                                                     \
-  "https://setup.rbxcdn.com/webclient/version-1ef59424f70d4932-RobloxWebClient/"
+  "https://setup.rbxcdn.com/webclient/" WEBLOX_ASSET_VERSION "/"
 
 #define WEBLOX_EMBEDDED_META                                                  \
   "[{\"path\":\"/content/.keep\",\"size\":1},"                               \

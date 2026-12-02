@@ -4,6 +4,10 @@ Measured 2026-12-02 against `version-1ef59424f70d4932`, Linux x64, Mesa Intel
 UHD 620, live `WebClientApp` settings. Nothing in this file is inferred from a
 previous client build.
 
+The final section is a separate 0.749 O0 measurement against
+`version-aef21dbbee1e453e` on the same machine. It supersedes the 1ef result
+only where it says so.
+
 ## Draft-02 is the client contract, not a server admission rule
 
 Roblox's served clients are **draft-02**. Chrome's QUICHE client, which the
@@ -70,10 +74,17 @@ does the join and then hands four values to `WasmPlayer` through
 | `JoinTicket` | the response's top-level `joinTicket` (0–2 B in the measured replies) |
 | `JobId` | the response's top-level `jobId` |
 | `AuthenticationTicket` | the response's `authenticationTicket` (absent/empty in the measured replies) |
+| `joinScriptUrl` / `JoinScriptUrl` | the response's one-shot `Join.ashx` URL; the host adds both spellings, but the 0.749 engine never fetched it (see below) |
 
 `src/prepare.c` now performs that handoff in `weblox_prepare`, before
-`set_preloaded_flags`, when `WC_COOKIE_FILE` or `WC_COOKIE` is set. The cookie is
-read only by `src/http.c:cookie_value()`; it is never logged.
+`set_preloaded_flags`, when `WC_COOKIE_FILE` or `WC_COOKIE` is set. It also
+calls `set_authenticated_user_id(UserId)` when the joinScript carries one. The
+cookie is read only by `src/http.c:cookie_value()`; it is never logged.
+
+`set_launch_params` is **not** part of a normal join: the 0.749
+`WasmPlayer.js` passes it only for a deep-link `launchJson`
+(`userId`, `launchData`, `gameInstanceId`, `accessCode`, `linkCode`, `placeId`).
+The host does not call it for the gamejoin handoff.
 
 ## The measured request
 
@@ -130,6 +141,7 @@ loader URL left to fetch. The host must do the join itself.
 | the whole `gamejoin` response (joinScript + joinTicket + …) | ignored; `[asm] loading status … "Waiting for an available server"` |
 | the `joinScript` object only, with `gameFqdn` | `join: initialized dm`; no "Waiting"; `No DM yet`; black |
 | `joinScript` + `JoinTicket` + `JobId` + empty `AuthenticationTicket` | `join: initialized dm`; no "Waiting"; 14,294 draws / 7,302 clears / 3,274 turns in 60 s; **still black** |
+| 0.749: the same keys plus `joinScriptUrl`, `set_authenticated_user_id(UserId)` | `join: initialized dm`; `No DM yet` once, then `Bind workspace`; 191 draws / 124 clears / 118 turns in 60 s; no `[wt]` connect; **still black** |
 
 The whole-response rejection is the measured contract: `JoinScript` is the
 `joinScript` object, not the wrapper.
@@ -178,6 +190,39 @@ surface has 0 missing entry points, and all 55 asm-const keys have a host
 case. The missing piece is the handoff from the started data model to the
 render job, plus the server connect — not another `w2c_env_*` implementation.
 
+### 0.749 O0 run (2026-12-02)
+
+Measured against `version-aef21dbbee1e453e`, Linux x64, 0.749 O0 archive
+`914990cc…`, place 1818, live settings; 40 s and 60 s runs. The handoff now gets
+further than the 1ef runs above:
+
+```
+[http] gamejoin status=2 http=200 joinScript=4639 jobId=1 joinTicket=0 joinScriptUrl=1490 fqdn=…
+[prep] gamejoin injected: JoinScript=4639 B JobId=… JoinTicket=0 B JoinScriptUrl=1490 B
+… UgcExperienceController: join: initialized dm 0x…
+… SurfaceController [_:1]::replaceDataModel: (stage:0, window = 0x0)
+… SurfaceController[_:1]::start dataModel(0x…)
+… SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...
+… SurfaceController::RenderJob::scheduleRender: No data model. Bind workspace now...
+```
+
+- `No DM yet` and `Bind workspace now` are each logged **once**, not every
+  frame. The 60 s run then records `RUN_TURNS=118`, `draws=191`, `clears=124`,
+  so the render job is running; the frame is still black.
+- `set_authenticated_user_id(UserId)` returns `ok` but does not start the
+  transport.
+- The engine **never requests** the injected `joinScriptUrl`: the only `[http]`
+  line is the host's `gamejoin` POST. Its own launch path is therefore not
+  consuming this settings key.
+- `rbx_wasm_rna_connect_js` is still never called. `[wt]` prints only
+  `ngtcp2/nghttp3 RNA layer ready (ALPN h3)`.
+- The engine opens `wss://realtime-signalr.roblox.com/userhub/?id=` with an
+  empty id, three times in 60 s. The host WebSocket layer logs `[ws] error 22`
+  (curl HTTP error) and the engine logs `SignalRCoreError ... Handshake timed
+  out`. No `negotiate` request is made. The same empty-id attempt happens with
+  and without `set_launch_params`; passing the join payload to
+  `set_launch_params` is wrong and was removed.
+
 ## How the pre-join is wired
 
 - `src/http.c:weblox_http_prefetch_join()` — POST, `gameFqdn` patch, parse
@@ -220,3 +265,9 @@ committed. The cookie file is not committed either.
 3. The latest replies have a 0 B `joinTicket`; one earlier reply had 2 B and
    produced 14,294 draws, but still a black frame. The ticket alone is not the
    difference.
+4. Why does the 0.749 engine open SignalR `/userhub/?id=` with an empty id and
+   never send a `negotiate` request? The host WebSocket layer sees the empty-id
+   URL and curl returns error 22.
+5. Why is an injected `joinScriptUrl` not fetched by the 0.749 engine, even
+   though the page's `GameLaunch` path is documented to consume it? The engine
+   makes no `[http]` request after the host's `gamejoin` POST.

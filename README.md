@@ -126,6 +126,47 @@ count, size and timing below belongs to that build: a client update can change
 imports, asset sizes and runtimes. Re-measure with `docs/ENGINE-UPDATE.md`
 instead of carrying a number forward.
 
+### 0.749 O0 live run: DM initializes, transport still absent
+
+Measured 2026-12-02 on Linux x64 with the 0.749 O0 archive above
+(`914990cc…`), live settings, place 1818. `gamejoin` returned HTTP 200 with a
+4,639 B `joinScript` and a 1,490 B `joinScriptUrl`; the host injects both the
+join keys and `JoinScriptUrl`/`joinScriptUrl`, but the engine makes **no HTTP
+request** for that URL (the only `[http]` line is the host's gamejoin POST).
+The run reaches `join: initialized dm`, `replaceDataModel (window = 0x0)`,
+`start dataModel`, `setStage: UGCGame` and `submitStartGameTask: scrips are
+loaded`. `No DM yet` and `scheduleRender: No data model. Bind workspace now...`
+are each logged **once**; the render job then runs (191 draws, 124 clears,
+118 turns in 60 s) and the frame is still black. `rbx_wasm_rna_connect_js` is
+never called; `[wt]` prints only the startup ALPN line. See `docs/JOIN.md`.
+
+`set_authenticated_user_id(<joinScript UserId>)` is accepted (`-> ok`) but does
+not change the transport. `set_launch_params` is **not** a join channel:
+`WasmPlayer.js` only passes it for a deep-link `launchJson` (`userId`,
+`launchData`, `gameInstanceId`, …). Supplying the join payload there opened
+`wss://realtime-signalr.roblox.com/userhub/?id=` with an empty id, then curl
+reported `[ws] error 22` and SignalR timed out; the same empty-id attempt also
+happens without that call, so the host does not use it for normal joins. No
+SignalR `negotiate` request appears in `[http]`.
+
+### Friend fork comparison (`~/WEBBLOX`)
+
+The local `~/WEBBLOX` tree is a read-only prior-art fork, not part of this
+repository. Its `docs/WINDOWS.md` records that its host stops at
+`replaceDataModel (stage:0, window = 0x0)` with `WebPlayGameLaunch
+joinScriptUrl is empty`, and its source/disassembly walk found no solved DM or
+transport connect. This host now reaches `join: initialized dm` and a running
+render job on 0.749, so it is ahead of that fork's documented state. Do not
+edit `~/WEBBLOX` as part of this repo.
+
+### Asset base is generated from the pin
+
+The prebuilt host used to hardcode the `1ef` asset base, so 0.749 asked the CDN
+for `version-1ef…` fonts and shaders. `CMakeLists.txt` now passes
+`PIN_WASM_VERSION` as `WEBLOX_ASSET_VERSION`, and `src/vfs.c` builds
+`https://setup.rbxcdn.com/webclient/<pin>/` from it. The 0.749 run loads its
+fonts and `shaders_glsles3_web.pack` from the `aef21dbbee1e453e` base.
+
 ### Live client builds (2026-12-02)
 
 The public Web Play beta rolled a new build. It is **not** the pin yet:
@@ -145,9 +186,11 @@ Chrome's QUICHE, which still offers only `kDraft02` in
 `kEnableWebTransportDraft07`). The beta wasm still contains
 `SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...` and
 `updateWindowHandle(%p) unimplemented`, plus the new
-`WASM WebTransport requires ConnectConfiguration::gameFqdn`. A 0.749 rebuild is
-required only to run that engine; it does not remove the current render-job
-blocker. See `docs/ENGINE.md` and `docs/JOIN.md`.
+`WASM WebTransport requires ConnectConfiguration::gameFqdn`. A 0.749 rebuild
+was required to run that engine. Measured on 0.749 O0 (2026-12-02), the render
+job does start after one `No DM`/`Bind workspace`; the remaining blocker is the
+transport connect, not the render-job handoff. See `docs/ENGINE.md` and
+`docs/JOIN.md`.
 
 ### Gamejoin user agent and draft negotiation (2026-12-02)
 

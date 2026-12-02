@@ -68,6 +68,21 @@ static const char* settings_json(char** owned) {
 }
 
 #ifdef WEBLOX_USE_HTTP
+// The engine's authenticated-user binding is separate from the place id; the
+// browser passes the account id from the join/realtime session. 0 means the
+// joinScript did not carry one, in which case the binding is left at its
+// default.
+static int64_t join_user_id(const char* script) {
+  if (!script || !*script) return 0;
+  yyjson_doc* doc = yyjson_read(script, strlen(script), 0);
+  if (!doc) return 0;
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  yyjson_val* user = yyjson_obj_get(root, "UserId");
+  int64_t id = yyjson_is_int(user) ? yyjson_get_sint(user) : 0;
+  yyjson_doc_free(doc);
+  return id > 0 ? id : 0;
+}
+
 // A JSON string literal, quotes included.  yyjson does the escaping so a
 // joinScript's own quotes and backslashes survive the settings round trip.
 static char* json_string(const char* s) {
@@ -90,17 +105,21 @@ static char* json_string(const char* s) {
  *   JobId              = jobId
  *   AuthenticationTicket = authenticationTicket (empty in the measured
  *                          gamejoin replies; the key is still present)
+ *   joinScriptUrl      = the reply's one-shot Join.ashx URL
  * The response wrapper is not written: the engine reads JoinScript as the
  * joinScript object itself and ignores the other top-level fields. */
 static char* inject_join(const char* settings, const char* script,
-                         const char* ticket, const char* job) {
+                         const char* ticket, const char* job,
+                         const char* url) {
   char* s = json_string(script);
   char* t = json_string(ticket);
   char* j = json_string(job);
-  if (!s || !t || !j) {
+  char* u = json_string(url ? url : "");
+  if (!s || !t || !j || !u) {
     free(s);
     free(t);
     free(j);
+    free(u);
     return NULL;
   }
   const char* root = strchr(settings, '{');
@@ -108,6 +127,7 @@ static char* inject_join(const char* settings, const char* script,
     free(s);
     free(t);
     free(j);
+    free(u);
     return NULL;
   }
   const size_t root_off = (size_t)(root - settings) + 1;
@@ -119,13 +139,14 @@ static char* inject_join(const char* settings, const char* script,
     if (brace) app_off = (size_t)(brace - settings) + 1;
   }
 
-  const size_t add = strlen(s) + strlen(t) + strlen(j) + 96;
+  const size_t add = strlen(s) + strlen(t) + strlen(j) + strlen(u) + 160;
   const size_t cap = strlen(settings) + 2 * add + 1;
   char* out = (char*)malloc(cap);
   if (!out) {
     free(s);
     free(t);
     free(j);
+    free(u);
     return NULL;
   }
   size_t w = 0;
@@ -137,13 +158,15 @@ static char* inject_join(const char* settings, const char* script,
   APPEND(settings, root_off);
   int wrote = snprintf(out + w, cap - w,
                        "\"JoinScript\":%s,\"JoinTicket\":%s,\"JobId\":%s,"
-                       "\"AuthenticationTicket\":\"\",",
-                       s, t, j);
+                       "\"AuthenticationTicket\":\"\","
+                       "\"JoinScriptUrl\":%s,\"joinScriptUrl\":%s,",
+                       s, t, j, u, u);
   if (wrote < 0 || (size_t)wrote >= cap - w) {
     free(out);
     free(s);
     free(t);
     free(j);
+    free(u);
     return NULL;
   }
   w += (size_t)wrote;
@@ -151,8 +174,9 @@ static char* inject_join(const char* settings, const char* script,
     APPEND(settings + root_off, app_off - root_off);
     wrote = snprintf(out + w, cap - w,
                      "\"JoinScript\":%s,\"JoinTicket\":%s,\"JobId\":%s,"
-                     "\"AuthenticationTicket\":\"\",",
-                     s, t, j);
+                     "\"AuthenticationTicket\":\"\","
+                     "\"JoinScriptUrl\":%s,\"joinScriptUrl\":%s,",
+                     s, t, j, u, u);
     if (wrote < 0 || (size_t)wrote >= cap - w) {
       free(out);
       free(s);
@@ -170,6 +194,7 @@ static char* inject_join(const char* settings, const char* script,
   free(s);
   free(t);
   free(j);
+  free(u);
   return out;
 }
 #endif
@@ -208,6 +233,7 @@ int weblox_prepare(w2c_WebClient* inst) {
   // The engine's 1ef build expects the page's GameLaunch pre-join.  Do it
   // before set_preloaded_flags so the first join sees the settings.
   char* injected = NULL;
+  int64_t auth_user_id = 0;
 #ifdef WEBLOX_USE_HTTP
   const char* cookie_file = getenv("WC_COOKIE_FILE");
   const char* cookie_inline = getenv("WC_COOKIE");
@@ -215,20 +241,25 @@ int weblox_prepare(w2c_WebClient* inst) {
     char* join_script = NULL;
     char* join_ticket = NULL;
     char* job_id = NULL;
-    if (weblox_http_prefetch_join(place, &join_script, &join_ticket, &job_id) ==
-        0) {
-      injected = inject_join(settings, join_script, join_ticket, job_id);
+    char* join_url = NULL;
+    if (weblox_http_prefetch_join(place, &join_script, &join_ticket, &job_id,
+                                  &join_url) == 0) {
+      injected = inject_join(settings, join_script, join_ticket, job_id,
+                             join_url);
+      auth_user_id = join_user_id(join_script);
       if (injected) {
         fprintf(stderr,
                 "[prep] gamejoin injected: JoinScript=%zu B JobId=%s "
-                "JoinTicket=%zu B\n",
-                strlen(join_script), job_id, strlen(join_ticket));
+                "JoinTicket=%zu B JoinScriptUrl=%zu B\n",
+                strlen(join_script), job_id, strlen(join_ticket),
+                join_url ? strlen(join_url) : 0);
         settings = injected;
       }
     }
     free(join_script);
     free(join_ticket);
     free(job_id);
+    free(join_url);
   }
 #endif
 
@@ -247,6 +278,9 @@ int weblox_prepare(w2c_WebClient* inst) {
     // The page passes the settings blob as a guest std::string struct.
     failures += !call(inst, "set_preloaded_flags", weblox_arg_string(settings));
     failures += !call(inst, "set_place_id", weblox_arg_i64(place));
+    if (auth_user_id > 0)
+      failures += !call(inst, "set_authenticated_user_id",
+                        weblox_arg_i64(auth_user_id));
   } else {
     fprintf(stderr, "[prep] WC_NOBIND: skipping embind configuration\n");
   }

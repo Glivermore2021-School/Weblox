@@ -186,6 +186,7 @@ u32 w2c_env_emscripten_websocket_new(struct w2c_env* env, u32 attrs) {
   if (!url_ptr) return (u32)-5;
   const char* url = guest_str(url_ptr);
   if (!*url) return (u32)-5;
+  fprintf(stderr, "[ws] new %s\n", url);
 
   int slot = -1;
   for (int i = 0; i < WS_MAX; ++i)
@@ -354,11 +355,14 @@ void weblox_websocket_pump(void) {
         w->added = 0;
         if (msg->data.result == CURLE_OK) {
           w->state = 2;
+          fprintf(stderr, "[ws] open %s\n", w->url ? w->url : "(null)");
           u32 ev = alloc_event(16);
           invoke(w->onopen, w->user_open, ev);
           free_event(ev);
         } else {
           w->state = 0;
+          fprintf(stderr, "[ws] error %d %s\n", (int)msg->data.result,
+                  w->url ? w->url : "(null)");
           fire_error(w);
           cleanup(w);
         }

@@ -526,10 +526,12 @@ static void uuid4(char out[37]) {
 }
 
 int weblox_http_prefetch_join(int64_t place, char** join_script,
-                              char** join_ticket, char** job_id) {
+                              char** join_ticket, char** job_id,
+                              char** join_url) {
   if (join_script) *join_script = NULL;
   if (join_ticket) *join_ticket = NULL;
   if (job_id) *job_id = NULL;
+  if (join_url) *join_url = NULL;
   const char* cookie = cookie_value();
   if (!cookie || !*cookie) {
     fprintf(stderr, "[http] gamejoin skipped: no WC_COOKIE_FILE\n");
@@ -634,25 +636,30 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
     yyjson_val* js = yyjson_obj_get(root, "joinScript");
     const char* jt = yyjson_get_str(yyjson_obj_get(root, "joinTicket"));
     const char* job = yyjson_get_str(yyjson_obj_get(root, "jobId"));
+    const char* ju = yyjson_get_str(yyjson_obj_get(root, "joinScriptUrl"));
     if (status == 2 && yyjson_is_obj(js)) {
       size_t js_len = 0;
       char* out_js = yyjson_val_write(js, 0, &js_len);
       char* out_jt = dup_str(jt ? jt : "");
       char* out_job = dup_str(job ? job : "");
-      if (out_js && out_jt && out_job) {
+      char* out_ju = dup_str(ju ? ju : "");
+      if (out_js && out_jt && out_job && out_ju) {
         if (join_script) *join_script = out_js;
         if (join_ticket) *join_ticket = out_jt;
         if (job_id) *job_id = out_job;
+        if (join_url) *join_url = out_ju;
         fprintf(stderr,
                 "[http] gamejoin status=2 http=%ld joinScript=%zu jobId=%d "
-                "joinTicket=%d fqdn=%s\n",
-                code, js_len, job && *job, jt && *jt, g_last_fqdn);
+                "joinTicket=%d joinScriptUrl=%zu fqdn=%s\n",
+                code, js_len, job && *job, jt && *jt, ju ? strlen(ju) : 0,
+                g_last_fqdn);
         yyjson_doc_free(doc);
         return 0;
       }
       free(out_js);
       free(out_jt);
       free(out_job);
+      free(out_ju);
     }
     fprintf(stderr, "[http] gamejoin status=%d http=%ld (attempt %d)\n", status,
             code, attempt + 1);
