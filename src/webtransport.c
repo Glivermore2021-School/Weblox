@@ -126,6 +126,7 @@ typedef struct {
   int handshake_done;
   int connect_sent;
   int connect_status; /* HTTP/3 :status of the CONNECT response, -1 if absent */
+  char draft[16];     /* sec-webtransport-http3-draft response, empty if absent */
   unsigned char pkt[WT_PKT_LEN];
   struct sockaddr_storage remote;
   socklen_t remote_len;
@@ -400,15 +401,23 @@ static int wt_h3_recv_header(nghttp3_conn* h3, int64_t stream_id,
   wt_conn* c = (wt_conn*)conn_user_data;
   if (!c || stream_id != c->connect_stream) return 0;
   nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
-  if (n.len != 7 || memcmp(n.base, ":status", 7) != 0) return 0;
   nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
-  int status = 0;
-  for (size_t i = 0; i < v.len; ++i) {
-    if (v.base[i] < '0' || v.base[i] > '9') { status = -1; break; }
-    status = status * 10 + (v.base[i] - '0');
-    if (status > 999) { status = -1; break; }
+  if (n.len == 7 && memcmp(n.base, ":status", 7) == 0) {
+    int status = 0;
+    for (size_t i = 0; i < v.len; ++i) {
+      if (v.base[i] < '0' || v.base[i] > '9') { status = -1; break; }
+      status = status * 10 + (v.base[i] - '0');
+      if (status > 999) { status = -1; break; }
+    }
+    c->connect_status = (v.len && status > 99) ? status : -1;
+    return 0;
   }
-  c->connect_status = (v.len && status > 99) ? status : -1;
+  /* draft-02 section 6: the server selects the version with this header. */
+  if (n.len == 28 && memcmp(n.base, "sec-webtransport-http3-draft", 28) == 0) {
+    size_t k = v.len < sizeof c->draft - 1 ? v.len : sizeof c->draft - 1;
+    memcpy(c->draft, v.base, k);
+    c->draft[k] = '\0';
+  }
   return 0;
 }
 
@@ -427,6 +436,8 @@ static int wt_h3_end_headers(nghttp3_conn* h3, int64_t stream_id, int fin,
     wt_signal_connect_error(c, -4);
     return 0;
   }
+  fprintf(stderr, "[wt] CONNECT accepted: status=%d draft=%s\n",
+          c->connect_status, c->draft[0] ? c->draft : "(none)");
   wt_signal_connect_success(c);
   return 0;
 }
@@ -510,14 +521,26 @@ static int wt_open_h3_connect(wt_conn* c) {
     if (!c->streams[i]) { c->streams[i] = sid; break; }
 
   char authority[WT_HOST_LEN + 16];
-  snprintf(authority, sizeof authority, "%s:%u", c->host, c->port);
+  snprintf(authority, sizeof authority, "%s", c->host);
+  char origin[WT_HOST_LEN + 16];
+  snprintf(origin, sizeof origin, "https://%s", c->host);
+  /* Measured against Roblox/qdmux: extended CONNECT on path
+   * `/wt?X-Rbx-Capabilities=<caps>` with `:protocol webtransport` and
+   * origin/UA is accepted (`:status 200`); `/wt?cap=` is rejected with 400.
+   * Chrome's draft-02 client (QUICHE) sends the request header
+   * `sec-webtransport-http3-draft02: 1`; the response header is
+   * `sec-webtransport-http3-draft: draft02`.  qdmux does not enforce either:
+   * draft-02-only, draft-07-only and no WebTransport SETTINGS all returned
+   * 200 in the 2026-12-02 probe.  Use Chrome's shape anyway. */
   nghttp3_nv nva[] = {
       wt_nv(":method", "CONNECT"),
       wt_nv(":scheme", "https"),
       wt_nv(":authority", authority),
       wt_nv(":path", c->path),
-      wt_nv("sec-webtransport-http3-draft", "draft02"),
-      wt_nv("user-agent", "weblox/1.0"),
+      wt_nv(":protocol", "webtransport"),
+      wt_nv("sec-webtransport-http3-draft02", "1"),
+      wt_nv("origin", origin),
+      wt_nv("user-agent", "Roblox/WinInet"),
   };
   /* A NULL data reader would put FIN on the CONNECT stream; use a reader that
    * reports WOULDBLOCK when no payload is queued so the session stays open. */
@@ -850,6 +873,11 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
   h3cb.rand = wt_h3_rand;
   nghttp3_settings h3settings;
   nghttp3_settings_default(&h3settings);
+  /* RFC 9220 extended CONNECT and RFC 9297 HTTP/3 datagrams.  nghttp3 1.19
+   * has no API for draft-02's SETTINGS_ENABLE_WEBTRANSPORT (0x2b603742); see
+   * docs/JOIN.md for that remaining gap. */
+  h3settings.enable_connect_protocol = 1;
+  h3settings.h3_datagram = 1;
   rv = nghttp3_conn_client_new(&conn->h3, &h3cb, &h3settings, NULL, conn);
   if (rv != 0) {
     fprintf(stderr, "[wt] h3 client: %s\n", nghttp3_strerror(rv));
@@ -1110,4 +1138,35 @@ void wt_pump(void) {
 #else
   wt_log_once("wt_pump (QUIC I/O loop)");
 #endif
+}
+
+/* 0.749 adds an asynchronous WebTransport capability probe.  The browser
+ * implementation constructs `new WebTransport(url, {allowPooling:false,
+ * requireUnreliable:true})`, races `ready` against a timeout, and stores one of
+ * "unsupported", "invalid_url", "failed", "timed_out" or "succeeded".  The
+ * engine later takes that string into guest memory.  The native host has a
+ * real QUIC/h3 backend, so report success here and let the actual connect
+ * import exercise it. */
+static char g_wt_probe_result[16];
+static int g_wt_probe_pending;
+
+void w2c_env_js_web_client_start_webtransport_probe(struct w2c_env* env,
+                                                    u32 url, u32 timeout_ms) {
+  (void)env;
+  (void)url;
+  (void)timeout_ms;
+  memcpy(g_wt_probe_result, "succeeded", sizeof "succeeded");
+  g_wt_probe_pending = 1;
+  fprintf(stderr, "[wt] probe: succeeded\n");
+}
+
+u32 w2c_env_js_web_client_take_webtransport_probe_result(struct w2c_env* env,
+                                                         u32 ptr, u32 len) {
+  (void)env;
+  if (!g_wt_probe_pending) return 0;
+  g_wt_probe_pending = 0;
+  size_t n = strlen(g_wt_probe_result);
+  if (n > len) n = len;
+  if (n) memcpy(guest_ptr(ptr, n), g_wt_probe_result, n);
+  return 1;
 }
