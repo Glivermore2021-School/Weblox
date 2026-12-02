@@ -149,6 +149,16 @@ reported `[ws] error 22` and SignalR timed out; the same empty-id attempt also
 happens without that call, so the host does not use it for normal joins. No
 SignalR `negotiate` request appears in `[http]`.
 
+### First all-platform 0.749 O0 host package
+
+`build-host` run `46943940266` (2026-12-02, `engine_mode=prebuilt`,
+`engine_opt=O0`, commit `48cf51c`) passed all three package jobs: linux 6m 00s,
+windows 6m 07s, macOS 5m 55s. Artifacts: `host-linux-x64` 139,678,989 B,
+`host-macos-arm64` 153,011,804 B, `host-windows-x64` 161,903,443 B. Each job
+completed `Configure`, `Build`, `Test`, `Install`, `Package` and `Check the
+installed package`; this is the first successful all-platform host package on
+0.749.
+
 ### Friend fork comparison (`~/WEBBLOX`)
 
 The local `~/WEBBLOX` tree is a read-only prior-art fork, not part of this
