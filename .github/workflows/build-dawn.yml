@@ -80,11 +80,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ../stage/include/webgpu ../stage/include/dawn ../stage/lib
-          test -f out/Release/gen/include/webgpu/webgpu.h
-          cp out/Release/gen/include/webgpu/webgpu.h ../stage/include/webgpu/
-          if [ -d out/Release/gen/include/dawn ]; then
-            cp -r out/Release/gen/include/dawn/. ../stage/include/dawn/
-          fi
+          # include/webgpu/webgpu.h is a forwarding header that includes
+          # "dawn/webgpu.h"; the latter is generated under gen/include/dawn.
+          test -f include/webgpu/webgpu.h
+          cp include/webgpu/webgpu.h ../stage/include/webgpu/
+          test -f out/Release/gen/include/dawn/webgpu.h
+          cp -r out/Release/gen/include/dawn/. ../stage/include/dawn/
           lib=$(find out/Release -name 'libwebgpu_dawn.so' -print -quit)
           test -n "$lib"
           cp "$lib" ../stage/lib/

@@ -264,11 +264,17 @@ failed at the shared-library link with duplicate symbols
 (`dawn::AlignedAlloc`, `dawn::AlignedFree`, `dawn::ValidateCallbackMode`, …).
 The cause was `dawn_complete_static_libs=true`: it makes the `:static` target a
 complete archive, and `webgpu_dawn_shared` then links that archive plus the same
-dependency objects again. The argument is removed for the shared build; the
-next run is the measurement. The checkout and dependency sync completed in
-**15m 13s**; the compile phase reached target 1,391 in **6m 53s** before the
-link error. These are the only timings measured so far, and they are for the
-failed run, not a green build.
+dependency objects again. The argument is removed for the shared build.
+
+Second run `46986631882` (same day) built and linked
+`libwebgpu_dawn.so` successfully in **8m 08s** (all **1,403** targets) and then
+failed in the staging step: it looked for
+`out/Release/gen/include/webgpu/webgpu.h`, but the public `webgpu.h` is the
+forwarding header `include/webgpu/webgpu.h` (`#include "dawn/webgpu.h"`), and
+the generated file is `out/Release/gen/include/dawn/webgpu.h`. The stage step
+now copies those two paths. That run's whole job took **25m 10s**; the checkout
+and `gclient sync` dominate. These are timings for the failed runs, not a green
+build, and the install tree has still not been measured.
 
 A real WebGPU backend is enabled only when a linkable `webgpu_dawn` library is
 found (`-DWEBLOX_DAWN_LIBRARY=/path/to/libwebgpu_dawn.so`) together with its
