@@ -43,11 +43,11 @@ regenerated and pinned: `WC.h` 290,078 B / `5f58ea91…`, 349 imports (7 new),
 32 TUs / 2,409,937,745 B, and `generated-c.tar.zst` `683533f2…`. All three
 platforms have published O0 static archives (run `46934440397`), each carrying
 the same `WC.h`; they are pinned in `deps/pins.env`. The import audit leaves
-**5 stubs**, all new in 0.749: `rbx_opfs_category_list`,
+**0 stubs**; the five imports new in 0.749 (`rbx_opfs_category_list`,
 `rbx_opfs_delete_old_cache`, `clear_crash_attribute`,
 `emscripten_get_visibility_status` and
-`emscripten_set_visibilitychange_callback_on_thread`. The two WebTransport
-probe imports are implemented. The 0.749 O3 archives do
+`emscripten_set_visibilitychange_callback_on_thread`) are implemented. The two
+WebTransport probe imports are implemented. The 0.749 O3 archives do
 not exist yet, so `prebuilt` O3 still selects the 1ef set and must not be paired
 with this header. The build lever to take for the O3 run is `opt=O3,
 wc0_opt=O0`: **2.23x** on linux-x64 (1 h 38 m -> 44 m) and **2.92x** on
@@ -64,6 +64,22 @@ Two traps, both verified:
   `/games/start?placeId=1818` page is a 4,623 B Next.js shell whose
   `__NEXT_DATA__` has empty `pageProps`; the join runs in its client chunks. It
   is resolved at runtime by the page's own loader. Do not scrape it.
+
+### Recovered runtime trap: unaligned shared atomic
+
+Measured 2026-12-02 under gdb on the 0.749 O0 archive. `wasm_rt_trap` fired
+with `WASM_RT_TRAP_UNALIGNED` (9) from
+`i64_atomic_load_shared_unchecked` ← `i64_atomic_load_shared` ←
+`w2c_WebClient_f146299` ← `f146298` ← `f4569` ← `f4597` ← `f553` ←
+`main_loop_iteration`. The guest address was `0xf78906` (`6 mod 8`), so the
+8-byte atomic load was unaligned. The surrounding bytes contain a 2-byte
+prefix followed by three host PIE pointers at `+6`, `+14` and `+22`
+(`0x55559053cc20`, `0x55558fcfadb0`, `0x55559053cbb8`), i.e. a native
+64-bit-pointer object copied into a wasm32 slot. `weblox_deferred_service`
+catches the trap and the root continues, so it is not the start blocker. The
+writer is unidentified; no generated C or `WC-impl.h` was edited. The dump
+above is the durable record; `--trap-trace` reproduces the backtrace on a new
+run.
 
 ## Release assets
 

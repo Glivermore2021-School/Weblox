@@ -16,6 +16,11 @@ void webgpu_shutdown(void);
 // Opaque WGPUInstance, for future surface/swap-chain integration.
 void* webgpu_instance_handle(void);
 
+// Handle for the device created by webgpu_init(), in the same object table the
+// wgpu*/emwgpu* imports use.  This is what `emscripten_webgpu_get_device`
+// returns to the engine; 0 means no device.
+u32 webgpu_device_handle(void);
+
 // Create a WGPU surface from a native window handle.  `display` is used on
 // X11/Wayland and ignored elsewhere.  Returns false when Dawn or the platform
 // surface descriptor is unavailable; the layer stays inert in that case.

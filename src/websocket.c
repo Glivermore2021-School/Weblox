@@ -9,6 +9,7 @@
 #include "guest.h"
 #include "websocket.h"
 #include "abort_debug.h"
+#include "ua.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -200,6 +201,9 @@ u32 w2c_env_emscripten_websocket_new(struct w2c_env* env, u32 attrs) {
   memset(w, 0, sizeof *w);
   w->easy = curl_easy_init();
   if (!w->easy) return (u32)-1;
+  /* The browser supplies the UA on the upgrade request; curl must not send
+   * its own `curl/x.y` string. */
+  curl_easy_setopt(w->easy, CURLOPT_USERAGENT, weblox_user_agent());
   w->url = dup_string(url);
   if (!w->url) {
     cleanup(w);

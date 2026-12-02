@@ -193,9 +193,11 @@ u32 w2c_env_emscripten_webgpu_get_device(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_emscripten_webgpu_get_device",
                            (u64)(uintptr_t)env);
   (void)env;
-  /* The guest sees a JS object handle, not a Dawn pointer; with no JS handle
-   * table the only faithful answer is "no device". */
-  return 0;
+  /* The guest sees a JS object handle.  Return the handle for the device the
+   * host created; 0 means the browser would have rejected `navigator.gpu`. */
+  u32 handle = webgpu_device_handle();
+  fprintf(stderr, "[gpu] emscripten_webgpu_get_device -> %u\n", handle);
+  return handle;
 }
 
 void w2c_env_exit(struct w2c_env* env, u32 code) {

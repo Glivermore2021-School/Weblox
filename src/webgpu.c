@@ -45,6 +45,7 @@ static WGPUInstance g_instance;
 static WGPUAdapter g_adapter;
 static WGPUDevice g_device;
 static WGPUQueue g_queue;
+static u32 g_device_handle;
 static volatile int g_adapter_done, g_device_done;
 static int g_adapter_status = -1, g_device_status = -1;
 #endif
@@ -153,21 +154,24 @@ static f64 g_f64(u32 addr) {
  * at offset 4 in every descriptor (after nextInChain).  The native API may want
  * a NUL-terminated string or a StringView; both are produced from a small ring
  * of copies so a call can hold two labels at once. */
-static char g_labels[8][256];
+static char g_labels[128][256];
 static unsigned g_label_i;
 
-static const char* g_label(u32 desc) {
-  if (!desc) return NULL;
-  u32 ptr = g_u32(desc + 4);
-  u32 len = g_u32(desc + 8);
+static const char* g_label_at(u32 sv) {
+  u32 ptr = g_u32(sv);
+  u32 len = g_u32(sv + 4);
   if (!ptr) return NULL;
   const unsigned char* src = guest_ptr(ptr, len ? len : 1);
   if (!src) return NULL;
-  char* out = g_labels[g_label_i++ & 7u];
+  char* out = g_labels[g_label_i++ & 127u];
   size_t n = len < sizeof g_labels[0] - 1 ? len : sizeof g_labels[0] - 1;
   memcpy(out, src, n);
   out[n] = '\0';
   return out;
+}
+
+static const char* g_label(u32 desc) {
+  return desc ? g_label_at(desc + 4) : NULL;
 }
 
 #if defined(WGPU_STRLEN)
@@ -183,6 +187,175 @@ static WGPUStringView g_sv(const char* s) {
 #endif
 
 static int gpu_label_is_null(const char* s) { return s == NULL; }
+
+/* Pipeline descriptors are deeply nested and hold pointers; the native structs
+ * point into these arrays for the duration of one create call.  The guest
+ * layout is the one decoded by the loader's makeRenderPipelineDesc (see
+ * docs/IMPORTS.md). */
+#define GPU_MAX_CONSTANTS 64
+#define GPU_MAX_VBUFS 8
+#define GPU_MAX_ATTRS 8
+#define GPU_MAX_TARGETS 8
+
+static WGPUConstantEntry g_vconst[GPU_MAX_CONSTANTS];
+static WGPUConstantEntry g_fconst[GPU_MAX_CONSTANTS];
+static WGPUConstantEntry g_cconst[GPU_MAX_CONSTANTS];
+static WGPUVertexBufferLayout g_vbufs[GPU_MAX_VBUFS];
+static WGPUVertexAttribute g_vattrs[GPU_MAX_VBUFS][GPU_MAX_ATTRS];
+static WGPUColorTargetState g_targets[GPU_MAX_TARGETS];
+static WGPUBlendState g_blends[GPU_MAX_TARGETS];
+static WGPUDepthStencilState g_depth;
+static WGPUFragmentState g_fragment;
+
+static size_t gpu_constants(u32 count, u32 ptr, WGPUConstantEntry* out,
+                            size_t cap) {
+  if (count > cap) count = (u32)cap;
+  for (u32 i = 0; i < count; ++i) {
+    u32 s = ptr + i * 24;
+    memset(&out[i], 0, sizeof out[i]);
+    out[i].key = GPU_LABEL(g_label_at(s + 4));
+    out[i].value = g_f64(s + 16);
+  }
+  return count;
+}
+
+static void gpu_blend_component(u32 p, WGPUBlendComponent* c) {
+  c->operation = (WGPUBlendOperation)g_u32(p);
+  c->srcFactor = (WGPUBlendFactor)g_u32(p + 4);
+  c->dstFactor = (WGPUBlendFactor)g_u32(p + 8);
+}
+
+static size_t gpu_vertex_attrs(u32 count, u32 ptr, WGPUVertexAttribute* out,
+                               size_t cap) {
+  if (count > cap) count = (u32)cap;
+  for (u32 i = 0; i < count; ++i) {
+    u32 s = ptr + i * 24;
+    memset(&out[i], 0, sizeof out[i]);
+    out[i].format = (WGPUVertexFormat)g_u32(s + 4);
+    out[i].offset = g_u64(s + 8);
+    out[i].shaderLocation = g_u32(s + 16);
+  }
+  return count;
+}
+
+static size_t gpu_vertex_layouts(u32 count, u32 ptr) {
+  if (count > GPU_MAX_VBUFS) count = GPU_MAX_VBUFS;
+  for (u32 i = 0; i < count; ++i) {
+    u32 s = ptr + i * 24;
+    memset(&g_vbufs[i], 0, sizeof g_vbufs[i]);
+    g_vbufs[i].stepMode = (WGPUVertexStepMode)g_u32(s + 4);
+    g_vbufs[i].arrayStride = g_u64(s + 8);
+    size_t na = gpu_vertex_attrs(g_u32(s + 16), g_u32(s + 20), g_vattrs[i],
+                                 GPU_MAX_ATTRS);
+    g_vbufs[i].attributeCount = na;
+    g_vbufs[i].attributes = na ? g_vattrs[i] : NULL;
+  }
+  return count;
+}
+
+static size_t gpu_color_targets(u32 count, u32 ptr) {
+  if (count > GPU_MAX_TARGETS) count = GPU_MAX_TARGETS;
+  for (u32 i = 0; i < count; ++i) {
+    u32 s = ptr + i * 24;
+    memset(&g_targets[i], 0, sizeof g_targets[i]);
+    g_targets[i].format = (WGPUTextureFormat)g_u32(s + 4);
+    u32 blend = g_u32(s + 8);
+    if (blend) {
+      memset(&g_blends[i], 0, sizeof g_blends[i]);
+      gpu_blend_component(blend, &g_blends[i].color);
+      gpu_blend_component(blend + 12, &g_blends[i].alpha);
+      g_targets[i].blend = &g_blends[i];
+    }
+    g_targets[i].writeMask = (WGPUColorWriteMask)g_u32(s + 16);
+  }
+  return count;
+}
+
+static void gpu_stencil_face(u32 p, WGPUStencilFaceState* s) {
+  memset(s, 0, sizeof *s);
+  s->compare = (WGPUCompareFunction)g_u32(p);
+  s->failOp = (WGPUStencilOperation)g_u32(p + 4);
+  s->depthFailOp = (WGPUStencilOperation)g_u32(p + 8);
+  s->passOp = (WGPUStencilOperation)g_u32(p + 12);
+}
+
+static WGPURenderPipelineDescriptor gpu_render_pipeline_desc(u32 p) {
+  WGPURenderPipelineDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  d.layout = (WGPUPipelineLayout)gpu_get(g_u32(p + 12));
+
+  u32 v = p + 16;
+  d.vertex.module = (WGPUShaderModule)gpu_get(g_u32(v + 4));
+  d.vertex.entryPoint = GPU_LABEL(g_label_at(v + 8));
+  size_t nc = gpu_constants(g_u32(v + 16), g_u32(v + 20), g_vconst,
+                            GPU_MAX_CONSTANTS);
+  d.vertex.constantCount = nc;
+  d.vertex.constants = nc ? g_vconst : NULL;
+  size_t nb = gpu_vertex_layouts(g_u32(v + 24), g_u32(v + 28));
+  d.vertex.bufferCount = nb;
+  d.vertex.buffers = nb ? g_vbufs : NULL;
+
+  u32 pr = p + 48;
+  d.primitive.topology = (WGPUPrimitiveTopology)g_u32(pr + 4);
+  d.primitive.stripIndexFormat = (WGPUIndexFormat)g_u32(pr + 8);
+  d.primitive.frontFace = (WGPUFrontFace)g_u32(pr + 12);
+  d.primitive.cullMode = (WGPUCullMode)g_u32(pr + 16);
+  d.primitive.unclippedDepth = g_u32(pr + 20) != 0;
+
+  u32 ds = g_u32(p + 72);
+  if (ds) {
+    memset(&g_depth, 0, sizeof g_depth);
+    g_depth.format = (WGPUTextureFormat)g_u32(ds + 4);
+    g_depth.depthWriteEnabled =
+        g_u32(ds + 8) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+    g_depth.depthCompare = (WGPUCompareFunction)g_u32(ds + 12);
+    gpu_stencil_face(ds + 16, &g_depth.stencilFront);
+    gpu_stencil_face(ds + 32, &g_depth.stencilBack);
+    g_depth.stencilReadMask = g_u32(ds + 48);
+    g_depth.stencilWriteMask = g_u32(ds + 52);
+    g_depth.depthBias = (int32_t)g_u32(ds + 56);
+    g_depth.depthBiasSlopeScale = g_f32(ds + 60);
+    g_depth.depthBiasClamp = g_f32(ds + 64);
+    d.depthStencil = &g_depth;
+  }
+
+  u32 ms = p + 76;
+  d.multisample.count = g_u32(ms + 4);
+  d.multisample.mask = g_u32(ms + 8);
+  d.multisample.alphaToCoverageEnabled = g_u32(ms + 12) != 0;
+
+  u32 f = g_u32(p + 92);
+  if (f) {
+    memset(&g_fragment, 0, sizeof g_fragment);
+    g_fragment.module = (WGPUShaderModule)gpu_get(g_u32(f + 4));
+    g_fragment.entryPoint = GPU_LABEL(g_label_at(f + 8));
+    size_t fc = gpu_constants(g_u32(f + 16), g_u32(f + 20), g_fconst,
+                              GPU_MAX_CONSTANTS);
+    g_fragment.constantCount = fc;
+    g_fragment.constants = fc ? g_fconst : NULL;
+    size_t nt = gpu_color_targets(g_u32(f + 24), g_u32(f + 28));
+    g_fragment.targetCount = nt;
+    g_fragment.targets = nt ? g_targets : NULL;
+    d.fragment = &g_fragment;
+  }
+  return d;
+}
+
+static WGPUComputePipelineDescriptor gpu_compute_pipeline_desc(u32 p) {
+  WGPUComputePipelineDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.label = GPU_LABEL(g_label(p));
+  d.layout = (WGPUPipelineLayout)gpu_get(g_u32(p + 12));
+  u32 c = p + 16;
+  d.compute.module = (WGPUShaderModule)gpu_get(g_u32(c + 4));
+  d.compute.entryPoint = GPU_LABEL(g_label_at(c + 8));
+  size_t nc = gpu_constants(g_u32(c + 16), g_u32(c + 20), g_cconst,
+                            GPU_MAX_CONSTANTS);
+  d.compute.constantCount = nc;
+  d.compute.constants = nc ? g_cconst : NULL;
+  return d;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Descriptor decoding                                                        */
@@ -531,8 +704,10 @@ bool webgpu_init(void) {
     return false;
   }
   g_queue = wgpuDeviceGetQueue(g_device);
+  g_device_handle = gpu_put(g_device, 0);
   g_ready = 1;
-  fprintf(stderr, "[gpu] WebGPU instance/adapter/device ready\n");
+  fprintf(stderr, "[gpu] WebGPU instance/adapter/device ready (handle=%u)\n",
+          g_device_handle);
   return true;
 #else
   gpu_log_once("webgpu_init (no WebGPU library linked)");
@@ -547,6 +722,14 @@ void* webgpu_instance_handle(void) {
   return (void*)g_instance;
 #else
   return NULL;
+#endif
+}
+
+u32 webgpu_device_handle(void) {
+#if defined(WEBLOX_HAVE_DAWN)
+  return g_ready ? g_device_handle : 0;
+#else
+  return 0;
 #endif
 }
 
@@ -623,6 +806,77 @@ typedef struct {
   const u64* args;
 } gpu_call;
 
+/* Buffer mapping.  The browser glue allocates a guest copy in
+ * `emwgpuBufferGetConstMappedRange` and frees it on `emwgpuBufferUnmap`
+ * (`bufferOnUnmaps` in WebClient-beta.js); mirror that here. */
+typedef struct {
+  u32 buffer;
+  u32 guest;
+} gpu_map_alloc;
+
+static gpu_map_alloc g_maps[256];
+static unsigned g_map_count;
+static volatile int g_map_done;
+static int g_map_status;
+
+#if defined(WGPU_STRLEN)
+static void on_buffer_map(WGPUMapAsyncStatus status, WGPUStringView message,
+                          void* u1, void* u2) {
+  (void)message; (void)u1; (void)u2;
+  g_map_status = (int)status;
+  g_map_done = 1;
+}
+#endif
+
+static void gpu_unmap_guest_copies(u32 buffer) {
+  if (!weblox_instance) return;
+  for (unsigned i = 0; i < g_map_count;) {
+    if (g_maps[i].buffer == buffer) {
+      w2c_WebClient_free(weblox_instance, g_maps[i].guest);
+      g_maps[i] = g_maps[--g_map_count];
+    } else {
+      ++i;
+    }
+  }
+}
+
+static u32 gpu_get_const_mapped_range(u32 handle, u32 offset, u32 size) {
+  if (!weblox_instance) return 0;
+  WGPUBuffer b = (WGPUBuffer)gpu_get(handle);
+  if (!b) return 0;
+  size_t map_size = (size == 0xFFFFFFFFu) ? WGPU_WHOLE_MAP_SIZE : (size_t)size;
+  const void* src = wgpuBufferGetConstMappedRange(b, offset, map_size);
+  if (!src) {
+    gpu_log_once("BufferGetConstMappedRange (not mapped)");
+    return 0;
+  }
+  size_t len = (map_size == WGPU_WHOLE_MAP_SIZE)
+                   ? (size_t)(wgpuBufferGetSize(b) - offset)
+                   : map_size;
+  if (!len || len > 256u * 1024u * 1024u) {
+    gpu_log_once("BufferGetConstMappedRange (bad size)");
+    return 0;
+  }
+  u32 guest = w2c_WebClient_malloc(weblox_instance, (u32)len);
+  if (!guest) return 0;
+  unsigned char* dst = guest_ptr(guest, len);
+  if (!dst) {
+    w2c_WebClient_free(weblox_instance, guest);
+    return 0;
+  }
+  memcpy(dst, src, len);
+  if (g_map_count < sizeof g_maps / sizeof g_maps[0]) {
+    g_maps[g_map_count].buffer = handle;
+    g_maps[g_map_count].guest = guest;
+    ++g_map_count;
+  } else {
+    gpu_log_once("buffer map table full");
+    w2c_WebClient_free(weblox_instance, guest);
+    return 0;
+  }
+  return guest;
+}
+
 /* Creation helpers shared by the wgpu* (host-allocated handle) and emwgpu*
  * (engine-supplied handle) families. */
 static u32 gpu_new_buffer(WGPUDevice dev, u32 desc, u32 want) {
@@ -682,6 +936,7 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   const u32 a1 = argc > 1 ? (u32)args[1] : 0;
   const u32 a2 = argc > 2 ? (u32)args[2] : 0;
   const u32 a3 = argc > 3 ? (u32)args[3] : 0;
+  const u32 a4 = argc > 4 ? (u32)args[4] : 0;
   const u32 a5 = argc > 5 ? (u32)args[5] : 0;
   WGPUDevice dev = g_device;
 
@@ -751,10 +1006,15 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     WGPUPipelineLayoutDescriptor d = gpu_pl_desc(a1, l, 16, &nl);
     return gpu_put(wgpuDeviceCreatePipelineLayout(dev, &d), 0);
   }
-  if (!strcmp(n, "DeviceCreateRenderPipeline") ||
-      !strcmp(n, "DeviceCreateComputePipeline")) {
-    gpu_log_once("pipeline descriptor translation");
-    return 0;
+  if (!strcmp(n, "DeviceCreateRenderPipeline")) {
+    if (!dev) { gpu_log_once("DeviceCreateRenderPipeline (no device)"); return 0; }
+    WGPURenderPipelineDescriptor d = gpu_render_pipeline_desc(a1);
+    return gpu_put(wgpuDeviceCreateRenderPipeline(dev, &d), 0);
+  }
+  if (!strcmp(n, "DeviceCreateComputePipeline")) {
+    if (!dev) { gpu_log_once("DeviceCreateComputePipeline (no device)"); return 0; }
+    WGPUComputePipelineDescriptor d = gpu_compute_pipeline_desc(a1);
+    return gpu_put(wgpuDeviceCreateComputePipeline(dev, &d), 0);
   }
   if (!strcmp(n, "DeviceCreateQuerySet")) {
     if (!dev) { gpu_log_once("DeviceCreateQuerySet (no device)"); return 0; }
@@ -1067,12 +1327,47 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   }
   if (!strcmp(n, "BufferUnmap")) {
     WGPUBuffer b = (WGPUBuffer)gpu_get(a0);
-    if (b) wgpuBufferUnmap(b);
+    if (b) {
+      gpu_unmap_guest_copies(a0);
+      wgpuBufferUnmap(b);
+    }
     return 0;
   }
-  if (!strcmp(n, "BufferMapAsync") || !strcmp(n, "BufferGetConstMappedRange")) {
-    gpu_log_once("buffer mapping (guest allocator)");
+  if (!strcmp(n, "BufferMapAsync")) {
+#if defined(WGPU_STRLEN)
+    WGPUBuffer b = (WGPUBuffer)gpu_get(a0);
+    if (!b) {
+      if (weblox_instance)
+        w2c_WebClient_emwgpuOnMapAsyncCompleted(
+            weblox_instance, (f64)args[1], (u32)WGPUMapAsyncStatus_Error, 0);
+      return 0;
+    }
+    g_map_done = 0;
+    g_map_status = (int)WGPUMapAsyncStatus_Error;
+    WGPUBufferMapCallbackInfo cb;
+    memset(&cb, 0, sizeof cb);
+    cb.mode = WGPUCallbackMode_AllowProcessEvents;
+    cb.callback = on_buffer_map;
+    size_t map_size = (a4 == 0xFFFFFFFFu) ? WGPU_WHOLE_MAP_SIZE : (size_t)a4;
+    wgpuBufferMapAsync(b, (WGPUMapMode)args[2], (size_t)a3, map_size, cb);
+    uint64_t start = gpu_ticks_ms();
+    while (!g_map_done && gpu_ticks_ms() - start < 5000u) {
+      wgpuInstanceProcessEvents(g_instance);
+      gpu_wait_yield();
+    }
+    u32 status = g_map_done ? (u32)g_map_status
+                            : (u32)WGPUMapAsyncStatus_Error;
+    if (weblox_instance)
+      w2c_WebClient_emwgpuOnMapAsyncCompleted(weblox_instance, (f64)args[1],
+                                              status, 0);
     return 0;
+#else
+    gpu_log_once("BufferMapAsync (old callback API)");
+    return 0;
+#endif
+  }
+  if (!strcmp(n, "BufferGetConstMappedRange")) {
+    return gpu_get_const_mapped_range(a0, a1, a2);
   }
   if (!strcmp(n, "ShaderModuleGetCompilationInfo")) {
     /* Emit an empty message list: count at +4, array pointer at +8. */

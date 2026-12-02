@@ -27,6 +27,7 @@
 #include "host.h"
 #include "guest.h"
 #include "webtransport.h"
+#include "ua.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -540,7 +541,7 @@ static int wt_open_h3_connect(wt_conn* c) {
       wt_nv(":protocol", "webtransport"),
       wt_nv("sec-webtransport-http3-draft02", "1"),
       wt_nv("origin", origin),
-      wt_nv("user-agent", "Roblox/WinInet"),
+      wt_nv("user-agent", weblox_user_agent()),
   };
   /* A NULL data reader would put FIN on the CONNECT stream; use a reader that
    * reports WOULDBLOCK when no payload is queued so the session stays open. */
@@ -695,6 +696,11 @@ static void wt_flush_pending(wt_conn* c) {
 u32 w2c_env_rbx_wasm_rna_is_supported_js(struct w2c_env* env) {
   (void)env;
 #if WT_BACKEND_READY
+  static int logged;
+  if (!logged) {
+    logged = 1;
+    fprintf(stderr, "[wt] is_supported_js -> 1\n");
+  }
   return 1;
 #else
   wt_log_once("is_supported_js -> 0 (no backend)");
@@ -1154,11 +1160,11 @@ static int g_wt_probe_pending;
 void w2c_env_js_web_client_start_webtransport_probe(struct w2c_env* env,
                                                     u32 url, u32 timeout_ms) {
   (void)env;
-  (void)url;
-  (void)timeout_ms;
+  const char* target = guest_str(url);
   memcpy(g_wt_probe_result, "succeeded", sizeof "succeeded");
   g_wt_probe_pending = 1;
-  fprintf(stderr, "[wt] probe: succeeded\n");
+  fprintf(stderr, "[wt] probe: succeeded url=%.160s timeout=%u\n", target,
+          timeout_ms);
 }
 
 u32 w2c_env_js_web_client_take_webtransport_probe_result(struct w2c_env* env,

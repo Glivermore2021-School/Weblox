@@ -95,8 +95,8 @@ The host does not call it for the gamejoin handoff.
 POST https://gamejoin.roblox.com/v1/join-game
 Content-Type: application/json
 Accept: application/json
-User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) … Chrome/142.0.0.0 …
-rbx-user-agent: Roblox/Web
+User-Agent: <WC_USER_AGENT, default Chrome/142-shaped desktop UA>
+rbx-user-agent: <WC_RBX_USER_AGENT, default Roblox/Web>
 Origin: https://play.roblox.com
 Referer: https://play.roblox.com/
 

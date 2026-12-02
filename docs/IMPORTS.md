@@ -19,8 +19,10 @@ for this header.
 | Assorted runtime | 28 | `src/misc_imports.c`, `src/imports.c` |
 
 The two remaining GPU-named hooks, `emscripten_webgpu_get_device` and
-`getWebGpuTimestampInterval`, are scalar and live in `src/misc_imports.c` (no
-device / default interval 4).
+`getWebGpuTimestampInterval`, are scalar and live in `src/misc_imports.c`.
+`emscripten_webgpu_get_device` returns the host object-table handle for the
+Dawn device created by `webgpu_init()` (`webgpu_device_handle()`), or 0 when no
+device exists; the interval hook returns the loader default 4.
 
 `tools/implemented.txt` is the authoritative skip list; CMake appends the
 feature groups (OPFS, HTTP, fibers) when those backends are built. A new import
@@ -48,10 +50,11 @@ directories are the host's equivalent of the browser's
 recursively.
 
 Symbol coverage is not semantic coverage. The WebGPU group now has the
-loader's object table and wasm32 struct decoding, but pipeline descriptors and
-buffer mapping are still missing, so the renderer preference stays
-`FFlagWasmPreferWebGPU=False` (GL path). Do not read "0 stubs" as "WebGPU
-works".
+loader's object table, wasm32 struct decoding, render/compute pipeline
+construction and buffer mapping, but a live WebGPU frame is still unmeasured
+(the engine reports `WebGPU browser device was not initialized`), so the
+renderer preference stays `FFlagWasmPreferWebGPU=False` (GL path). Do not read
+"0 stubs" as "WebGPU works".
 
 ## Time and timezone
 
@@ -195,13 +198,45 @@ Surface creation panics inside wgpu-native's GLES backend
 (`wgpu-hal-29.0.3/src/gles/egl.rs:188: BadAccess`) because SDL owns the
 process's EGL context; moving `webgpu_init()` before `weblox_window_init()` let
 the adapter/device succeed but not the surface, and `WGPU_BACKEND=vulkan` did
-not change the chosen backend. Dawn's Vulkan backend does not share this
-limitation but was not built here (its GN build needs depot_tools).
+not change the chosen backend.
 
-**Still missing:** render-pipeline and compute-pipeline descriptors are not
-translated (`makeRenderPipelineDesc` is a large nested union); those two calls
-log and return 0. Buffer mapping (`getConstMappedRange`/`mapAsync`) needs a
-guest allocator and is also logged. So WebGPU is not render-capable yet, and
+Dawn's Vulkan backend does not share that limitation. Measured 2026-12-02 with
+the `native-dawn` v0.1.6 Linux x64 prebuilt (Dawn commit
+`1e975e28f98a0285e44150a7f64b3bb89f27c719`): `webgpu_init()` reports
+`WebGPU instance/adapter/device ready (handle=1)`, `webgpu_create_surface()`
+reports `surface created`, the run exits 0, and the window process is not
+aborted. The engine still logs `Mode 4 failed: WebGPU browser device was not
+initialized`; `emscripten_webgpu_get_device` was not called in that run, so no
+pipeline or mapped buffer was exercised. This is a device-initialisation gap
+above the host facade, not a missing import or a Dawn surface failure.
+
+### Pipeline and buffer-mapping layouts
+
+`src/webgpu.c` now decodes the nested pipeline descriptors from the loader's
+`makeRenderPipelineDesc` / `makeComputePipelineDesc` and buffers from `xc` /
+`yc`. Key wasm32 offsets (from the loader bodies, not a guess):
+
+| Guest struct | Fields used |
+| --- | --- |
+| render pipeline (96 B) | layout @12, vertex @16 (module @4, entryPoint @8, constants @16/20, buffers @24/28), primitive @48 (topology @4, strip @8, front @12, cull @16, unclipped @20), depthStencil ptr @72, multisample @76 (count @4, mask @8, alpha @12), fragment ptr @92 |
+| vertex buffer layout (24 B) | stepMode @4, arrayStride u64 @8, attributeCount @16, attributes ptr @20 |
+| vertex attribute (24 B) | format @4, offset u64 @8, shaderLocation @16 |
+| colour target (24 B) | format @4, blend ptr @8, writeMask @16 |
+| blend state (24 B) | colour component @0, alpha component @12; each component is operation/src/dst at @0/4/8 |
+| depth-stencil (68 B) | format @4, depthWriteEnabled @8, depthCompare @12, stencilFront @16, stencilBack @32, readMask @48, writeMask @52, depthBias @56, slope @60, clamp @64 |
+| compute pipeline (40 B) | layout @12, compute @16 (module @4, entryPoint @8, constants @16/20) |
+| constant entry (24 B) | key StringView @4, value f64 @16 |
+
+`emwgpuBufferMapAsync(buffer, futureId, mode, offset, size)` maps through
+`wgpuBufferMapAsync` and calls
+`emwgpuOnMapAsyncCompleted(instance, futureId, status, 0)`; success is the
+Dawn/WebGPU value 1, and `size == 0xffffffff` maps to `WGPU_WHOLE_MAP_SIZE`.
+`emwgpuBufferGetConstMappedRange` copies the mapped range into
+`w2c_WebClient_malloc` and tracks it per buffer; `BufferUnmap` frees those
+guest copies and unmaps, matching the loader's `bufferOnUnmaps`.
+
+So the descriptor surface is implemented, but WebGPU is **not yet
+frame-proven**: the engine's pre-initialized-device path has not run, and
 `FFlagWasmPreferWebGPU` stays `False`; the GL path is the one that draws.
 
 ## Cross-platform notes

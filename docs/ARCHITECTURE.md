@@ -98,12 +98,16 @@ client update.
 
 WebTransport is host-side work only:
 
-1. craft `gameFqdn` for the join
-2. send the native `User-Agent` (`Roblox/WinInet`) — required on both paths,
-   because the session the join server hands back depends on the client
-   identity that asked for it
+1. preserve the server's `gameFqdn` from the join reply; derive one only when
+   the reply has none (`src/http.c:patch_join`)
+2. send the browser User-Agent plus `rbx-user-agent: Roblox/Web`, the identity
+   the join server uses to allocate that fqdn
 3. provide the `rbx_wasm_rna_*` WebTransport imports (`emscripten_websocket_*`
    now has its own libcurl client in `src/websocket.c`)
+
+No C WebTransport library drops into ngtcp2/nghttp3: `libwtf` (MsQuic) and
+`picoquic` replace the QUIC/H3 stack. The comparison and the decision are in
+[`WEBTRANSPORT-STACK.md`](WEBTRANSPORT-STACK.md).
 
 No module patching, so a new client version is a rebuild, not a re-port. That is why QUIC is a hard dependency here, not an optional backend: `ngtcp2` +
 `nghttp3` are the only non-experimental HTTP/3 stack in curl, and curl is

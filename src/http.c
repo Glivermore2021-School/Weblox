@@ -7,6 +7,7 @@
 #include "http.h"
 #include "guest.h"
 #include "fs.h"
+#include "ua.h"
 
 #include <curl/curl.h>
 #include <yyjson.h>
@@ -56,9 +57,6 @@ enum weblox_fetch_layout {
 #define MAX_HEADERS  64
 #define MAX_CBS      64
 #define MAX_GHDRS    128
-#define DEFAULT_UA \
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " \
-  "Chrome/142.0.0.0 Safari/537.36"
 
 // All guest reads/writes funnel through guest.h's guest_ptr().  These small
 // wrappers only add the width conversions the ABI needs.
@@ -568,12 +566,20 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
     list = curl_slist_append(list, "Accept: application/json");
     /* Web Play beta route allocation needs BOTH a browser UA and
      * `rbx-user-agent: Roblox/Web`.  With Roblox/WinInet the reply is status 2
-     * but gameFqdn stays null; with Roblox/Darwin it is also null. */
-    list = curl_slist_append(
-        list, "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 "
-              "Safari/537.36");
-    list = curl_slist_append(list, "rbx-user-agent: Roblox/Web");
+     * but gameFqdn stays null; with Roblox/Darwin it is also null.  The page's
+     * GameLaunch bundle is what adds rbx-user-agent; the browser supplies the
+     * UA.  Keep both host-controlled and overridable. */
+    {
+      char ua[512];
+      char rbx[160];
+      snprintf(ua, sizeof ua, "User-Agent: %s", weblox_user_agent());
+      snprintf(rbx, sizeof rbx, "rbx-user-agent: %s",
+               weblox_rbx_user_agent());
+      list = curl_slist_append(list, ua);
+      list = curl_slist_append(list, rbx);
+      fprintf(stderr, "[http] join UA=%.48s rbx=%.48s\n",
+              weblox_user_agent(), weblox_rbx_user_agent());
+    }
     list = curl_slist_append(list, "Origin: https://play.roblox.com");
     list = curl_slist_append(list, "Referer: https://play.roblox.com/");
 
@@ -693,6 +699,7 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out,
   if (!curl) return -1;
   buf_t body = {NULL, 0, 0, max_bytes ? max_bytes : MAX_BODY, 0};
   curl_easy_setopt(curl, CURLOPT_URL, url);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, weblox_user_agent());
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
@@ -762,7 +769,6 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
   struct curl_slist* list = NULL;
   char* owned[MAX_GHDRS + 8];
   int owned_count = 0;
-  int have_ua = 0;
   const char* cookie = cookie_value();
 
 #define ADD_OWNED(TEXT) \
@@ -791,7 +797,12 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
     // Web Play beta: `Roblox/Web` is the only identity that gets a real
     // gameFqdn for a public place.  `Roblox/Darwin` still returns status 2 but
     // a null gameFqdn; no rbx-user-agent at all returns status 12.
-    ADD_OWNED("rbx-user-agent: Roblox/Web");
+    {
+      char rbx[160];
+      snprintf(rbx, sizeof rbx, "rbx-user-agent: %s",
+               weblox_rbx_user_agent());
+      ADD_OWNED(rbx);
+    }
     ADD_OWNED("Origin: https://play.roblox.com");
     ADD_OWNED("Referer: https://play.roblox.com/");
   }
@@ -808,7 +819,9 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
     if (!*name) break;
     if (is_join && str_equal_ci(name, "rbx-user-agent")) continue;
     if (roblox && str_equal_ci(name, "cookie")) continue;
-    if (str_equal_ci(name, "rbx-user-agent")) have_ua = 1;
+    /* fetch() forbids a script from setting User-Agent; the browser supplies
+     * the global one.  Ignore a guest header here for the same reason. */
+    if (str_equal_ci(name, "user-agent")) continue;
     size_t n = strlen(name) + strlen(value) + 3;
     char* header = (char*)malloc(n);
     if (!header) break;
@@ -834,7 +847,7 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curl_write);
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
   if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
-  if (!have_ua) curl_easy_setopt(curl, CURLOPT_USERAGENT, DEFAULT_UA);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, weblox_user_agent());
 
   u32 bodyp = gu32(attr + ATTR_BODY);
   u32 bodylen = gu32(attr + ATTR_SIZE);

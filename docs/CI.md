@@ -1,8 +1,10 @@
 # CI
 
-Four GitHub Actions workflows cover the clean C host. All use only stock
+Five GitHub Actions workflows cover the clean C host. Four use only stock
 CMake (3.20+), Python 3, `zstd` and a C11 compiler; the macOS leg also needs
 `ld64.lld`, and `generate-c.yml` needs a C++17 compiler because WABT is C++.
+The fifth, `build-dawn.yml`, is the Chromium-scale Dawn build described under
+[Dawn](#dawn) below.
 
 ## `host-smoke.yml`
 
@@ -243,13 +245,24 @@ download, failed nested build or missing TLS provider leaves the original
 no-op logging path and the smoke test intact. No distro packages are needed:
 OpenSSL, when present, supplies QUIC TLS via `libngtcp2_crypto_ossl`.
 
+### Dawn
+
 Dawn is pinned at commit `2dc7e645fb7e7d8d10f37bd0e02f622c662e8177`
 (`DAWN_VERSION`); its hash-verified tarball can be fetched with
-`-DWEBLOX_DAWN_SOURCE=ON` for the `include/` tree. Dawn's GN build needs
-depot_tools plus third_party checkouts that GitHub's tarball does not contain,
-so a self-contained Dawn library build is **not** attempted here. A real
-WebGPU backend is enabled only when a linkable `webgpu_dawn` library is found
-(`-DWEBLOX_DAWN_LIBRARY=/path/to/libwebgpu_dawn.so`) together with its
+`-DWEBLOX_DAWN_SOURCE=ON` for the `include/` tree. The tarball has no
+third_party checkouts, so it cannot produce a linkable library. That build now
+lives in `.github/workflows/build-dawn.yml` (`workflow_dispatch` and changes to
+itself or `deps/pins.env`): it installs depot_tools, checks out Dawn at
+`DAWN_VERSION`, copies `scripts/standalone.gclient`, runs `gclient sync`, and
+builds `webgpu_dawn_shared` with Vulkan only via GN/Ninja. The job uploads a
+`dawn-linux-x64-vulkan-<rev>.tar.zst` containing
+`include/webgpu/webgpu.h` and `lib/libwebgpu_dawn.so`, plus a SHA-256 and a
+`BUILD.txt` recording the revision and GN args. It has **not been run yet**, so
+its duration and exact output size are unknown; the first run is the
+measurement.
+
+A real WebGPU backend is enabled only when a linkable `webgpu_dawn` library is
+found (`-DWEBLOX_DAWN_LIBRARY=/path/to/libwebgpu_dawn.so`) together with its
 `webgpu/webgpu.h`; that defines `WEBLOX_HAVE_DAWN`. Native-window surfaces are
 compiled when a CMake compile probe finds the platform descriptor in the
 installed header (on by default, `-DWEBLOX_DAWN_SURFACE=OFF` to disable).

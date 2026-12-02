@@ -1,0 +1,118 @@
+name: build-dawn
+
+# Dawn is a Chromium-scale checkout (~2 GB) and takes tens of minutes to
+# compile.  It is never built on a normal host edit; this workflow produces a
+# `webgpu_dawn` install tree that `WEBLOX_DAWN_INCLUDE_DIR` /
+# `WEBLOX_DAWN_LIBRARY` can point at.  See docs/CI.md.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-dawn.yml"
+      - "deps/pins.env"
+
+permissions:
+  contents: read
+
+jobs:
+  linux-vulkan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
+    steps:
+      - name: Check out host-c
+        uses: actions/checkout@v4
+
+      - name: Read the pinned Dawn revision
+        run: |
+          set -a
+          . deps/pins.env
+          set +a
+          test -n "$DAWN_VERSION"
+          echo "DAWN_VERSION=$DAWN_VERSION" >> "$GITHUB_ENV"
+          echo "Building Dawn $DAWN_VERSION"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git ninja-build pkg-config python3 python3-pip \
+            clang lld libssl-dev zstd \
+            libfuse2 libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxkbcommon-dev libxi-dev mesa-common-dev libx11-xcb-dev \
+            libvulkan-dev
+
+      - name: Install depot_tools
+        run: |
+          git clone --depth=1 \
+            https://chromium.googlesource.com/chromium/tools/depot_tools.git \
+            "$RUNNER_TEMP/depot_tools"
+          echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Check out Dawn at the pin
+        run: |
+          git clone --filter=blob:none https://dawn.googlesource.com/dawn dawn
+          cd dawn
+          git checkout "$DAWN_VERSION"
+          cp scripts/standalone.gclient .gclient
+          gclient sync
+
+      - name: Build one shared webgpu_dawn library (Vulkan only)
+        working-directory: dawn
+        run: |
+          gn gen out/Release --args='
+            is_debug=false
+            dawn_complete_static_libs=true
+            use_custom_libcxx=false
+            dawn_use_swiftshader=false
+            angle_enable_swiftshader=false
+            dawn_enable_vulkan=true
+            dawn_enable_d3d12=false
+            dawn_enable_metal=false
+            dawn_enable_desktop_gl=false
+            dawn_enable_opengles=false
+            dawn_enable_null=false
+          '
+          ninja -C out/Release -j"$(nproc)" webgpu_dawn_shared
+
+      - name: Stage the install tree
+        working-directory: dawn
+        run: |
+          set -euo pipefail
+          mkdir -p ../stage/include/webgpu ../stage/include/dawn ../stage/lib
+          test -f out/Release/gen/include/webgpu/webgpu.h
+          cp out/Release/gen/include/webgpu/webgpu.h ../stage/include/webgpu/
+          if [ -d out/Release/gen/include/dawn ]; then
+            cp -r out/Release/gen/include/dawn/. ../stage/include/dawn/
+          fi
+          lib=$(find out/Release -name 'libwebgpu_dawn.so' -print -quit)
+          test -n "$lib"
+          cp "$lib" ../stage/lib/
+          {
+            echo "dawn_version=$DAWN_VERSION"
+            echo "built_from=dawn.googlesource.com/dawn"
+            echo "target=webgpu_dawn_shared"
+            echo "backends=vulkan"
+            echo "is_debug=false"
+            echo "dawn_complete_static_libs=true"
+            echo "use_custom_libcxx=false"
+            echo "runner=ubuntu-24.04"
+          } > ../stage/BUILD.txt
+          find ../stage -type f -printf '%P %s bytes\n' | sort
+
+      - name: Package
+        run: |
+          short=$(printf '%s' "$DAWN_VERSION" | cut -c1-12)
+          tar --zstd -C stage -cf "dawn-linux-x64-vulkan-${short}.tar.zst" .
+          sha256sum "dawn-linux-x64-vulkan-${short}.tar.zst" \
+            | tee "dawn-linux-x64-vulkan-${short}.tar.zst.sha256"
+
+      - name: Upload install tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: dawn-linux-x64-vulkan-${{ env.DAWN_VERSION }}
+          path: |
+            dawn-linux-x64-vulkan-*.tar.zst
+            dawn-linux-x64-vulkan-*.tar.zst.sha256
+          retention-days: 14

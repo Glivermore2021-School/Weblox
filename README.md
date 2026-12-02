@@ -63,7 +63,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `tools/fsindex_to_meta.py` | converts the client index to the list `vfs.c` registers |
 | `tools/wasm_imports.py` | audits the wasm import section against `WC.h` |
 | `data/` | `WebClient.fsindex.txt` and the generated `meta.json` asset list |
-| `.github/workflows/` | `build-engine.yml`, `build-host.yml`, `generate-c.yml`, `host-smoke.yml` |
+| `.github/workflows/` | `build-engine.yml`, `build-host.yml`, `build-dawn.yml`, `generate-c.yml`, `host-smoke.yml` |
 | `cmake/meta.json.in`, `cmake/weblox.pc.in` | the packaged host's engine pairing and full link line |
 | `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
 | `.github/actions/engine-release/` | the Release resolver both engine workflows share |
@@ -75,7 +75,8 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | the two blocks, import surface, fibers, threads, memory |
 | [`docs/ENGINE.md`](docs/ENGINE.md) | engine pins, how it is built, symbol limits, update procedure |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | release streams, artifact set, build order |
-| [`docs/CI.md`](docs/CI.md) | all three workflows in detail, dependency pinning |
+| [`docs/CI.md`](docs/CI.md) | all workflows in detail, dependency pinning |
+| [`docs/WEBTRANSPORT-STACK.md`](docs/WEBTRANSPORT-STACK.md) | libwtf/picoquic comparison and why ngtcp2 + nghttp3 stays |
 | [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md) | what is inside the wasm, the JS loader contract, the WebGPU discrepancy |
 | [`docs/JOIN.md`](docs/JOIN.md) | gamejoin request, loader handoff, host pre-join, the black-frame blocker |
 | [`docs/ENGINE-UPDATE.md`](docs/ENGINE-UPDATE.md) | the per-client engine update runbook |
@@ -95,6 +96,47 @@ under `docs/`.
 ## Findings
 
 Measured against `version-1ef59424f70d4932` unless stated otherwise.
+
+### One User-Agent policy for every host request
+
+Added 2026-12-02. `src/ua.c` is now the only place a User-Agent string is
+chosen: a Chrome-shaped desktop UA (`WC_USER_AGENT` overrides it) for libcurl
+fetches, the WebSocket upgrade and the WebTransport `CONNECT`, plus
+`Roblox/Web` (`WC_RBX_USER_AGENT`) as `rbx-user-agent` on the join. This matches
+the browser split: the browser supplies the UA for page `fetch()` calls, and
+the page's `GameLaunch` bundle is what adds `rbx-user-agent`; the loader itself
+contains no `User-Agent` literal.
+
+Guest-supplied `User-Agent` headers are ignored in `src/http.c` for the same
+reason `fetch()` forbids a script from setting one. The join keeps two
+explicit headers: gamejoin returns a real `gameFqdn` only with
+`rbx-user-agent: Roblox/Web` (measured on places 1818, 189707 and 920587237;
+`Roblox/Darwin`, `Roblox/WinInet` and `Roblox/WebBrowser` returned
+`status=2` with `gameFqdn=null`). A 2026-12-02 12 s run logged
+`[http] join UA=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537. … rbx=Roblox/Web`
+and `fqdn=eef78ed6…80740d23.qdmux.roblox.com`, so the global UA and the server
+fqdn path are live, not just the old test. `patch_join` preserves the server's
+fqdn; the derivation in `docs/JOIN.md` is now only a fallback. See
+[`docs/WEBTRANSPORT-STACK.md`](docs/WEBTRANSPORT-STACK.md) for the transport
+library decision.
+
+### The recovered live trap is an unaligned 64-bit atomic
+
+Measured 2026-12-02 under gdb on the 0.749 O0 archive: `wasm_rt_trap` was hit
+with `WASM_RT_TRAP_UNALIGNED` from
+`i64_atomic_load_shared_unchecked` ← `i64_atomic_load_shared` ←
+`w2c_WebClient_f146299` ← `f146298` ← `f4569` (wrapped) ← `f4597` (wrapped) ←
+`f553` ← `main_loop_iteration`. The guest address is **`0xf78906`**, which is
+`6 mod 8`; the 8-byte read at that address is therefore an unaligned atomic.
+
+The bytes around it show the shape, not just the fault: a 2-byte prefix at
+`0xf78906`, then three **host** pointers (PIE `0x5555…`) starting at `+6`,
+`+14` and `+22` — `0x55559053cc20`, `0x55558fcfadb0`, `0x55559053cbb8`. That is
+a native 64-bit-pointer object written into a wasm32 slot, not a guest object.
+The trap is caught by `weblox_deferred_service` and the run continues; it is
+**not** the 0.749 start blocker. The code that writes the host object into
+guest memory is still unidentified, no generated C or `WC-impl.h` was changed,
+and the alignment check itself is WABT's.
 
 ### `joinTicket` is an object, and the host was dropping it
 
@@ -152,15 +194,27 @@ struct offsets (`BufferDescriptor`: usage at 16, size at 24; the 88-byte
 bind-group-layout entry; the 56-byte colour attachment; …) come from the loader
 glue, not from a guess.
 
-Measured with wgpu-native v29.0.1.1 on Linux x64: `src/webgpu.c` compiles and
-links against its `webgpu.h`/`libwgpu_native.so`, and `webgpu_init()` reports
-`WebGPU instance/adapter/device ready`. Surface creation then panics inside
-wgpu-native's GLES backend (`wgpu-hal-29.0.3/src/gles/egl.rs:188: BadAccess`)
-because SDL owns the process's EGL context; `WGPU_BACKEND=vulkan` did not change
-the backend. So the table and device path are measured, the swap-chain path is
-not, and the renderer preference stays `False`. The pipeline descriptor
-translation is still missing (it logs and returns 0). See
-[`docs/IMPORTS.md`](docs/IMPORTS.md).
+Render and compute pipeline descriptors and buffer mapping are now translated.
+The guest layouts come from the loader's `makeRenderPipelineDesc`,
+`makeComputePipelineDesc`, `xc` (`emwgpuBufferMapAsync`) and `yc`
+(`emwgpuBufferGetConstMappedRange`): the 96-byte render descriptor, 24-byte
+vertex layout/attribute/colour-target entries, 68-byte depth-stencil state,
+40-byte compute descriptor, and the map callback's `(futureId, status,
+message)` contract. `emwgpuBufferGetConstMappedRange` copies the mapped range
+into a guest allocation and `BufferUnmap` frees it, mirroring the loader's
+`bufferOnUnmaps`.
+
+Measured on Linux x64 with the `native-dawn` v0.1.6 prebuilt (Dawn commit
+`1e975e28f98a0285e44150a7f64b3bb89f27c719`, Vulkan + X11): `webgpu_init()` and
+`webgpu_create_surface()` both succeed, the process exits 0, and the earlier
+wgpu-native GLES panic is gone. The engine still logs
+`Mode 4 failed: WebGPU browser device was not initialized`; in that run the
+`emscripten_webgpu_get_device` import was never called, so the pipelines were
+not exercised by the engine. `webgpu_device_handle()` now returns the host's
+device-table handle when the engine does reach that import. The renderer
+preference therefore stays `False` until a live WebGPU frame is measured. The
+Dawn library itself is built by `.github/workflows/build-dawn.yml`, which has
+not been run yet. See [`docs/IMPORTS.md`](docs/IMPORTS.md).
 
 ### The 0.749 engine now has all three O0 static archives
 
@@ -212,12 +266,13 @@ removes the category directories the way the loader does.
 
 "0 stubs" is symbol coverage, not full fidelity. The 57 `wgpu*`/`emwgpu*`
 imports now go through the loader's object-handle table and wasm32 struct
-decoding in `src/webgpu.c` (see the WebGPU finding below), but render/compute
-pipeline descriptors and buffer mapping are not translated yet. The O0
-configure still prints `Dawn backend unavailable; WebGPU imports remain no-op
-stubs`, so in that build the GPU group is linked but not exercised. That is why
-`prepare.c` still pins `FFlagWasmPreferWebGPU=False` and the GL path is the one
-that renders. See [`docs/IMPORTS.md`](docs/IMPORTS.md).
+decoding in `src/webgpu.c`; render/compute pipeline descriptors and buffer
+mapping are translated too (see the WebGPU finding above). A configure without
+a Dawn library still prints `Dawn backend unavailable; WebGPU imports remain
+no-op stubs`, so that build links the GPU group but cannot exercise it.
+`prepare.c` still pins `FFlagWasmPreferWebGPU=False` because the live engine
+has not yet reached a WebGPU frame, and the GL path is the one that renders.
+See [`docs/IMPORTS.md`](docs/IMPORTS.md).
 
 A 30 s 0.749 run after the change still boots normally: `join: initialized dm`,
 `No DM yet` and `Bind workspace now` once each, `RUN_TURNS=112`, 44 draws / 42
@@ -320,8 +375,9 @@ both returned **HTTP 200 `{"hasAccess":false}`** for this account, so the "Play
 in browser" button is account/server-gated, not just UA-gated.
 
 Draft is **not enforced by qdmux at CONNECT**. With a fresh join and
-`:protocol webtransport`, `origin: https://<fqdn>` and `user-agent:
-Roblox/WinInet` on `/wt?X-Rbx-Capabilities=<caps>`:
+`:protocol webtransport`, `origin: https://<fqdn>` and the old probe
+`user-agent: Roblox/WinInet` on `/wt?X-Rbx-Capabilities=<caps>` (the host now
+sends its global browser UA):
 
 | Client SETTINGS | Request draft header | Response |
 | --- | --- | --- |
@@ -786,9 +842,10 @@ settings took the GL path.
 
 Measured on this box: `"True"` fails with `Mode 4 failed: "WebGPU browser
 device was not initialized"`; `"False"` reaches the GL path. `prepare.c` now
-pins `"False"`, which is the loader's `?renderer=webgl` value. Flip it only
-when the WebGPU handle table (see [`docs/IMPORTS.md`](docs/IMPORTS.md)) and a
-Dawn library are both in place.
+pins `"False"`, which is the loader's `?renderer=webgl` value. The handle table
+and a Dawn library are now both in place (see the WebGPU finding above), but
+the engine's pre-initialized-device path has not run, so the preference is not
+flipped yet.
 
 ### GL `glGen*` wrote through guest addresses
 
@@ -867,13 +924,16 @@ WebTransport SETTINGS each returned `:status 200`, while `/wt?cap=` returned
 400. `nghttp3` implements no WebTransport draft at all — it supplies RFC
 9114/9220 extended CONNECT and RFC 9297 datagrams — so the session layer is
 ours. See `docs/JOIN.md`.
-- **Transport is WebTransport, not RakNet.** RakNet needs the same native
-  `User-Agent` override **and** a patched wasm module; the module's scripts are
-  signed, so every client update becomes a re-port. WebTransport needs host work
-  only: craft `gameFqdn`, send the native `User-Agent` on the join, and
-  implement the `rbx_wasm_rna_*` WebTransport imports. QUIC is therefore a
-  required dependency, and `ngtcp2` + `nghttp3` is curl's only non-experimental
-  HTTP/3 stack.
+- **Transport is WebTransport, not RakNet.** RakNet needs the same
+  `rbx-user-agent` join identity **and** a patched wasm module; the module's
+  scripts are signed, so every client update becomes a re-port. WebTransport
+  needs host work only: preserve the server's `gameFqdn`, send the browser UA
+  plus `rbx-user-agent: Roblox/Web` on the join, and implement the
+  `rbx_wasm_rna_*` WebTransport imports. No ready-made C library drops into
+  ngtcp2/nghttp3; `libwtf` and `picoquic` replace the whole QUIC/H3 stack. See
+  [`docs/WEBTRANSPORT-STACK.md`](docs/WEBTRANSPORT-STACK.md). QUIC is therefore
+  a required dependency, and `ngtcp2` + `nghttp3` is curl's only
+  non-experimental HTTP/3 stack.
 - **The wasm supports GL and WebGPU; the generated C does too.** The wasm
   imports 59 GPU symbols and the loader provides them. The `1ef` `WC.h` declares
   all of them; the retired `f807` bundle was the one that omitted the GPU
@@ -1009,15 +1069,16 @@ so a null window handle is not unique to this host. Details:
   C11 `timespec_get(&ts, TIME_UTC)`. `src/opfs.c` used `_mkdir` without
   `<direct.h>` (run 46328475841) — include added. Both are the same class:
   POSIX-only names reached through an unguarded path.
-- **WebGPU dispatch coverage is partial.** All 59 GPU-named imports have
-  definitions (57 route through `webgpu_dispatch()`, two scalar hooks answer
-  directly), but the facade still needs a JS-object handle table before it can
-  translate every descriptor; unrecognised calls log once and return 0. Without
-  Dawn the whole GPU surface is inert by design. Text input is a native state
-  machine, not a DOM overlay; WebSocket needs libcurl >= 7.86 (`curl_ws_*`).
+- **WebGPU dispatch is forward-complete, not frame-proven.** All 59 GPU-named
+  imports have definitions (57 route through `webgpu_dispatch()`, two scalar
+  hooks answer directly); pipeline descriptors and buffer mapping are
+  translated, and unrecognised calls log once and return 0. Without Dawn the
+  whole GPU surface is inert by design; with Dawn the surface is created, but
+  the engine still reports `WebGPU browser device was not initialized` and no
+  frame has been measured. Text input is a native state machine, not a DOM
+  overlay; WebSocket needs libcurl >= 7.86 (`curl_ws_*`).
   `tools/gen_stubs.py` remains the source of truth for any new header: the
-  0.749 header currently generates **5** stubs, all named above; the 1ef
-  header generated **0**.
+  0.749 header generates **0** stubs; the 1ef header generated **0** too.
 - **Generator provenance is pinned.** `deps/wabt/` is 1.0.42, and the generator
   is built from the same release tarball (`WABT_VERSION` +
   `WABT_SOURCE_SHA256`) with `tools/patches/0001..0003`; 1ef measured 342
