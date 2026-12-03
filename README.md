@@ -153,6 +153,22 @@ the same cookie, `gamejoin` is HTTP 200 `status=2` with a real `gameFqdn` for
 places 1818 and 189707 under `rbx-user-agent: Roblox/Web`. See
 [`docs/JOIN.md`](docs/JOIN.md#the-signalr-upgrade-needs-the-cookie-and-the-engine-still-sends-nothing-2026-12-03).
 
+### The web page redirects itself before the client boots
+
+Added 2026-12-03. Measured with `curl` and by reading the page's own chunk:
+`GET https://play.roblox.com/games/start?placeId=1818` is **HTTP 200, 4,623 B**
+(the shell is still served), `GET https://play.roblox.com/` is **302 →
+`https://www.roblox.com/`**, and `GET https://play.roblox.com/games/1818` is
+**404, 2,831 B**. The page's chunk `955-af66d1a93044c2b1.js` (HTTP 200,
+116,082 B) fetches `https://apis.roblox.com/guac-v2/v1/playtest-access/<placeId>`
+(`credentials: "include"`), and when `hasAccess !== true` it calls
+`window.location.replace("https://www.roblox.com/games/start?<query>&wasmRedirect=1")`
+and returns — the engine is never started. The bounce is client-side and one
+`fetch` deep. `tools/keep-play-extension/` answers that request with
+`{"hasAccess":true}`; it is written from this measurement and **not loaded in a
+browser yet**. See
+[`docs/JOIN.md`](docs/JOIN.md#the-web-play-page-redirects-itself-before-the-client-boots-2026-12-03).
+
 ### One QUIC stack on every platform
 
 Added 2026-12-03. WebTransport is ngtcp2 + nghttp3 + OpenSSL on Linux, macOS

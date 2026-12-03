@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Keep Play on play.roblox.com",
+  "version": "0.1.0",
+  "description": "Stops play.roblox.com from bouncing the web client to www.roblox.com.",
+  "host_permissions": ["https://play.roblox.com/*"],
+  "permissions": ["declarativeNetRequest"],
+  "declarative_net_request": {
+    "rule_resources": [
+      { "id": "keep-play", "enabled": true, "path": "rules.json" }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://play.roblox.com/*"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "js": ["keep-play.js"]
+    }
+  ]
+}

@@ -445,6 +445,31 @@ and 189707 (14,168 B), both `status=2` with a real `…qdmux.roblox.com`
 state 12 comes from the engine's own request path, not from the account or the
 place.
 
+### The web play page redirects itself before the client boots (2026-12-03)
+
+Measured with `curl` and by reading the page's own chunk on 2026-12-03, not from
+memory:
+
+- `GET https://play.roblox.com/games/start?placeId=1818` is **HTTP 200,
+  4,623 B** — a Next.js shell with the loading overlay. It is still served.
+- `GET https://play.roblox.com/` is **302 → `https://www.roblox.com/`**
+  (CloudFront), and `GET https://play.roblox.com/games/1818` is **404, 2,831 B**;
+  only the `/games/start?placeId=…` path exists.
+- `/_next/static/chunks/955-af66d1a93044c2b1.js` is **HTTP 200, 116,082 B**.
+  It fetches `https://apis.roblox.com/guac-v2/v1/playtest-access/<placeId>`
+  (`credentials: "include"`), and when `hasAccess !== true` it calls
+  `window.location.replace("https://www.roblox.com/games/start?<query>&wasmRedirect=1")`
+  and returns. The engine is never started on that branch; on the success branch
+  the page logs `WasmPlay_PlaytesterBypass` and only then appends
+  `WasmLoader.js`.
+
+So the bounce away from `play.roblox.com` is **client-side, one `fetch` deep,
+before the client boots**. Blocking the `www.roblox.com` navigation alone would
+not help: the page `return`s after the redirect call. `tools/keep-play-extension/`
+answers that one request with `{"hasAccess":true}` from a MAIN-world
+`document_start` content script. The extension is written from this measurement
+and has **not yet been loaded in a browser**.
+
 ### An archive and an asset list from different clients do not mix
 
 A `build-static` configure still on `version-1ef59424f70d4932` against the `aef`

@@ -1,0 +1,16 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "regexSubstitution": "https://play.roblox.com/games/start?placeId=1818"
+      }
+    },
+    "condition": {
+      "regexFilter": "^https://play\\.roblox\\.com/?$",
+      "resourceTypes": ["main_frame"]
+    }
+  }
+]
