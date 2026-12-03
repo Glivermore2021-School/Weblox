@@ -36,6 +36,12 @@ last draw targeted `FBO 0`. Five `glReadPixels` captures at turns 250, 500,
 the 954,834 pixels. That closes the thread-affinity question: the black frame
 is the engine's own output, not a draw that missed the context.
 
+Re-confirmed 2026-12-03 with `wc-settings-749.json`: 1,500 turns made 5,480
+draws and 2,910 clears; PPM captures at turns 500 and 1000 were 1366x699,
+every byte zero, and byte-identical. The draw count varies with render state
+(5,480 here, 6,298 without capture, 8,497 in the earlier run); the captured
+frame does not.
+
 **The loading GUI is page DOM, not engine output.** `WasmPlayer.js` looks up
 `loading-overlay`, `loading-background-image`, `loading-experience-title`,
 `loading-experience-creator`, `status` and the `.loading-error-panel` elements

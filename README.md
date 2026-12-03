@@ -414,9 +414,12 @@ The run reaches `join: initialized dm`, `replaceDataModel (window = 0x0)`,
 loaded`. `No DM yet` and `scheduleRender: No data model. Bind workspace now...`
 are each logged **once**; the render job then runs (191 draws, 124 clears,
 118 turns in 60 s) and the frame is still black. `rbx_wasm_rna_connect_js` is
-never called; `[wt]` prints only the startup ALPN line. The run still used the
-1ef settings blob (1,498,844 B); no 0.749-specific settings capture was tested.
-See `docs/JOIN.md`.
+never called; `[wt]` prints only the startup ALPN line. A 2026-12-03 run with
+the 0.749 settings blob (`/tmp/wc-settings-749.json`, 1,440,304 B) reached the
+same state in **1500 turns**: `draws=6298 clears=3081`, viewport
+`0,0,1366,699`, exit 0. PPM captures at turns 500 and 1000 were 1366x699 and
+**100% zero** (one unique byte value), byte-identical to each other. See
+`docs/JOIN.md` and `docs/RENDERING.md`.
 
 `set_authenticated_user_id(<joinScript UserId>)` is accepted (`-> ok`) but does
 not change the transport. `set_launch_params` is **not** a join channel:
