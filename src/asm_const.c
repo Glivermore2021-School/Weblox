@@ -147,9 +147,12 @@ static double eval(u32 key, u32 sigp, u32 argbuf) {
 
   /* The key is an index into the `Gr` closure table in WebClient.js for the
    * pinned build, not a wasm index, and the table changes every client build.
-   * These are the 1ef keys: 55 entries, 9,098,847-9,120,436. None of f807's
-   * 52 keys exists here. Re-extract on every engine update; a wrong key is
-   * silent (it falls through to unknown() and returns 0). See
+   * The 1ef keys below are 55 entries, 9,098,847-9,120,436; the live
+   * aef21dbbee1e453e table is 59 entries, 9,165,958-9,187,167 (added at the
+   * end of this switch).  The 1ef keys never fire on aef, so performance.now()
+   * and the loading-status hook silently returned 0 until the aef cases were
+   * added.  Re-extract on every engine update; a wrong key is silent (it
+   * falls through to unknown() and returns 0). See
    * docs/ENGINE-SOURCE.md, "The asm-const keys are the Gr closure table". */
   switch (key) {
     /* clock / environment */
@@ -256,7 +259,56 @@ static double eval(u32 key, u32 sigp, u32 argbuf) {
     case 9119019:
     case 9119194: return 0.0;
 
+    /* aef21dbbee1e453e (0.749): the page closure table from the working
+     * Deno host's WebClient.js (59 entries, 9,165,958-9,187,167).  The 1ef
+     * keys above never fire on this engine; these are the keys it actually
+     * calls.  performance.now() and the loading-status hook are load-bearing
+     * (the engine calls 9166919 and 9166367); the rest only need a plausible
+     * return value. */
+    case 9166075: return 0.0;                        /* __wasmPreInitTime */
+    case 9166653: return 0.0;                        /* navigator.webdriver */
+    case 9166919: return now_ms();                    /* performance.now() */
+    case 9166367:                                    /* engine loading status */
+      fprintf(stderr, "[asm] loading %s source=%s msg=\"%s\" err=%d status=%d\n",
+              (n > 0 && a[0].v.i) ? "FAILURE" : "status",
+              n > 1 ? (a[1].v.i == 1 ? "join" :
+                       a[1].v.i == 2 ? "teleport" : "gui-service") : "?",
+              n > 2 ? guest_str(a[2].v.p) : "",
+              n > 3 ? arg_int(&a[3]) : -1,
+              n > 4 ? arg_int(&a[4]) : -1);
+      return 0.0;
+    case 9166949:
+      fprintf(stderr, "[asm] EXPERIENCE JOINED\n");
+      return 0.0;
+    case 9166117:
+      fprintf(stderr, "[asm] EXPERIENCE LEFT\n");
+      return 0.0;
+    case 9166183:
+      fprintf(stderr, "[asm] loading screen removed\n");
+      return 0.0;
+    case 9167019:
+      fprintf(stderr, "[asm] main entered\n");
+      return 0.0;
+    case 9166693: return 0.0;                        /* clear session marker */
+    case 9165958:
+    case 9166015:
+    case 9166275:
+    case 9166785:
+    case 9166842:
+    case 9167184:
+    case 9167235:
+      fprintf(stderr, "[asm] exit request (%u)\n", key);
+      return 0.0;
+    case 9187131: return (double)random_u32();       /* getRandomValue */
+    case 9187167: return 0.0;                        /* install random helper */
+    case 9186665: return 0.0;                        /* wasmOffsetConverter probe */
+    case 9186433: return 0.0;                        /* preinitialized WebGPU */
+    case 9185412:
+    case 9185618:
+    case 9181895: return 48000.0;                    /* audio sample rate */
+
     default:
+      if (key >= 9165958u && key <= 9187167u) return 0.0;
       unknown(key, n);
       return 0.0;
   }

@@ -199,6 +199,13 @@ int main(void) {
   const int run_turns =
       (run_turns_env && *run_turns_env) ? atoi(run_turns_env) : 0;
   const int warmup_turns = (warm_env && *warm_env) ? atoi(warm_env) : 0;
+  /* Optional frame capture: WEBLOX_CAPTURE_PPM names a prefix and
+   * WEBLOX_CAPTURE_EVERY=250 writes <prefix>-250.ppm, -500.ppm, ... .  This
+   * is how a black window is told apart from a real frame. */
+  const char* capture_path = getenv("WEBLOX_CAPTURE_PPM");
+  const char* capture_every_env = getenv("WEBLOX_CAPTURE_EVERY");
+  const int capture_every =
+      (capture_every_env && *capture_every_env) ? atoi(capture_every_env) : 0;
   if (((run_ms && *run_ms) || run_turns > 0) && weblox_instance) {
 #ifdef WEBLOX_HAVE_SDL3
     // ctors is the one 1.2 M-line run-once function; timing it separately is
@@ -239,6 +246,12 @@ int main(void) {
       weblox_http_pump(&inst);
 #endif
       wt_pump();
+      if (capture_path && *capture_path && capture_every > 0 && turns > 0 &&
+          turns % capture_every == 0) {
+        char cap[1024];
+        int n = snprintf(cap, sizeof cap, "%s-%d.ppm", capture_path, turns);
+        if (n > 0 && (size_t)n < sizeof cap) gl_capture_ppm(cap);
+      }
       const long long p_host = now_ns();
       // window_sdl.c sets SDL_GL_SetSwapInterval(1), so this can block on the
       // display.  Measuring it apart from the engine turn is what makes the

@@ -399,6 +399,14 @@ if(WEBLOX_HAVE_DAWN)
   target_include_directories(webloxhost PUBLIC "${WEBLOX_WEBGPU_HEADER}"
     "${WEBLOX_DAWN_INCLUDE_DIR}")
   target_link_libraries(webloxhost PRIVATE "${WEBLOX_WEBGPU_DAWN_LIB}")
+  if(WIN32 AND WEBLOX_DAWN_RUNTIME_DLLS)
+    foreach(_dawn_dll IN LISTS WEBLOX_DAWN_RUNTIME_DLLS)
+      get_filename_component(_dawn_dll_name "${_dawn_dll}" NAME)
+      add_custom_command(TARGET weblox POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+          "${_dawn_dll}" "$<TARGET_FILE_DIR:weblox>/${_dawn_dll_name}")
+    endforeach()
+  endif()
 endif()
 if(WEBLOX_HAVE_NGHTTP3)
   target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_NGHTTP3=1)

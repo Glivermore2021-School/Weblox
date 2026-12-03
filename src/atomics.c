@@ -247,18 +247,14 @@ u32 weblox_atomic_wait_js(wasm_rt_shared_memory_t* memory, u32 address,
   if (timeout_ns == 0) return 2u;
 
   // Only a fibre can be parked.  A wait reached from a host-stack callback
-  // cannot suspend without abandoning that callback's C stack, so an infinite
-  // one reports a timeout instead of spinning the main thread until the
-  // external budget kills the process.
-  if (weblox_fiber_on_main_thread() && weblox_fiber_on_host_stack()) {
-    if (timeout_ns < 0) {
-      // The engine retries this wait in a tight loop.  Yield briefly so a
-      // worker or HTTP completion can change the word instead of spinning.
-      SDL_Delay(2);
-      return 2u;
-    }
+  // cannot suspend without abandoning that callback's C stack, so block here
+  // and keep the deferred queue and the guest mailbox draining while we
+  // wait.  Returning "timed out" instead made the engine retry an infinite
+  // wait in a tight loop: measured 2026-12-03, 11 consecutive
+  // `[futex] wait addr=15955912 want=0x8000000a timeout=inf` lines with no
+  // mailbox turn, and the transport was never opened.
+  if (weblox_fiber_on_main_thread() && weblox_fiber_on_host_stack())
     return wait_for_value(memory, address, expected, timeout_ns, 4, 1);
-  }
   if (!weblox_fiber_on_main_thread())
     return wait_for_value(memory, address, expected, timeout_ns, 4, 0);
 

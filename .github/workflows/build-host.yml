@@ -96,6 +96,7 @@ jobs:
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DWEBLOX_ENGINE_MODE="$ENGINE_MODE" \
             -DWEBLOX_ENGINE_OPT="$ENGINE_OPT" \
+            -DWEBLOX_DAWN_PREBUILT=OFF \
             -DCMAKE_INSTALL_PREFIX="$PWD/stage" 2>&1 | tee ci-logs/configure.log
 
       - name: Build

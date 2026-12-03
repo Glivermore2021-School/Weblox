@@ -26,4 +26,8 @@ void gl_shutdown(void);
 // Call once per frame after the engine has drawn (no-op: GL is immediate).
 void gl_flush(void);
 
+// Read the default framebuffer into a binary P6 PPM.  Diagnostics only: it
+// answers "did the frame reach the drawable", which draw counters cannot.
+bool gl_capture_ppm(const char* path);
+
 #endif

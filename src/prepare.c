@@ -25,9 +25,9 @@
  * transport, matching v2-wasmtime/src/main.rs::settings.
  *
  * WasmPlayer.js maps ?renderer=webgpu|webgl to FFlagWasmPreferWebGPU.  The
- * host's WebGPU surface is not complete (Dawn is unavailable), so pin the
- * loader's WebGL value instead of letting a client default select a backend
- * the host cannot serve. */
+ * prebuilt Dawn surface is live, but the engine still draws nothing with the
+ * WebGPU preference (`draws=0`), so keep the loader's WebGL value until a
+ * WebGPU draw is measured. */
 #define WEBLOX_SETTINGS_MIN                                                   \
   "{\"applicationSettings\":{\"BaseUrl\":\"https://www.roblox.com/\","        \
   "\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\"False\"},"  \
@@ -257,14 +257,22 @@ int weblox_prepare(w2c_WebClient* inst) {
   int failures = 0;
   const char* no_bind = getenv("WC_NOBIND");
 
-  // The engine's 1ef build expects the page's GameLaunch pre-join.  Do it
-  // before set_preloaded_flags so the first join sees the settings.
+  // The engine's own GameJoinV2 path performs the gamejoin fetch, exactly as
+  // the page's XHR does in the browser.  The host must not pre-join: with the
+  // join data injected the engine skips its own request (measured 2026-12-03:
+  // no `[http]` request, `joinGameSucceeded` never fires, no
+  // `NetworkClient:Create`).  `WC_PREJOIN=1` keeps the old diagnostic path,
+  // which is only useful for inspecting the reply by hand.
   char* injected = NULL;
+  char* launch_json = NULL;
   int64_t auth_user_id = 0;
 #ifdef WEBLOX_USE_HTTP
   const char* cookie_file = getenv("WC_COOKIE_FILE");
   const char* cookie_inline = getenv("WC_COOKIE");
-  if ((cookie_file && *cookie_file) || (cookie_inline && *cookie_inline)) {
+  const char* prejoin_env = getenv("WC_PREJOIN");
+  const int prejoin = prejoin_env && !strcmp(prejoin_env, "1");
+  if (prejoin &&
+      ((cookie_file && *cookie_file) || (cookie_inline && *cookie_inline))) {
     char* join_script = NULL;
     char* join_ticket = NULL;
     char* job_id = NULL;
@@ -288,7 +296,36 @@ int weblox_prepare(w2c_WebClient* inst) {
     free(job_id);
     free(join_url);
   }
+  if (!prejoin) {
+    int64_t uid = 0;
+    if (weblox_http_authenticated_user_id(&uid) == 0) {
+      auth_user_id = uid;
+      fprintf(stderr, "[prep] authenticated user %lld\n", (long long)uid);
+    } else {
+      fprintf(stderr, "[prep] authenticated user unavailable\n");
+    }
+  }
 #endif
+
+  /* The 0.749 loader builds this deep-link launch JSON from the URL
+   * (`Ce`: userId, launchData, gameInstanceId, accessCode, linkCode, placeId)
+   * and passes it through set_launch_params.  The values are strings. */
+  if (getenv("WC_DEEPLINK") && launch_json == NULL && auth_user_id > 0) {
+    char json[256];
+    int n = snprintf(json, sizeof json,
+                     "{\"userId\":\"%lld\",\"placeId\":\"%lld\"}",
+                     (long long)auth_user_id, (long long)place);
+    if (n > 0 && (size_t)n < sizeof json) launch_json = dup_text(json);
+  }
+  if (launch_json && (!no_bind || !*no_bind)) {
+    if (!weblox_embind_call(inst, "set_launch_params",
+                            weblox_arg_string(launch_json), WEBLOX_ARG_END)) {
+      fprintf(stderr, "[prep] embind call set_launch_params failed\n");
+      ++failures;
+    } else {
+      fprintf(stderr, "[prep] launch params %s\n", launch_json);
+    }
+  }
 
   if (!no_bind || !*no_bind) {
     failures += !call(inst, "set_pretend_platform", weblox_arg_string("desktop"));
@@ -322,6 +359,7 @@ int weblox_prepare(w2c_WebClient* inst) {
           (long long)place, (unsigned)strlen(settings), weblox_embind_count(),
           failures);
   free(injected);
+  free(launch_json);
   free(owned_settings);
   return failures ? -1 : 0;
 }

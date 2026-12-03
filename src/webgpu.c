@@ -777,7 +777,7 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
   win.chain.sType = st;
   win.hwnd = native_window;
   win.hinstance = NULL;
-  desc.nextInChain = (const WGPUChainedStruct*)&win;
+  desc.nextInChain = (WGPUChainedStruct*)&win;
 #elif defined(__APPLE__)
 #if defined(WGPU_STRLEN)
   WGPUSurfaceSourceMetalLayer metal;
@@ -789,7 +789,7 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
   memset(&metal, 0, sizeof metal);
   metal.chain.sType = st;
   metal.layer = native_window;
-  desc.nextInChain = (const WGPUChainedStruct*)&metal;
+  desc.nextInChain = (WGPUChainedStruct*)&metal;
 #elif defined(__linux__)
 #if defined(WGPU_STRLEN)
   WGPUSurfaceSourceXlibWindow x11;
@@ -802,7 +802,7 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
   x11.chain.sType = st;
   x11.display = native_display;
   x11.window = (uint64_t)(uintptr_t)native_window;
-  desc.nextInChain = (const WGPUChainedStruct*)&x11;
+  desc.nextInChain = (WGPUChainedStruct*)&x11;
 #else
   (void)native_display;
   gpu_log_once("webgpu_create_surface (platform descriptor unavailable)");

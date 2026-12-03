@@ -38,4 +38,14 @@ void weblox_window_shutdown(void);
 // SDL_GL_GetProcAddress, used by gl.c to populate the GLAD/GLES dispatch table.
 weblox_gl_proc_fn weblox_window_gl_loader(void);
 
+// True when the calling thread has the SDL GL context current.  A draw on a
+// thread that does not own the context is a no-op that still counts as a draw,
+// which is one measured cause of a black frame with a live GL path.
+bool weblox_window_gl_current(void);
+
+// Thread identities for that diagnostic: the thread that owns the GL context
+// and the calling thread.
+unsigned long weblox_window_gl_thread(void);
+unsigned long weblox_window_current_thread(void);
+
 #endif

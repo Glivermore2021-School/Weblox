@@ -17,6 +17,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#define weblox_sleep_ms(ms) Sleep((DWORD)(ms))
+#else
+#include <unistd.h>
+#define weblox_sleep_ms(ms) usleep((useconds_t)((ms) * 1000))
+#endif
 #include <time.h>
 
 /* ===========================================================================
@@ -475,7 +483,7 @@ static char* patch_join(const char* body, size_t len, size_t* outlen) {
 }
 
 // --------------------------------------------------------- gamejoin pre-join --
-// The 1ef engine no longer issues gamejoin itself: the page's GameLaunch bundle
+// The aef engine no longer issues gamejoin itself: the page's GameLaunch bundle
 // does, then hands joinScript/joinTicket/jobId to WasmPlayer, which puts them
 // into __wasmDevSettings.  The host does the same request natively here.
 typedef struct {
@@ -595,8 +603,18 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
     }
     reply.data[0] = 0;
 
-    curl_easy_setopt(curl, CURLOPT_URL,
-                     "https://gamejoin.roblox.com/v1/join-game");
+    /* `/v1/join-game` is the matchmaking endpoint: for a full place it
+     * answers status 2 with a queue jobId ("Waiting for an available
+     * server").  `/v1/join-game-instance` allocates a fresh instance for
+     * this attempt and answers with a real job.  WC_JOIN_PATH selects which
+     * one to post; the default stays the path the 1ef page used. */
+    const char* join_path = getenv("WC_JOIN_PATH");
+    if (!join_path || !*join_path) join_path = "/v1/join-game";
+    char join_endpoint[160];
+    snprintf(join_endpoint, sizeof join_endpoint,
+             "https://gamejoin.roblox.com%s", join_path);
+    curl_easy_setopt(curl, CURLOPT_URL, join_endpoint);
+    fprintf(stderr, "[http] gamejoin path %s\n", join_path);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body_len);
@@ -656,7 +674,20 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
       jt_json = dup_str("");
     const char* job = yyjson_get_str(yyjson_obj_get(root, "jobId"));
     const char* ju = yyjson_get_str(yyjson_obj_get(root, "joinScriptUrl"));
-    if (status == 2 && yyjson_is_obj(js) && jt_json) {
+    /* A queue reply carries a small integer jobId (the matchmaking position);
+     * a real allocation carries the server's UUID.  Poll a queued reply
+     * again rather than inject it: the engine shows "Waiting for an
+     * available server" and never creates the NetworkClient. */
+    if (status == 2 && job && *job && strlen(job) < 16 && attempt + 1 < 4) {
+      fprintf(stderr, "[http] gamejoin queued jobId=%s, polling again\n",
+              job);
+      free(jt_json);
+      yyjson_doc_free(doc);
+      weblox_sleep_ms(750);
+      continue;
+    }
+    if ((status == 2 || status == 1 || status == 0) && yyjson_is_obj(js) &&
+        jt_json) {
       size_t js_len = 0;
       char* out_js = yyjson_val_write(js, 0, &js_len);
       char* out_jt = jt_json;
@@ -690,6 +721,11 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
 }
 
 // ------------------------------------------------------------ shared GET ---
+// Every host-side fetch goes through here, so the Roblox identity policy lives
+// in one place: the Chrome UA on every request, and the cookie plus
+// `rbx-user-agent`, Origin and Referer on Roblox hosts only.  Sending the
+// session cookie to unrelated hosts would leak it; scoping it here matches the
+// page's patchHeaders().
 int weblox_http_get(const char* url, size_t max_bytes, char** out,
                     size_t* out_len) {
   *out = NULL;
@@ -698,6 +734,34 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out,
   CURL* curl = curl_easy_init();
   if (!curl) return -1;
   buf_t body = {NULL, 0, 0, max_bytes ? max_bytes : MAX_BODY, 0};
+  struct curl_slist* list = NULL;
+  const int roblox = host_is(url, "roblox.com") || strstr(url, ".roblox.com") ||
+                     host_is(url, "rbxcdn.com") || strstr(url, ".rbxcdn.com");
+  if (roblox) {
+    const char* cookie = cookie_value();
+    if (cookie && *cookie) {
+      size_t n = strlen(cookie) + 40;
+      char* header = (char*)malloc(n);
+      if (header) {
+        if (!strncmp(cookie, ".ROBLOSECURITY=", 15))
+          snprintf(header, n, "Cookie: %s", cookie);
+        else
+          snprintf(header, n, "Cookie: .ROBLOSECURITY=%s", cookie);
+        struct curl_slist* next = curl_slist_append(list, header);
+        free(header);
+        if (next) list = next;
+      }
+    }
+    char rbx[160];
+    snprintf(rbx, sizeof rbx, "rbx-user-agent: %s", weblox_rbx_user_agent());
+    struct curl_slist* next = curl_slist_append(list, rbx);
+    if (next) list = next;
+    next = curl_slist_append(list, "Origin: https://www.roblox.com");
+    if (next) list = next;
+    next = curl_slist_append(list, "Referer: https://www.roblox.com/");
+    if (next) list = next;
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
+  }
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_USERAGENT, weblox_user_agent());
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -707,15 +771,40 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out,
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
   CURLcode rc = curl_easy_perform(curl);
+  if (list) curl_slist_free_all(list);
   curl_easy_cleanup(curl);
   if (rc != CURLE_OK || body.overflow || !body.data) {
     fprintf(stderr, "[http] GET %s failed (%d)\n", url, (int)rc);
     free(body.data);
     return -1;
   }
+  if (strstr(url, "users.roblox.com"))
+    fprintf(stderr, "[http] GET %s -> %zu bytes\n", url, body.len);
   *out = body.data;
   *out_len = body.len;
   return 0;
+}
+
+// The browser resolves the account id from /v1/users/authenticated before it
+// creates the engine (`WasmPlayer.js`'s `ln`).  GameJoinV2 needs the same
+// binding: without it the engine stays at "Waiting for an available server"
+// and never issues its own gamejoin fetch.
+int weblox_http_authenticated_user_id(int64_t* out) {
+  if (out) *out = 0;
+  char* body = NULL;
+  size_t len = 0;
+  if (weblox_http_get("https://users.roblox.com/v1/users/authenticated",
+                      65536, &body, &len) != 0)
+    return -1;
+  yyjson_doc* doc = yyjson_read(body, len, 0);
+  free(body);
+  if (!doc) return -1;
+  yyjson_val* id = yyjson_obj_get(yyjson_doc_get_root(doc), "id");
+  const int64_t value = yyjson_is_int(id) ? (int64_t)yyjson_get_sint(id) : 0;
+  yyjson_doc_free(doc);
+  if (out) *out = value;
+  if (value <= 0) fprintf(stderr, "[http] authenticated user id missing\n");
+  return value > 0 ? 0 : -1;
 }
 
 // ------------------------------------------------------------ header list --

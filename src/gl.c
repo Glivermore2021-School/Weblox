@@ -76,6 +76,22 @@ GL_FN_LIST(GL_DECLARE)
 static int g_ready;
 static unsigned g_loaded; /* number of resolved GLES entry points */
 static unsigned long g_draws, g_clears;
+
+// Count a draw and log where it ran.  The counters alone cannot tell a draw
+// that reached the drawable from one issued on a thread with no current GL
+// context (a silent no-op), so the first draws and then a sparse sample carry
+// the calling thread, the context-owner thread and whether a context is
+// current here.
+static void gl_note_draw(void) {
+  ++g_draws;
+  static unsigned long next = 1;
+  if (g_draws >= next) {
+    next = g_draws + (g_draws < 16 ? 1 : 500);
+    fprintf(stderr, "[gl] draw#%lu ctx=%d thread=%lu glthread=%lu\n", g_draws,
+            weblox_window_gl_current() ? 1 : 0, weblox_window_current_thread(),
+            weblox_window_gl_thread());
+  }
+}
 static u32 g_last_fbo;
 static u32 g_current_fbo, g_last_draw_fbo;
 static int g_last_viewport[4];
@@ -349,6 +365,41 @@ bool gl_ready(void) { return g_ready != 0; }
 
 void gl_flush(void) {
   if (p_gl_Flush) ((void (*)(void))p_gl_Flush)();
+}
+
+bool gl_capture_ppm(const char* path) {
+  if (!path || !*path || !g_ready || !p_gl_ReadPixels || !p_gl_GetIntegerv ||
+      !p_gl_BindFramebuffer || !p_gl_PixelStorei)
+    return false;
+  int vp[4] = {0, 0, 0, 0};
+  GL_V(GetIntegerv, u32, int*)(0x0BA2 /* GL_VIEWPORT */, vp);
+  const int w = vp[2], h = vp[3];
+  if (w <= 0 || h <= 0) return false;
+  unsigned char* rgba = (unsigned char*)malloc((size_t)w * (size_t)h * 4u);
+  if (!rgba) return false;
+  /* The engine may finish the frame in an offscreen FBO and blit it last; the
+   * drawable is always GL_FRAMEBUFFER 0.  Binding it here does not disturb
+   * the next frame because the engine sets its own FBO before drawing. */
+  GL_V(BindFramebuffer, u32, u32)(0x8D40 /* GL_FRAMEBUFFER */, 0);
+  GL_V(PixelStorei, u32, u32)(0x0D05 /* GL_PACK_ALIGNMENT */, 1);
+  GL_V(ReadPixels, u32, u32, u32, u32, u32, u32, void*)(
+      vp[0], vp[1], w, h, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */,
+      rgba);
+  FILE* f = fopen(path, "wb");
+  bool ok = false;
+  if (f) {
+    ok = fprintf(f, "P6\n%d %d\n255\n", w, h) > 0;
+    /* GL reads bottom-up; PPM rows are top-down. */
+    for (int y = h - 1; ok && y >= 0; --y)
+      for (int x = 0; x < w; ++x)
+        if (fwrite(rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u, 1, 3, f) !=
+            3)
+          ok = false;
+    fclose(f);
+  }
+  free(rgba);
+  fprintf(stderr, "[gl] capture %s %dx%d ok=%d\n", path, w, h, ok ? 1 : 0);
+  return ok;
 }
 
 void gl_shutdown(void) {
@@ -784,7 +835,7 @@ void w2c_env_glDrawArrays(struct w2c_env* env, u32 a1, u32 a2, u32 a3) {
   (void)env;
   if (!GL_P(DrawArrays)) { gl_miss("glDrawArrays"); return; }
   GL_V(DrawArrays, u32, u32, u32)(a1, a2, a3);
-  ++g_draws;
+  gl_note_draw();
   g_last_draw_fbo = g_current_fbo;
 }
 
@@ -793,7 +844,7 @@ void w2c_env_glDrawArraysInstanced(struct w2c_env* env, u32 a1, u32 a2, u32 a3, 
   (void)env;
   if (!GL_P(DrawArraysInstanced)) { gl_miss("glDrawArraysInstanced"); return; }
   GL_V(DrawArraysInstanced, u32, u32, u32, u32)(a1, a2, a3, a4);
-  ++g_draws;
+  gl_note_draw();
   g_last_draw_fbo = g_current_fbo;
 }
 
@@ -810,7 +861,7 @@ void w2c_env_glDrawElements(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4)
   (void)env;
   if (!p_gl_DrawElements) { gl_miss("glDrawElements"); return; }
   GL_V(DrawElements, u32, u32, u32, const void*)(a1, a2, a3, (const void*)(uintptr_t)a4);
-  ++g_draws;
+  gl_note_draw();
   g_last_draw_fbo = g_current_fbo;
 }
 
@@ -818,7 +869,7 @@ void w2c_env_glDrawElementsInstanced(struct w2c_env* env, u32 a1, u32 a2, u32 a3
   (void)env;
   if (!p_gl_DrawElementsInstanced) { gl_miss("glDrawElementsInstanced"); return; }
   GL_V(DrawElementsInstanced, u32, u32, u32, const void*, u32)(a1, a2, a3, (const void*)(uintptr_t)a5, a4);
-  ++g_draws;
+  gl_note_draw();
   g_last_draw_fbo = g_current_fbo;
 }
 

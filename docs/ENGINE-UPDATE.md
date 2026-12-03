@@ -103,6 +103,9 @@ JS does not provide, the build is inconsistent — stop and investigate.
 
 That file also contains the `Gr` asm-const closure table behind
 `emscripten_asm_const_*`. Its numeric keys are **build-specific**: `1ef` has 55
+(9,098,847–9,120,436) and the live `aef21dbbee1e453e` has **59**
+(9,165,958–9,187,167); the 1ef keys do not fire on aef, so a table keyed for
+the wrong build silently returns 0 (measured 2026-12-03).
 keys (`9,098,847`–`9,120,436`) and none of `f807`'s 52 is present. Extract `Gr`
 and diff it against `src/asm_const.c` before assuming a hook still fires; the
 extractor is in `ENGINE-SOURCE.md` §3.

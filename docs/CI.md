@@ -1,10 +1,11 @@
 # CI
 
-Five GitHub Actions workflows cover the clean C host. Four use only stock
+Four GitHub Actions workflows cover the clean C host. They use only stock
 CMake (3.20+), Python 3, `zstd` and a C11 compiler; the macOS leg also needs
 `ld64.lld`, and `generate-c.yml` needs a C++17 compiler because WABT is C++.
-The fifth, `build-dawn.yml`, is the Chromium-scale Dawn build described under
-[Dawn](#dawn) below.
+Dawn is not built in CI: `host-smoke.yml` and `build-host.yml` download the
+pinned `native-dawn` prebuilt described under [Dawn prebuilt](#dawn-prebuilt)
+below.
 
 ## `host-smoke.yml`
 
@@ -175,6 +176,12 @@ If `force` is used, the new archive bytes change: update the corresponding
 `ENGINE_*_SHA256` value in `deps/pins.env` in the same commit, otherwise host
 downloads will fail hash verification.
 
+The package leg passes `-DWEBLOX_DAWN_PREBUILT=OFF`: `libwebloxhost.a` then has
+no unresolved `wgpu*` references and `weblox.pc` stays a self-contained static
+link line. `host-smoke` still downloads the prebuilt by default and proves that
+link separately. A consumer that wants WebGPU must link the matching
+`libwebgpu_dawn` itself until the host package carries it.
+
 ## `build-host.yml`
 
 Packages the host as the two artifacts in `docs/RELEASE.md`. Manual
@@ -222,8 +229,8 @@ were 236,507 B / 249,707 B / 225,832 B and the pre-linked binary tarballs
 `WASM_VERSION`, `ENGINE_LINUX_STATIC_SHA256`, `ENGINE_MACOS_STATIC_SHA256`,
 `ENGINE_WINDOWS_STATIC_SHA256`, `WC_H_SHA256`, `GENERATED_C_SHA256`,
 `SIMDE_SHA256`, `WABT_VERSION` and `WABT_SOURCE_SHA256`, `CURL_SHA256`, `SDL3_SHA256`,
-`YYJSON_SHA256` and `MINICORO_SHA256`, plus the new
-`DAWN_VERSION`/`DAWN_SHA256`,
+`YYJSON_SHA256` and `MINICORO_SHA256`, plus `DAWN_VERSION`/`DAWN_SHA256`,
+`NATIVE_DAWN_VERSION` and the six platform `NATIVE_DAWN_*_SHA256` values,
 `NGTCP2_VERSION`/`NGTCP2_SHA256`, `NGHTTP3_VERSION`/`NGHTTP3_SHA256` and
 `SFPARSE_VERSION`/`SFPARSE_SHA256` (nghttp3's git submodule).
 `cmake/FetchAsset.cmake` passes each hash to
@@ -245,42 +252,27 @@ download, failed nested build or missing TLS provider leaves the original
 no-op logging path and the smoke test intact. No distro packages are needed:
 OpenSSL, when present, supplies QUIC TLS via `libngtcp2_crypto_ossl`.
 
-### Dawn
+### Dawn prebuilt
 
-Dawn is pinned at commit `2dc7e645fb7e7d8d10f37bd0e02f622c662e8177`
-(`DAWN_VERSION`); its hash-verified tarball can be fetched with
-`-DWEBLOX_DAWN_SOURCE=ON` for the `include/` tree. The tarball has no
-third_party checkouts, so it cannot produce a linkable library. That build now
-lives in `.github/workflows/build-dawn.yml` (`workflow_dispatch` and changes to
-itself or `deps/pins.env`): it installs depot_tools, checks out Dawn at
-`DAWN_VERSION`, copies `scripts/standalone.gclient`, runs `gclient sync`, and
-builds `webgpu_dawn_shared` with Vulkan only via GN/Ninja. The job uploads a
-`dawn-linux-x64-vulkan-<rev>.tar.zst` containing
-`include/webgpu/webgpu.h` and `lib/libwebgpu_dawn.so`, plus a SHA-256 and a
-`BUILD.txt` recording the revision and GN args.
+Dawn is pinned at commit `1e975e28f98a0285e44150a7f64b3bb89f27c719`
+(`DAWN_VERSION`) and shipped as the `native-dawn` v0.1.6 prebuilt. CMake
+downloads the platform archive, verifies its SHA-256, checks the `version`,
+`target` and `dawn` fields in the archive's `build.json`, and links the
+library. `WEBLOX_DAWN_PREBUILT=OFF` restores the no-op path; explicit
+`WEBLOX_DAWN_INCLUDE_DIR` / `WEBLOX_DAWN_LIBRARY` still win.
 
-First run `46971098727` (2026-12-02) compiled **1,391 of 1,403** targets and
-failed at the shared-library link with duplicate symbols
-(`dawn::AlignedAlloc`, `dawn::AlignedFree`, `dawn::ValidateCallbackMode`, …).
-The cause was `dawn_complete_static_libs=true`: it makes the `:static` target a
-complete archive, and `webgpu_dawn_shared` then links that archive plus the same
-dependency objects again. The argument is removed for the shared build.
+The from-source `build-dawn.yml` was deleted. Six attempts at it took
+13m43s–25m14s each (**2h05m34s** of measured job time) and never produced a
+usable library for this pin. The only linkable artifact came from the older
+`2dc7e645…` pin: tar 2,947,153 B, library 9,939,672 B, 311 exports, and it
+crashed against the new headers. The prebuilt was available before those
+attempts. See [`docs/DAWN.md`](DAWN.md) for the archive table and every run.
 
-Second run `46986631882` (same day) built and linked
-`libwebgpu_dawn.so` successfully in **8m 08s** (all **1,403** targets) and then
-failed in the staging step: it looked for
-`out/Release/gen/include/webgpu/webgpu.h`, but the public `webgpu.h` is the
-forwarding header `include/webgpu/webgpu.h` (`#include "dawn/webgpu.h"`), and
-the generated file is `out/Release/gen/include/dawn/webgpu.h`. The stage step
-now copies those two paths. That run's whole job took **25m 10s**; the checkout
-and `gclient sync` dominate. These are timings for the failed runs, not a green
-build, and the install tree has still not been measured.
-
-A real WebGPU backend is enabled only when a linkable `webgpu_dawn` library is
-found (`-DWEBLOX_DAWN_LIBRARY=/path/to/libwebgpu_dawn.so`) together with its
-`webgpu/webgpu.h`; that defines `WEBLOX_HAVE_DAWN`. Native-window surfaces are
-compiled when a CMake compile probe finds the platform descriptor in the
-installed header (on by default, `-DWEBLOX_DAWN_SURFACE=OFF` to disable).
+A real WebGPU backend is enabled when `WEBLOX_DAWN_PREBUILT=ON` (the default)
+or when an explicit `webgpu_dawn` library and `webgpu/webgpu.h` are given; that
+defines `WEBLOX_HAVE_DAWN`. Native-window surfaces are compiled when a CMake
+compile probe finds the platform descriptor in the installed header (on by
+default, `-DWEBLOX_DAWN_SURFACE=OFF` to disable).
 
 `webgpu.c` implements a real Dawn instance, adapter and device with the WebGPU
 C API and forwards known names from `webgpu_dispatch()` to real Dawn functions.

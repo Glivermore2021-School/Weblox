@@ -7,6 +7,47 @@
 find_program(ZSTD_EXECUTABLE zstd REQUIRED)
 set(WEBLOX_ASSET_DIR "${CMAKE_BINARY_DIR}/assets")
 
+# Direct URL variant for a pinned third-party prebuilt.  It downloads a
+# .tar.gz, verifies the bytes, unpacks it into `destination`, and writes a
+# stamp keyed by the hash so a later configure does not download it again.
+function(weblox_fetch_tar filename sha url destination)
+  if(NOT sha)
+    message(FATAL_ERROR "deps/pins.env has no hash for ${filename}")
+  endif()
+  set(archive "${WEBLOX_ASSET_DIR}/${filename}")
+  set(stamp "${WEBLOX_ASSET_DIR}/${filename}.${sha}.stamp")
+  if(EXISTS "${stamp}")
+    return()
+  endif()
+
+  file(MAKE_DIRECTORY "${WEBLOX_ASSET_DIR}" "${destination}")
+  if(EXISTS "${archive}")
+    file(SHA256 "${archive}" have)
+    if(NOT have STREQUAL sha)
+      file(REMOVE "${archive}")
+    endif()
+  endif()
+  if(NOT EXISTS "${archive}")
+    message(STATUS "Downloading ${filename}")
+    file(DOWNLOAD "${url}" "${archive}"
+      EXPECTED_HASH SHA256=${sha}
+      TLS_VERIFY ON TIMEOUT 1200 SHOW_PROGRESS STATUS status)
+    list(GET status 0 code)
+    if(NOT code EQUAL 0)
+      list(GET status 1 message)
+      file(REMOVE "${archive}")
+      message(FATAL_ERROR "Download of ${filename} failed: ${message}")
+    endif()
+  endif()
+
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E tar xzf "${archive}"
+    WORKING_DIRECTORY "${destination}" RESULT_VARIABLE rc)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "Extract of ${filename} failed (rc=${rc})")
+  endif()
+  file(WRITE "${stamp}" "ok\n")
+endfunction()
+
 function(weblox_fetch_asset filename sha destination)
   if(NOT sha)
     message(FATAL_ERROR "deps/pins.env has no hash for ${filename}")

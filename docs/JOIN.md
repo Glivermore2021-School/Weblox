@@ -67,9 +67,10 @@ a patched nghttp3 settings writer or the hand-rolled H3 layer the Deno host uses
 
 ## What the engine does not do
 
-The `1ef` engine does **not** call `gamejoin`. The page's `GameLaunch` bundle
-does the join and then hands four values to `WasmPlayer` through
-`__wasmDevSettings`:
+The `1ef` engine does **not** call `gamejoin`. The host injects the join keys
+into the settings blob (`set_preloaded_flags`), which is measured accepted
+(`bindings=35 failures=0`), and the `0.749` engine does not read them either
+(see [the matched 0.749 host](#the-matched-0749-host-2026-12-02)):
 
 | Key | Value |
 | --- | --- |
@@ -83,11 +84,27 @@ does the join and then hands four values to `WasmPlayer` through
 `set_preloaded_flags`, when `WC_COOKIE_FILE` or `WC_COOKIE` is set. It also
 calls `set_authenticated_user_id(UserId)` when the joinScript carries one. The
 cookie is read only by `src/http.c:cookie_value()`; it is never logged.
+`WC_PREJOIN=off` skips the handoff and leaves any join to the engine.
 
 `set_launch_params` is **not** part of a normal join: the 0.749
-`WasmPlayer.js` passes it only for a deep-link `launchJson`
-(`userId`, `launchData`, `gameInstanceId`, `accessCode`, `linkCode`, `placeId`).
-The host does not call it for the gamejoin handoff.
+`WasmPlayer.js` calls it only when the URL carries a deep-link query
+(`Ce`: `userId`, `launchData`, `gameInstanceId`, `accessCode`, `linkCode`,
+`placeId`; values are strings). Measured 2026-12-02 on 0.749, a JSON object
+with `joinScriptUrl`/`joinScript` and
+`https://www.roblox.com/games/start?placeId=1818` each logged
+`[LIFECYCLE] ignoring invalid deep link launch params`, while the loader's own
+shape `{"userId":"2477467842","placeId":"1818"}` is accepted without that
+error and still makes no `gamejoin` request (`WC_DEEPLINK`). So it is not the
+gamejoin handoff.
+
+**`__wasmDevSettings` is the loader's auth object, not the join payload.** In
+the 0.749 `WasmPlayer.js` (38,371 B) the only read is
+`b = window.__wasmDevSettings`, and the fields it uses are `authCookie`,
+`isCookieFromPool`, `allocateCookieFromPool`, `setAuthCookie`, `baseUrl`,
+`apiProxy` and `getFlagOverrides`. The file contains no `JoinScript`,
+`JoinTicket`, `gamejoin` or `launchUGCGame` string at all. That corrects the
+table above: the four keys describe what the host injects and what the engine
+accepts, not a documented `GameLaunch` handoff into `__wasmDevSettings`.
 
 ## The measured request
 
@@ -220,9 +237,42 @@ the same lines read `joinTicket=7,698` B and `bindings=35`.
 
 This is not an import/stub failure. All 31 embind bindings load with 0
 failures, `tools/gen_stubs.py` generates 0 stubs for this header, the GL
-surface has 0 missing entry points, and all 55 asm-const keys have a host
-case. The missing piece is the handoff from the started data model to the
-render job, plus the server connect — not another `w2c_env_*` implementation.
+surface has 0 missing entry points, and all 55 `1ef` asm-const keys (plus the
+59 `aef` keys below) have a host case. The missing piece is the handoff from
+the started data model to the render job, plus the server connect — not another
+`w2c_env_*` implementation.
+
+### 0.749 aef run (2026-12-03)
+
+Measured against the live **`version-aef21dbbee1e453e`** engine, 0.749 O0
+archive, place 1818, live settings. `src/asm_const.c` was still carrying the
+**1ef** `Gr` table (55 keys, 9,098,847–9,120,436); every aef key fell through
+to `unknown()`:
+
+- `performance.now()` is **9,166,919** (the 1ef performance key is 9,099,687),
+  so it returned 0 on every call.
+- the loading-status hook is **9,166,367** (`__onEngineLoadingStatus`); the 1ef
+  loading key is 9,099,118.
+
+The aef table has **59 keys, 9,165,958–9,187,167**, extracted from the working
+Deno mirror's `WebClient.js` (171,077 B; the `.cache/js` page is 165,774 B).
+`src/asm_const.c` now implements both tables. After the fix the engine starts,
+runs the game Lua, and logs
+
+```
+[LIFECYCLE] ugcGameLuaWillStart
+UgcExperienceController: submitStartGameTask: scrips are loaded 0x…
+[asm] loading status source=gui-service msg="Waiting for an available server" err=-1 status=-1
+```
+
+but still no `[LIFECYCLE] joinGameSucceeded`, no `NetworkClient:Create` and no
+`[draft02]`. The host pre-join is `status=2` with a **UUID `jobId`** and a real
+`gameFqdn`; `WC_JOIN_PATH=/v1/join-game-instance` answers with no usable
+`gameFqdn` (it needs an instance id). The Deno host is in game with the same
+engine and the same pins: it posts the join with `rbx-user-agent:
+Roblox/Darwin` (Chrome UA) and lets `patchJoin` derive the browser VIP route
+(`UdmuxEndpoints[0].Address`, last octet +1). The host still sends
+`Roblox/Web`, which gets the server-allocated native fqdn instead.
 
 ### 0.749 O0 run (2026-12-02)
 
@@ -251,7 +301,10 @@ further than the 1ef runs above:
   1ef blob lacks, and the real values `FIntWasmMemoryPages=32767`,
   `FFlagWasmPreferWebGPU=True`. With those two overridden by the page values
   (`32768`, `False`) the run behaves the same: `[prep] settings_bytes=1472544`,
-  transport initialized, no connect.
+  transport initialized, no connect. A 2026-12-03 run with
+  `FFlagWasmPreferWebGPU=True` and `FIntWasmMemoryPages=32768`
+  (`/tmp/wc-settings-webgpu.json`) behaves the same: one `[http]` line (auth),
+  48 `[fetch]`, no `[wt] connect`, and `Waiting for an available server`.
 - The engine **never requests** the injected `joinScriptUrl`: the only `[http]`
   line is the host's `gamejoin` POST. Its own launch path is therefore not
   consuming this settings key.
@@ -261,10 +314,12 @@ further than the 1ef runs above:
   object (7,702 B injected) and `inject_join`'s capacity bug, which aborted
   every run at the second `APPEND` once the ticket grew, is fixed. Result:
   `bindings=35`, `failures=0`, still no `rbx_wasm_rna_connect_js`.
-- One deferred task still traps with `Unaligned atomic memory access` once per
-  run (usually 1–3 s after `submitStartGameTask`), then the loop continues for
-  thousands of turns. It is not fatal but is unexplained; see the open
-  questions.
+- One task still traps with `Unaligned atomic memory access` once per run
+  (1–3 s after `submitStartGameTask`). It was read as non-fatal because an
+  earlier run kept turning after it; the 2026-12-03 1,500-turn run shows the
+  trap in the turn root and no engine turn after it (see
+  [below](#the-turn-root-dies-on-an-unaligned-atomic-2026-12-03)). It is now
+  logged and ignored; the trigger is still unexplained.
 - A synthetic `browserTrackerId` does **not** fill the SignalR `?id=`: the URL
   stays `wss://realtime-signalr.roblox.com/userhub/?id=` and still times out.
   The page's real `RBXTracker` cookie was not available, so the id source is
@@ -277,6 +332,89 @@ further than the 1ef runs above:
   out`. No `negotiate` request is made. The same empty-id attempt happens with
   and without `set_launch_params`; passing the join payload to
   `set_launch_params` is wrong and was removed.
+
+## The matched 0.749 host (2026-12-02)
+
+A fresh `build-749` (`cmake -S . -B build-749 -DWEBLOX_ENGINE_OPT=O0`) pairs
+the pinned 0.749 O0 archive (`914990cc…`) with the `aef` asset base and the
+`data/meta.json` built from the `aef` fsindex. It boots:
+
+```
+[http] gamejoin status=2 http=200 joinScript=4645 jobId=… joinTicket=7710 joinScriptUrl=1488 fqdn=…
+[prep] place=1818 settings_bytes=1472504 bindings=35 failures=0
+… [FLog::DataModelPatchConfigurer] deserializeAndVerifyPatch with blake3
+… [FLog::Output] Hello world, CLI-208683!        (the InExperience patch Lua)
+… [FLog::UgcExperienceController] join: initialized dm 0x…
+[LIFECYCLE] ugcGameLuaWillStart
+… SurfaceController::start dataModel(0x…), setStage: (stage:UGCGame)
+… SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...
+… SurfaceController::RenderJob::scheduleRender: No data model. Bind workspace now...
+… [FLog::Graphics] Loaded 1827 shaders from pack glsles3_web variant default (5171229 bytes)
+… [FLog::Graphics] Compiled 786 shaders in 420 ms
+… [FLog::Graphics] SceneManager: resizing main targets to 1366x699
+[gl] draws=3 clears=7 last_fbo=0 draw_fbo=0 viewport=0,0,1366,699
+```
+
+The renderer comes up (GL ES 3.2, `SceneManager` sized, 786 shaders compiled)
+and the 200-turn run reports `RUN_TURNS=200`; the window is still black, for
+two separate measured reasons.
+
+1. **No game join is attempted.** `rbx_wasm_rna_connect_js` is never called and
+   `rbx_wasm_rna_is_supported_js` is never called either; `[wt]` prints only
+   the startup ALPN line. The engine has `GameJoinV2::finishJoinGamePostV2` and
+   `WebPlayGameLaunch joinScriptUrl is empty`, but neither path ran, and the run
+   makes **no** HTTP request for the join (the only `[http]` lines are the
+   host's). `WC_PREJOIN=off` proves the injection is not the trigger: it logs
+   the same `join: initialized dm` and zero `[http]` requests. The loader's own
+   deep-link payload (`WC_DEEPLINK`: `{"userId":"…","placeId":"1818"}`, both
+   strings) is accepted by `set_launch_params` without the invalid-deep-link
+   error and still makes no `gamejoin` request. `launchUGCGame` is not a wasm
+   export and not one of the 35 embind bindings.
+2. **Four material shaders are missing from the pack.**
+   `DefaultUnifiedPlasticVS81100001`, `DefaultUnifiedPlasticVS40100001`,
+   `DefaultUnifiedPlasticVS81100007` and `DefaultUnifiedPlasticVS40100007` each
+   log `Error: shader … is not available` after `Bind workspace now`.
+
+`No DM yet` and `Bind workspace now` are each logged once; they are the render
+job noticing that the DataModel it was started with is the loading-screen app,
+not a loaded place. Nothing in this run is an import or stub failure: every one
+of the 343 imports is implemented, `bindings=35 failures=0`, and the only
+trapped path is `[fib] wasm trap Call stack exhausted (10)` at shutdown.
+
+### The oracle's join is page XHR; the host already derives its fqdn (2026-12-03)
+
+`build/deno-old/page/xhr.ts` is the join path that joined in the Deno client.
+It POSTs to `gamejoin.roblox.com/v1/join-game*` with
+`rbx-user-agent: Roblox/Darwin`, retries up to 30 times while the reply's
+`NetStackTokenValue` is shorter than 16 characters, and, when the reply has no
+`gameFqdn`, derives `<token>-<machine>-<port>.<browser VIP>.qdmux.roblox.com`
+from `UdmuxEndpoints`/`MachineAddress`/`NetStackPort`. `page/env.ts` selects
+`Roblox/WinInet` only with `WC_RAKNET=1`. The host's `src/http.c` already
+derives the same route (measured `…-0a1e06a5-dace.80740d23.qdmux.roblox.com`),
+so fqdn derivation is not the missing piece: the engine never issues the join
+POST (the host's pre-join only injects the reply into settings), and
+`rbx_wasm_rna_connect_js` is never called. `WasmLoader.js` is only engine
+resolution (channel/version, `WasmPlayer.js` injection); it has no join code.
+Porting the page's GameLaunch join into the host is the next step.
+
+### An archive and an asset list from different clients do not mix
+
+A `build-static` configure still on `version-1ef59424f70d4932` against the `aef`
+`data/meta.json` fails before any join:
+
+```
+[fetch] js_fetch_file …/version-1ef…/ExtraContent/models/InExperience/InExperience.rbxm want=15714082
+… getCachedPatch: loading patch throws exception: readData error: OK 0 bad 0 fail 1 gcount 0 readsize 32 offset -1 flength -1 … << header
+… Error: Error loading core scripts
+[def] main_loop_iteration trapped: Uncaught exception
+```
+
+The `1ef` fsindex lists that file at **15,401,092 B** (the CDN serves exactly
+that), and the `aef` fsindex lists **15,714,082 B**; `src/fetch.c:fetch_remote`
+refuses a response whose length is not the requested `want`. Regenerate
+`data/meta.json` from the **pinned** client's fsindex, and configure the build
+that matches it; `PIN_WASM_VERSION` selects the base URL, so a stale build
+directory is the way this happens.
 
 ## How the pre-join is wired
 
@@ -292,15 +430,119 @@ further than the 1ef runs above:
 To reproduce:
 
 ```sh
-cmake --build build-static --target weblox -j 8
-WC_SETTINGS=/tmp/wc-settings-1ef.json \
+cmake -S . -B build-749 -DWEBLOX_ENGINE_OPT=O0
+cmake --build build-749 -j 8
+WC_SETTINGS=/tmp/wc-settings-749.json \
 WC_COOKIE_FILE="$HOME/mizg.txt" \
-WC_PLACE=1818 WEBLOX_RUN_MS=60000 ./build-static/weblox
+WC_PLACE=1818 WEBLOX_RUN_TURNS=200 ./build-749/weblox
 ```
+
+`build-749` must be a directory configured against the pinned 0.749 bundle,
+because `WEBLOX_ASSET_VERSION` is baked at configure time. Two switches change
+the join path: `WC_PREJOIN=off` skips the host's gamejoin handoff, and
+`WC_DEEPLINK=1` passes the loader's deep-link shape to `set_launch_params`.
 
 `/tmp/wc-settings-1ef.json` is the live `WebClientApp` response with
 `FFlagWasmPreferWebGPU=False` and `FIntWasmMemoryPages=32768`; it is not
 committed. The cookie file is not committed either.
+
+## The turn root dies on an unaligned atomic (2026-12-03)
+
+Measured on the `aef` 0.749 O0 host, place 1818 (**Crossroads**, universe
+13058, creator Roblox, from `games.roblox.com/v1/games?universeIds=13058`), with
+the cookie from `WC_COOKIE_FILE` and `WEBLOX_RUN_TURNS=1500`:
+
+```
+[def] main_loop_iteration trapped: Unaligned atomic memory access
+```
+
+The trap fires at ~19.5 s (turn ~300), after `submitStartGameTask: scrips are
+loaded`, and after it the engine makes **no further turn**: that 1,500-turn run
+ends with `draws=11 clears=27`. gdb 16.3 (stopping only on
+trap code 9, so the run is not slowed) pinned the trap:
+
+| Site | Address | Caller |
+| --- | --- | --- |
+| `i32_atomic_rmw_add_shared_unchecked` (spinlock try-lock) | `0x534d270` | `w2c_WebClient_f146298` (`0x724c1d0`) |
+| `i64_atomic_load_shared_unchecked` (tagged-pointer read) | `0x534dc70` | `w2c_WebClient_f146298` → `f146299` (`0x6cfd4b0`) |
+
+The `i64` guest address was `0xf78906` with a guest memory base of
+`0x7ffdf4600000`, and the bytes read looked like guest stack and pointer data.
+The check is wasm2c's own: the generated `ATOMIC_ALIGNMENT_CHECK` compares
+`addr % sizeof(t)` (natural alignment) and raises `WASM_RT_TRAP_UNALIGNED`. V8
+rejects the same accesses in Node 20 (`i64.atomic.load align=3 @4` → "operation
+does not support unaligned accesses"), so the access really is unaligned, not a
+wasm2c artifact.
+
+The host now makes only that trap non-fatal: `deps/wabt/wasm-rt-impl.c` logs at
+most 8 times and returns for `WASM_RT_TRAP_UNALIGNED`, letting the generated
+helper fall through to the atomic, which x86 executes; every other trap still
+unwinds through `WASM_RT_LONGJMP`. Measured after the change: no `[trap]` line,
+`draws=207 clears=144`, `RUN_TURNS=800`, and the frame capture at turn 400 is
+still **100% black** (1366x699, 954,834 px). So the trap was not what kept the
+frame black, and `rbx_wasm_rna_connect_js` is still never called.
+
+### A changed runtime archive does not relink `weblox` (2026-12-03)
+
+`cmake --build build-749` rebuilt `libwc_runtime.a` and left
+`build-749/weblox` at its old timestamp while printing `Built target weblox`:
+the executable links `wc_stubs`, and that interface does not carry the runtime
+archive's timestamp. `touch src/main.c && cmake --build build-749` recompiles
+one object and relinks. Check the executable's mtime after every change to
+`deps/wabt/wasm-rt-impl.c`; a same-behaviour run is otherwise a stale binary.
+
+## The main-thread futex import reported "timed out" instead of waiting (2026-12-03)
+
+`w2c_env_0x5F_asyncjs_0x5FrbxFutexWaitMainJspi` is the engine's
+`Atomics.waitAsync` bridge. The oracle is the pinned `WebClient.js`:
+
+```js
+function na(e, r, n) {
+  return J.handleAsync(async () => {
+    const t = n === 1/0 ? void 0 : n;
+    const a = Atomics.waitAsync(_, e >> 2, r, t);
+    if (a.async) { const i = await a.value;
+      return i === "ok" ? 0 : i === "not-equal" ? 1 : 2; }
+    return a.value === "ok" ? 0 : a.value === "not-equal" ? 1 : 2;
+  });
+}
+na.sig = "iiid";
+```
+
+So it takes `(address, expected, timeout_ms)`, treats an infinite timeout as
+`undefined`, and returns 0 for "ok", 1 for "not-equal" and 2 for "timed-out".
+
+`src/futex.c` hands that to `weblox_atomic_wait_js`, which returned **2** for
+an infinite wait reached from a host-stack callback (`src/atomics.c`) to avoid
+parking a stack it could not suspend. The engine treats 2 as a spurious wakeup
+and retries, so a 400-turn run logged
+
+```
+[futex] wait addr=15955912 want=2147483658 timeout=infms main=1 fiber=… key=0
+```
+
+**11 times consecutively**, with no `[def] root` or `[gl] draw` between them:
+the turn was spinning and never returned to the host pump, so the mailbox could
+not be drained and the join never advanced.
+
+The host now blocks in `wait_for_value(…, service_callbacks=1)`: it pumps SDL
+events and services the deferred queue (which calls
+`_emscripten_check_mailbox`) every 4 ms while the wait is outstanding, so a
+pending notify or a mailbox drain can finish. Measured 2026-12-03 after the
+change, one 400-turn run:
+
+```
+[futex] wait addr=19754124 want=1 timeout=999.0ms main=1 fiber=… key=0
+[fib] park key=4026531842 …
+[notify] pump wake fiber=… key=4026531842 code=2
+[wait ] park addr=19754124 want=1 deadline=2581962322 …
+[log] [DFLog::RbxTransportWasmRna] Initialized WasmRna
+```
+
+74 `[futex]` and 80 `[wait ]` lines per run, 244 draws and 165 clears, 400
+turns, exit 0 — and still **no** `rbx_wasm_rna_connect_js`, no
+`NetworkClient`, no `[wt] connect`, frame black. The futex behaviour is one
+real deviation fixed; the connect is still the open step.
 
 ## Open questions
 

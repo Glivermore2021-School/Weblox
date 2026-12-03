@@ -196,18 +196,20 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# Dawn (WebGPU C API) - OPTIONAL.
+# Dawn (WebGPU C API) - OPTIONAL, but prebuilt by default.
 #
-# The pinned Dawn tarball is hash-verified and may be downloaded for its
-# include/ tree (WEBLOX_DAWN_SOURCE=ON).  Dawn's GN build needs depot_tools and
-# third_party checkouts that the tarball does not contain, so building it here
-# is not self-contained.  A real backend is enabled only when a linkable
-# webgpu_dawn library is found (or supplied with -DWEBLOX_DAWN_LIBRARY=...);
-# without one, webgpu.c keeps the no-op logging path.
+# Building Dawn from source is a Chromium-scale job: gclient sync, depot_tools
+# and ~1,403 GN targets.  The same Dawn commit is published as the native-dawn
+# prebuilt for every supported host, so CMake downloads that archive instead.
+# An explicit include/library pair still wins; WEBLOX_DAWN_PREBUILT=OFF keeps
+# the old no-op path.
 # ---------------------------------------------------------------------------
 set(WEBLOX_DAWN_SOURCE OFF CACHE BOOL "fetch the pinned Dawn source tree for its headers")
+set(WEBLOX_DAWN_PREBUILT ON CACHE BOOL "fetch the pinned native-dawn prebuilt library")
+set(WEBLOX_DAWN_PREBUILT_VERSION "${PIN_NATIVE_DAWN_VERSION}" CACHE STRING "native-dawn prebuilt version")
 set(WEBLOX_DAWN_INCLUDE_DIR "" CACHE PATH "directory containing webgpu/webgpu.h")
 set(WEBLOX_DAWN_LIBRARY "" CACHE FILEPATH "linkable Dawn webgpu_dawn library")
+set(WEBLOX_DAWN_RUNTIME_DLLS "" CACHE STRING "Dawn DLLs to copy next to the host")
 
 if(WEBLOX_DAWN_SOURCE AND NOT WEBLOX_DAWN_INCLUDE_DIR)
   weblox_optional_source_dir(dawn
@@ -218,14 +220,73 @@ if(WEBLOX_DAWN_SOURCE AND NOT WEBLOX_DAWN_INCLUDE_DIR)
   endif()
 endif()
 
-find_path(WEBLOX_WEBGPU_HEADER webgpu/webgpu.h HINTS ${WEBLOX_DAWN_INCLUDE_DIR})
-find_library(WEBLOX_WEBGPU_DAWN_LIB NAMES webgpu_dawn wgpu_native HINTS ${WEBLOX_DAWN_LIBRARY})
-if(WEBLOX_DAWN_LIBRARY AND NOT WEBLOX_WEBGPU_DAWN_LIB)
-  # An explicit path is authoritative; CMake's find_library may not recognise
-  # a versioned or user-built archive name.
-  if(EXISTS "${WEBLOX_DAWN_LIBRARY}")
-    set(WEBLOX_WEBGPU_DAWN_LIB "${WEBLOX_DAWN_LIBRARY}")
+if(WEBLOX_DAWN_PREBUILT AND NOT WEBLOX_DAWN_INCLUDE_DIR AND NOT WEBLOX_DAWN_LIBRARY)
+  if(WIN32)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+      set(_dawn_target win32-arm64)
+      set(_dawn_sha "${PIN_NATIVE_DAWN_WIN32_ARM64_SHA256}")
+    else()
+      set(_dawn_target win32-x64)
+      set(_dawn_sha "${PIN_NATIVE_DAWN_WIN32_X64_SHA256}")
+    endif()
+  elseif(APPLE)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+      set(_dawn_target darwin-arm64)
+      set(_dawn_sha "${PIN_NATIVE_DAWN_DARWIN_ARM64_SHA256}")
+    else()
+      set(_dawn_target darwin-x64)
+      set(_dawn_sha "${PIN_NATIVE_DAWN_DARWIN_X64_SHA256}")
+    endif()
+  else()
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+      set(_dawn_target linux-arm64)
+      set(_dawn_sha "${PIN_NATIVE_DAWN_LINUX_ARM64_SHA256}")
+    else()
+      set(_dawn_target linux-x64)
+      set(_dawn_sha "${PIN_NATIVE_DAWN_LINUX_X64_SHA256}")
+    endif()
   endif()
+  set(_dawn_asset "native-dawn-v${WEBLOX_DAWN_PREBUILT_VERSION}-${_dawn_target}.tar.gz")
+  set(_dawn_url "https://github.com/monteslu/native-dawn/releases/download/v${WEBLOX_DAWN_PREBUILT_VERSION}/${_dawn_asset}")
+  set(_dawn_dir "${WEBLOX_ASSET_DIR}/native-dawn-${WEBLOX_DAWN_PREBUILT_VERSION}-${_dawn_target}")
+  message(STATUS "Dawn prebuilt: ${_dawn_asset} (${_dawn_sha})")
+  weblox_fetch_tar("${_dawn_asset}" "${_dawn_sha}" "${_dawn_url}" "${_dawn_dir}")
+  file(READ "${_dawn_dir}/build.json" _dawn_build)
+  string(JSON _dawn_build_version GET "${_dawn_build}" version)
+  string(JSON _dawn_build_target GET "${_dawn_build}" target)
+  string(JSON _dawn_build_dawn GET "${_dawn_build}" dawn)
+  if(NOT _dawn_build_version STREQUAL WEBLOX_DAWN_PREBUILT_VERSION)
+    message(FATAL_ERROR "${_dawn_asset} reports native-dawn ${_dawn_build_version}, expected ${WEBLOX_DAWN_PREBUILT_VERSION}")
+  endif()
+  if(NOT _dawn_build_target STREQUAL _dawn_target)
+    message(FATAL_ERROR "${_dawn_asset} reports target ${_dawn_build_target}, expected ${_dawn_target}")
+  endif()
+  if(NOT _dawn_build_dawn STREQUAL PIN_DAWN_VERSION)
+    message(FATAL_ERROR "${_dawn_asset} was built from Dawn ${_dawn_build_dawn}, expected ${PIN_DAWN_VERSION}")
+  endif()
+  set(WEBLOX_DAWN_INCLUDE_DIR "${_dawn_dir}/include")
+  if(WIN32)
+    set(WEBLOX_DAWN_LIBRARY "${_dawn_dir}/lib/webgpu_dawn.lib")
+    file(GLOB WEBLOX_DAWN_RUNTIME_DLLS "${_dawn_dir}/bin/*.dll")
+  elseif(APPLE)
+    set(WEBLOX_DAWN_LIBRARY "${_dawn_dir}/lib/libwebgpu_dawn.dylib")
+  else()
+    set(WEBLOX_DAWN_LIBRARY "${_dawn_dir}/lib/libwebgpu_dawn.so")
+  endif()
+endif()
+
+if(WEBLOX_DAWN_INCLUDE_DIR)
+  find_path(WEBLOX_WEBGPU_HEADER webgpu/webgpu.h
+    PATHS "${WEBLOX_DAWN_INCLUDE_DIR}" NO_DEFAULT_PATH)
+else()
+  find_path(WEBLOX_WEBGPU_HEADER webgpu/webgpu.h)
+endif()
+if(WEBLOX_DAWN_LIBRARY AND EXISTS "${WEBLOX_DAWN_LIBRARY}" AND NOT IS_DIRECTORY "${WEBLOX_DAWN_LIBRARY}")
+  # An explicit path is authoritative; a system library of the same name can
+  # otherwise win find_library() and pair the wrong ABI with this header.
+  set(WEBLOX_WEBGPU_DAWN_LIB "${WEBLOX_DAWN_LIBRARY}")
+else()
+  find_library(WEBLOX_WEBGPU_DAWN_LIB NAMES webgpu_dawn wgpu_native HINTS ${WEBLOX_DAWN_LIBRARY})
 endif()
 if(WEBLOX_WEBGPU_HEADER AND WEBLOX_WEBGPU_DAWN_LIB)
   set(WEBLOX_HAVE_DAWN TRUE)
@@ -279,6 +340,9 @@ if(WEBLOX_HAVE_DAWN AND WEBLOX_DAWN_SURFACE)
     set(WEBLOX_HAVE_DAWN_SURFACE TRUE)
   endif()
   unset(CMAKE_REQUIRED_INCLUDES)
+endif()
+if(WEBLOX_HAVE_DAWN)
+  message(STATUS "Dawn surface: ${WEBLOX_HAVE_DAWN_SURFACE}")
 endif()
 
 # ---------------------------------------------------------------------------

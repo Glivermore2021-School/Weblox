@@ -86,6 +86,11 @@ f64 w2c_env_0x5Femscripten_receive_on_main_thread_js(
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_0x5Femscripten_receive_on_main_thread_js",
                            (u64)(uintptr_t)env, (u64)index, (u64)a1, (u64)a2,
                            (u64)a3, (u64)a4, (u64)a5, (u64)a6);
+  // The measured runs never call this: a 400-turn and an 800-turn run both
+  // log no `[main]` line, and the engine's main-thread tasks arrive through
+  // `emscripten_check_mailbox` instead.  Keep the type-correct signature so
+  // a caller that does post one sees a no-op rather than a jump through a
+  // stale funcref.
   (void)env;
   (void)index;
   (void)a1;

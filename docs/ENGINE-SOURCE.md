@@ -107,20 +107,34 @@ prefix-compressed records for the host (2,913 assets).
 return shape, ownership, thread, async behaviour. It is the loader the browser
 runs, so it is the only description that cannot drift from the client.
 
-### The join handoff is `GameLaunch`, not `WasmPlayer`
+### The loader does not do the join, and it does not carry it either
 
-`WasmPlayer.js` does not call `gamejoin`. The page's `GameLaunch` bundle does,
-then puts `JoinScript` (`JSON.stringify(joinScript)`), `JoinTicket`, `JobId`
-and `AuthenticationTicket` into `__wasmDevSettings`; `WasmPlayer` only reads
-that object. Measured on 2026-12-02: the whole `gamejoin` response as
-`JoinScript` is ignored (`Waiting for an available server`), while the
-`joinScript` object plus `JobId` reaches `join: initialized dm`. The joinScript
-needs a `gameFqdn` derived from an odd UDMUX edge (+1). The response's
-`joinScriptUrl` now returns `assetgame.roblox.com/Game/Join.ashx` → HTTP 301 →
-`www.roblox.com/request-error?code=404`, and no `authenticationUrl` is present,
-so the host pre-joins natively in `src/http.c` / `src/prepare.c`. The join is
-accepted, but the surface still gets `window = 0x0` and never attaches the DM;
-details and the black-frame blocker are in [`JOIN.md`](JOIN.md).
+`WasmPlayer.js` does not call `gamejoin`, and it contains no `JoinScript`,
+`JoinTicket` or `launchUGCGame` string at all. Its `window.__wasmDevSettings`
+read (`b = window.__wasmDevSettings`) is the auth object: `authCookie`,
+`isCookieFromPool`, `allocateCookieFromPool`, `setAuthCookie`, `baseUrl`,
+`apiProxy`, `getFlagOverrides`. Measured 2026-12-02 on the 0.749 loader
+(43,618 B, SHA-256 `9bb9474d…`; the 38,371 B `6e4ae863…` copy is the `1ef`
+player), the page passes `placeId` from the query string to `set_place_id` and
+the live settings blob to `set_preloaded_flags`. It calls `set_launch_params`
+only for a deep-link URL: `Ce` builds `{userId, launchData, gameInstanceId,
+accessCode, linkCode, placeId}` with **string** values, gated on
+`FFlagWebClientDeepLinkLaunchParams`.
+
+The engine still has join code (`GameJoinV2::finishJoinGamePostV2`,
+`WebPlayGameLaunch joinScriptUrl is empty`), but it never runs: a matched 0.749
+build logs `join: initialized dm` from the place id alone, makes no join HTTP
+request, and never reaches `rbx_wasm_rna_connect_js`. Injecting
+`JoinScript`/`JoinTicket`/`JobId`/`joinScriptUrl` into the settings is accepted
+and changes nothing; `WC_PREJOIN=off` logs the same line with zero `[http]`
+requests. `launchUGCGame` is neither an export nor one of the 35 embind
+bindings, and `set_launch_params` rejects both a JSON object and a
+`https://www.roblox.com/games/start?placeId=1818` URL with
+`[LIFECYCLE] ignoring invalid deep link launch params`. The joinScript's
+`gameFqdn` derivation (odd UDMUX edge, +1) and the response's `joinScriptUrl`
+(`assetgame.roblox.com/Game/Join.ashx` → 301 → `request-error?code=404`) are
+still what a working join would need; the whole measured state is in
+[`JOIN.md`](JOIN.md).
 
 ### The asm-const keys are the `Gr` closure table
 
