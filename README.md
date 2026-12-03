@@ -9,7 +9,10 @@ this one); it is no longer the default and CI does not build it.
 
 ## Build
 
-Requires CMake 3.20+, `zstd`, Python 3 and a C11 compiler.
+Requires CMake 3.20+, `zstd`, Python 3 and a C11 compiler. WebTransport is
+ngtcp2 + nghttp3 + OpenSSL on every platform; OpenSSL development files are
+optional for the host (without them the transport stays on its logging no-op
+path) and CI installs them on Windows.
 
 ```sh
 cmake -S . -B build
@@ -44,8 +47,16 @@ leaves `libwebgpu_dawn` external; `build-host.yml` passes
 
 `WEBLOX_ENGINE_OPT=auto` (the default) picks O3 for `prebuilt` and O0 for
 `source`; both modes accept an explicit O0/O1/O2/O3. Shipped bundles are built
-at O3 by `build-engine.yml`; the 0.749 O0 archives exist and are pinned for the
-debug loop, while the 0.749 O3 archives are not built yet.
+at O3 by `build-engine.yml`. The 0.749 O3 archives exist for Linux
+(97,517,327 B, SHA-256 `6053487e…`) and Windows (103,342,482 B, `0ef11079…`)
+and their extracted `WC.h` hashes to `5f58ea91…`, the same module as the
+generated C. The macOS leg of run `47145531396` was cancelled before it
+started, so macOS O3 is not published; CMake stops with an explicit error
+instead of downloading the incompatible 1ef archive. The 0.749 O0 archives
+(Linux 914,990,? B, macOS and Windows) remain for the debug loop. A host
+built with `build-o3` (`cmake -S . -B build-o3`, default `auto`) boots to
+`SMOKE_OK mem=4294967296`, `startup_ms=552`, `join: initialized dm` and exits
+0.
 
 Static is the only shipped shape: a `.a`/`.lib` has no export table, so the PE
 65,535-symbol ceiling and the old DLL's missing-`wasm_rt_*` problem do not
@@ -126,6 +137,37 @@ not a join payload. The corrections and the archive/asset mismatch that killed
 the previous build (the `1ef` engine asked for 15,714,082 B of InExperience
 while its CDN serves 15,401,092 B) are in
 [`docs/JOIN.md`](docs/JOIN.md#the-matched-0749-host-2026-12-02).
+
+### One QUIC stack on every platform
+
+Added 2026-12-03. WebTransport is ngtcp2 + nghttp3 + OpenSSL on Linux, macOS
+and Windows, with no OS-specific TLS path: ngtcp2 has no Schannel backend,
+and macOS Network.framework would cover only QUIC+TLS while leaving HTTP/3 to
+nghttp3. `cmake/Dependencies.cmake` no longer gates `WEBLOX_HAVE_NGTCP2_TLS`
+on `NOT WIN32`; `find_package(OpenSSL)` is the same call on every platform,
+and the nested ngtcp2 configure is given `OPENSSL_ROOT_DIR` derived from the
+found include directory (a nested configure does not inherit `-D` cache
+entries). Hosted Windows images have carried only the light OpenSSL runtime
+(no headers; `actions/runner-images#371`, `#7283`), so
+`.github/actions/verify-toolchain` installs the full Chocolatey `openssl`
+package, pinned as
+`OPENSSL_WINDOWS_CHOCO_VERSION=3.5.4` in `deps/pins.env`, only when
+`include/openssl/ssl.h` is missing, and exports `OPENSSL_ROOT_DIR`.
+`FindOpenSSL` reads that environment variable (CMake 3.31.6,
+`Modules/FindOpenSSL.cmake` line 238). Not measured on Windows yet: no run
+has linked `libngtcp2_crypto_ossl` there. See
+[`docs/WEBTRANSPORT-STACK.md`](docs/WEBTRANSPORT-STACK.md).
+
+### Runner images are pinned
+
+Added 2026-12-03. Every workflow job now names `ubuntu-24.04`, `macos-15`
+(arm64) or `windows-2022` instead of `-latest`. The labels moved during
+2026: `ubuntu-latest` is 26.04 (migration 2026-10-19...2026-11-19),
+`macos-latest` is macOS 26 arm64, and `windows-latest` is Windows Server
+2025 with VS 2026. A pin turns the next move into a deliberate change with a
+measured run. The last green runs used the floating labels, so the first run
+on the pinned images is their measurement; no duration or compiler version
+here has been re-measured on them.
 
 ### A 1,500-turn run draws 8,497 black frames; the loading GUI is DOM
 
@@ -297,8 +339,10 @@ All three carry `include/WC.h` at **290,078 B**, SHA-256
 `5f58ea913cfc33bf4177acfa8104ab83c299eb4e539714c418bb6fd5009e2a39`, which is
 the 0.749 `WC_H_SHA256` pin. They are the same module as
 `generated-c.tar.zst` and are pinned in `deps/pins.env`; `prebuilt` with
-`-DWEBLOX_ENGINE_OPT=O0` selects them. This is the debug engine; O3 is still
-the `1ef` set and is not compatible with the 0.749 header.
+`-DWEBLOX_ENGINE_OPT=O0` selects them. The O3 O0/O3 pair is now complete:
+Linux and Windows O3 archives exist with the hashes in `deps/pins.env`, so
+`WEBLOX_ENGINE_OPT=O3` is the default shipping choice; only the macOS O3
+archive is missing (its leg of run `47145531396` was cancelled).
 
 The 0.749 header leaves **0 generated stubs** (see the import audit below).
 0.749 also changed `rbx_opfs_install_helpers` from two `u32` arguments to
@@ -404,13 +448,48 @@ was cancelled before starting (`The job was not acquired by Runner of type
 hosted even after multiple attempts`, a capacity incident); retry it with
 `gh run rerun 47145531396 --failed` after the Linux and Windows legs finish.
 
+### The engine never makes an HTTP request of its own
+
+On 2026-12-03 a 300-turn trace with `WEBLOX_IMPORT_COVERAGE=1` and the prejoin
+join data recorded **52** engine imports. The engine calls
+`emscripten_websocket_new` for
+`wss://realtime-signalr.roblox.com/userhub/?id=` (error 22: the `id` is empty)
+and the UI/audio/GPU/keyboard groups, but never `rbx_wasm_rna_connect_js`,
+`js_web_client_start_webtransport_probe`,
+`js_web_client_take_webtransport_probe_result`,
+`js_web_client_ms_since_navigation`, `js_fetch_file`,
+`emscripten_start_fetch`, `emscripten_fetch` or any other `…_fetch_*`. The
+only `[http]` line in the run is the host's own `gamejoin` POST. So the engine
+does not fetch `/v1/join-game`, does not run the WebTransport probe, and never
+reaches `GameJoinV2` / `NetworkClient:Create`. See `docs/IMPORTS.md` for the
+full list and `docs/JOIN.md` for what is still missing.
+
+### The engine is given the page's launch parameters and still does not join
+
+Measured 2026-12-03 with the 0.749 settings blob and place 1818. The host makes
+the page's calls in the page's order: `set_place_id`, then
+`set_launch_params({"userId":"2477467842","placeId":"1818"})`, then
+`set_authenticated_user_id`, then the browser tracker id from the `browserid`
+cookie when one exists. The run prints
+`[prep] launch params {"userId":"2477467842","placeId":"1818"}` and
+`[prep] browser tracker id absent` (this cookie jar has no
+`RBXEventTrackerV2` cookie), and injects the Join.ashx strings under both key
+spellings, but still never logs `GameJoinV2` or `NetworkClient:Create`; the
+loading screen still sits on `Waiting for an available server`. The engine asks
+`read_host_info_*` for 18 startup keys (`osName`, `browserVersion`,
+`gpuRenderer`, `screenWidthPx`, …) and none for join data, so the missing
+input is not a settings key — the join task is never started. See
+`docs/JOIN.md`.
+
 ### 0.749 O0 live run: DM initializes, transport still absent
 
 Measured 2026-12-02 on Linux x64 with the 0.749 O0 archive above
 (`914990cc…`), live settings, place 1818. `gamejoin` returned HTTP 200 with a
-4,639 B `joinScript` and a 1,490 B `joinScriptUrl`; the host injects both the
-join keys and `JoinScriptUrl`/`joinScriptUrl`, but the engine makes **no HTTP
-request** for that URL (the only `[http]` line is the host's gamejoin POST).
+4,639 B `joinScript` and a 1,490 B `joinScriptUrl`; the host injects the join
+keys (both spellings) and `JoinScriptUrl`/`joinScriptUrl`, and passes the
+page's launch parameters and browser tracker id, but the engine makes **no HTTP
+request** of its own for that URL (the only `[http]` line is the host's
+gamejoin POST).
 The run reaches `join: initialized dm`, `replaceDataModel (window = 0x0)`,
 `start dataModel`, `setStage: UGCGame` and `submitStartGameTask: scrips are
 loaded`. `No DM yet` and `scheduleRender: No data model. Bind workspace now...`

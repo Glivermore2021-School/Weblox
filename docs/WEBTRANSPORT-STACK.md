@@ -45,6 +45,28 @@ same stack curl uses, it is C, and the remaining gaps (custom SETTINGS, stream
 mapping) are local to `webtransport.c`. Revisit `libwtf` only if ngtcp2/nghttp3
 blocks a required draft feature, not merely to remove the host's framing code.
 
+## Update 2026-12-03: one third-party stack, no OS APIs
+
+The transport libraries are the same on every host: **ngtcp2 + nghttp3 +
+OpenSSL**, with ngtcp2 and nghttp3 from the pinned tarballs and OpenSSL from
+the platform's installed library. Windows used to fall back to the no-op path
+because ngtcp2 has no Schannel backend; that gate is gone.
+`cmake/Dependencies.cmake` now builds the OpenSSL backend on Windows too, and
+`.github/actions/verify-toolchain` installs the full OpenSSL package (hosted
+Windows images have shipped only the light runtime, with no headers;
+`actions/runner-images#371`, `#7283`) and exports `OPENSSL_ROOT_DIR`.
+
+macOS Network.framework was rejected for the same reason: it would replace
+only QUIC+TLS, still leave HTTP/3 to nghttp3, and make the host's transport
+depend on the OS version (`NWProtocolQUIC` needs macOS 12+, datagrams macOS
+26+) instead of one pinned library everywhere. There is no OS-specific
+fallback to maintain.
+
+This decision is not yet measured on Windows: no run has linked
+`libngtcp2_crypto_ossl` there. The first pinned-image run is the measurement;
+record its result here and in the README instead of assuming the stack is
+live.
+
 ## What "hand it to the wasm" does and does not mean
 
 The 0.749 engine does **not** call `gamejoin` and does not open the WebTransport

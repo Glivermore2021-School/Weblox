@@ -300,6 +300,46 @@ static const char* cookie_value(void) {
   return buf;
 }
 
+// The page's `Qt` is the `browserid` field of the RBXEventTrackerV2 cookie;
+// WasmPlayer.js passes it to set_browser_tracker_id and the engine puts it in
+// the realtime session id.  Parsed from the same cookie source as the session
+// cookie, never logged.  `WC_BROWSER_TRACKER_ID` overrides it for a run that
+// has no tracker cookie.
+const char* weblox_http_browser_tracker_id(void) {
+  static char id[32];
+  static int loaded;
+  if (loaded) return id;
+  loaded = 1;
+  const char* e = getenv("WC_BROWSER_TRACKER_ID");
+  if (e && *e) {
+    snprintf(id, sizeof id, "%s", e);
+    return id;
+  }
+  const char* c = cookie_value();
+  const char* p = NULL;
+  for (const char* k = c; (p = strstr(k, "browserid")) != NULL; k = p + 9) {
+    p += 9;
+    if (*p == '=') {
+      ++p;
+      break;
+    }
+    if (*p == '%' && p[1] == '3' && (p[2] == 'D' || p[2] == 'd')) {
+      p += 3;
+      break;
+    }
+    p = NULL;
+  }
+  if (p) {
+    size_t n = 0;
+    while (p[n] >= '0' && p[n] <= '9' && n < sizeof id - 1) {
+      id[n] = p[n];
+      ++n;
+    }
+    id[n] = 0;
+  }
+  return id;
+}
+
 // ------------------------------------------------------------------- URLs ---
 static int char_equal_ci(char a, char b) {
   return tolower((unsigned char)a) == tolower((unsigned char)b);

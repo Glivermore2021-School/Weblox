@@ -166,7 +166,9 @@ static char* inject_join(const char* settings, const char* script,
    * under-allocated by ~1.5 KB per block; with a 7,702 B ticket the 2.9 KB
    * overrun landed on an unmapped page and killed the run at the second
    * APPEND (found 2026-12-02 under gdb). */
-  const size_t add = strlen(s) + strlen(t) + strlen(j) + 2 * strlen(u) + 256;
+  /* Both spellings: the engine's own key strings include `joinScript`,
+   * `joinTicket` and `jobId` lowercase as well as the capitalized names. */
+  const size_t add = 2 * (strlen(s) + strlen(t) + strlen(j) + strlen(u)) + 256;
   const size_t cap = strlen(settings) + 2 * add + 1;
   char* out = (char*)malloc(cap);
   if (!out) {
@@ -186,8 +188,10 @@ static char* inject_join(const char* settings, const char* script,
   int wrote = snprintf(out + w, cap - w,
                        "\"JoinScript\":%s,\"JoinTicket\":%s,\"JobId\":%s,"
                        "\"AuthenticationTicket\":\"\","
-                       "\"JoinScriptUrl\":%s,\"joinScriptUrl\":%s,",
-                       s, t, j, u, u);
+                       "\"JoinScriptUrl\":%s,\"joinScriptUrl\":%s,"
+                       "\"joinScript\":%s,\"joinTicket\":%s,"
+                       "\"jobId\":%s,\"authenticationTicket\":\"\",",
+                       s, t, j, u, u, s, t, j);
   if (wrote < 0 || (size_t)wrote >= cap - w) {
     free(out);
     free(s);
@@ -202,8 +206,10 @@ static char* inject_join(const char* settings, const char* script,
     wrote = snprintf(out + w, cap - w,
                      "\"JoinScript\":%s,\"JoinTicket\":%s,\"JobId\":%s,"
                      "\"AuthenticationTicket\":\"\","
-                     "\"JoinScriptUrl\":%s,\"joinScriptUrl\":%s,",
-                     s, t, j, u, u);
+                     "\"JoinScriptUrl\":%s,\"joinScriptUrl\":%s,"
+                     "\"joinScript\":%s,\"joinTicket\":%s,"
+                     "\"jobId\":%s,\"authenticationTicket\":\"\",",
+                     s, t, j, u, u, s, t, j);
     if (wrote < 0 || (size_t)wrote >= cap - w) {
       free(out);
       free(s);
@@ -225,6 +231,27 @@ static char* inject_join(const char* settings, const char* script,
   return out;
 }
 #endif
+
+/* WasmPlayer.js sets `applicationSettings.BaseUrl = "https://" + host`
+ * before set_preloaded_flags, so the engine sees the same value the page
+ * does.  The live CDN blob carries it too, but only under a different name;
+ * writing it explicitly keeps the host independent of that. */
+static char* add_application_base_url(const char* settings) {
+  if (!settings) return NULL;
+  const char* app = strstr(settings, "\"applicationSettings\"");
+  if (!app) return NULL;
+  const char* brace = strchr(app, '{');
+  if (!brace) return NULL;
+  static const char kv[] = "\"BaseUrl\":\"https://www.roblox.com\",";
+  const size_t n = strlen(settings);
+  const size_t at = (size_t)(brace + 1 - settings);
+  char* out = (char*)malloc(n + sizeof kv);
+  if (!out) return NULL;
+  memcpy(out, settings, at);
+  memcpy(out + at, kv, sizeof kv - 1);
+  memcpy(out + at + sizeof kv - 1, settings + at, n - at + 1);
+  return out;
+}
 
 static int64_t place_id(void) {
   const char* e = getenv("WC_PLACE");
@@ -307,23 +334,27 @@ int weblox_prepare(w2c_WebClient* inst) {
   }
 #endif
 
-  /* The 0.749 loader builds this deep-link launch JSON from the URL
-   * (`Ce`: userId, launchData, gameInstanceId, accessCode, linkCode, placeId)
-   * and passes it through set_launch_params.  The values are strings. */
-  if (getenv("WC_DEEPLINK") && launch_json == NULL && auth_user_id > 0) {
+  /* On a game page WasmPlayer always passes a launch JSON, not only for a
+   * deep link: the URL carries `placeId`, so `Ce` returns
+   * `{userId, launchJson}` with `{"userId":"…","placeId":"…"}` (both
+   * strings), and `pt` calls set_launch_params before
+   * set_authenticated_user_id.  WC_LAUNCH_PARAMS=off skips it for A/B
+   * runs. */
+  const char* launch_off = getenv("WC_LAUNCH_PARAMS");
+  if ((!launch_off || strcmp(launch_off, "off") != 0) &&
+      launch_json == NULL && auth_user_id > 0) {
     char json[256];
     int n = snprintf(json, sizeof json,
                      "{\"userId\":\"%lld\",\"placeId\":\"%lld\"}",
                      (long long)auth_user_id, (long long)place);
     if (n > 0 && (size_t)n < sizeof json) launch_json = dup_text(json);
   }
-  if (launch_json && (!no_bind || !*no_bind)) {
-    if (!weblox_embind_call(inst, "set_launch_params",
-                            weblox_arg_string(launch_json), WEBLOX_ARG_END)) {
-      fprintf(stderr, "[prep] embind call set_launch_params failed\n");
-      ++failures;
-    } else {
-      fprintf(stderr, "[prep] launch params %s\n", launch_json);
+  {
+    char* based = add_application_base_url(settings);
+    if (based) {
+      if (injected) free(injected);
+      injected = based;
+      settings = based;
     }
   }
 
@@ -332,11 +363,6 @@ int weblox_prepare(w2c_WebClient* inst) {
     failures += !call(inst, "set_roblox_base_url",
                       weblox_arg_string("https://www.roblox.com/"));
     failures += !call(inst, "set_channel", weblox_arg_string(""));
-    /* The page passes the RBXTracker cookie value here.  The host has no
-     * cookie, and a synthetic 19-digit id did not fill the 0.749 SignalR URL
-     * (`userhub/?id=`) in the 2026-12-02 run, so keep the empty value rather
-     * than inventing an identity. */
-    failures += !call(inst, "set_browser_tracker_id", weblox_arg_string(""));
     if (!weblox_embind_call(inst, "set_account_locales",
                             weblox_arg_string("en-us"),
                             weblox_arg_string("en-us"), WEBLOX_ARG_END)) {
@@ -346,9 +372,31 @@ int weblox_prepare(w2c_WebClient* inst) {
     // The page passes the settings blob as a guest std::string struct.
     failures += !call(inst, "set_preloaded_flags", weblox_arg_string(settings));
     failures += !call(inst, "set_place_id", weblox_arg_i64(place));
+    if (launch_json) {
+      if (!weblox_embind_call(inst, "set_launch_params",
+                              weblox_arg_string(launch_json),
+                              WEBLOX_ARG_END)) {
+        fprintf(stderr, "[prep] embind call set_launch_params failed\n");
+        ++failures;
+      } else {
+        fprintf(stderr, "[prep] launch params %s\n", launch_json);
+      }
+    }
     if (auth_user_id > 0)
       failures += !call(inst, "set_authenticated_user_id",
                         weblox_arg_i64(auth_user_id));
+    /* The page reads the browserid field of the RBXEventTrackerV2 cookie;
+     * an empty id leaves the realtime session URL at `userhub/?id=`. */
+    {
+      const char* tracker = "";
+#ifdef WEBLOX_USE_HTTP
+      tracker = weblox_http_browser_tracker_id();
+#endif
+      fprintf(stderr, "[prep] browser tracker id %s\n",
+              *tracker ? "present" : "absent");
+      failures += !call(inst, "set_browser_tracker_id",
+                        weblox_arg_string(tracker));
+    }
   } else {
     fprintf(stderr, "[prep] WC_NOBIND: skipping embind configuration\n");
   }

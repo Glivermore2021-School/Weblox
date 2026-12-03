@@ -1,7 +1,8 @@
 name: verify-toolchain
 description: >-
-  Check that the host build tools are present, installing zstd (and ld64.lld on
-  macOS when asked) only when missing.
+  Check that the host build tools are present, installing zstd, the full
+  OpenSSL development package on Windows, and ld64.lld on macOS when asked,
+  only when missing.
 
 inputs:
   install-lld:
@@ -27,6 +28,38 @@ runs:
         if ! command -v zstd >/dev/null 2>&1; then
           echo "zstd not found; installing"
           install_zstd
+        fi
+        # WebTransport uses ngtcp2 + nghttp3 + OpenSSL on every platform.
+        # Hosted Windows images have carried only the "light" OpenSSL runtime
+        # (no headers; actions/runner-images#371, #7283), so CMake cannot
+        # build the QUIC TLS backend from it.  Install the full package when
+        # the dev header is absent; FindOpenSSL reads OPENSSL_ROOT_DIR from
+        # the environment.
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          openssl_root=""
+          for dir in "C:/Program Files/OpenSSL-Win64" "C:/Program Files/OpenSSL"; do
+            if [ -f "$dir/include/openssl/ssl.h" ]; then
+              openssl_root="$dir"
+              break
+            fi
+          done
+          if [ -z "$openssl_root" ]; then
+            choco_openssl=$(grep '^OPENSSL_WINDOWS_CHOCO_VERSION=' deps/pins.env | cut -d= -f2)
+            [ -n "$choco_openssl" ] \
+              || { echo "OPENSSL_WINDOWS_CHOCO_VERSION missing from deps/pins.env" >&2; exit 1; }
+            echo "OpenSSL headers not found; installing full openssl $choco_openssl"
+            choco install openssl --version="$choco_openssl" --no-progress -y
+            for dir in "C:/Program Files/OpenSSL-Win64" "C:/Program Files/OpenSSL"; do
+              if [ -f "$dir/include/openssl/ssl.h" ]; then
+                openssl_root="$dir"
+                break
+              fi
+            done
+          fi
+          [ -n "$openssl_root" ] \
+            || { echo "full OpenSSL still missing; only the light install is present" >&2; exit 1; }
+          echo "OPENSSL_ROOT_DIR=$openssl_root" >> "$GITHUB_ENV"
+          "$openssl_root/bin/openssl" version || true
         fi
         # ld-prime cannot link the static engine on arm64: ~370 MB of __TEXT
         # puts every far caller outside the +/-128 MB BL range and it refuses

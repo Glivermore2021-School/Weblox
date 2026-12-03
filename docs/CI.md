@@ -2,10 +2,25 @@
 
 Four GitHub Actions workflows cover the clean C host. They use only stock
 CMake (3.20+), Python 3, `zstd` and a C11 compiler; the macOS leg also needs
-`ld64.lld`, and `generate-c.yml` needs a C++17 compiler because WABT is C++.
+`ld64.lld`, `generate-c.yml` needs a C++17 compiler because WABT is C++, and
+the Windows leg installs the full OpenSSL development package for the
+WebTransport stack.
 Dawn is not built in CI: `host-smoke.yml` and `build-host.yml` download the
 pinned `native-dawn` prebuilt described under [Dawn prebuilt](#dawn-prebuilt)
 below.
+
+## Pinned runner images
+
+Every job names an image instead of `-latest`: `ubuntu-24.04` (LTS),
+`macos-15` (arm64) and `windows-2022` (Windows Server 2022, VS 2022). The
+labels moved during 2026: `ubuntu-latest` is 26.04 (migration
+2026-10-19...2026-11-19), `macos-latest` is macOS 26 arm64, and
+`windows-latest` is Windows Server 2025 with VS 2026. A pin makes the next
+move a deliberate change with a measured run instead of a silent toolchain
+swap in the middle of an engine build. The last green runs used the floating
+labels, so the first run on the pinned images is their measurement; record
+each leg's duration and compiler versions from that run before updating the
+tables below.
 
 ## `host-smoke.yml`
 
@@ -19,12 +34,19 @@ run.
 A three-leg matrix (`fail-fast: false`, `bash` shell) verifies the toolchain,
 then runs configure, build and `ctest` as separate steps. The check lives in
 `.github/actions/verify-toolchain` and is shared by every leg, so a new tool
-requirement is added once; it installs `zstd` only when absent and requires
-CMake >= 3.20. The macOS leg passes `install-lld: 'true'` because the static
-link needs `ld64.lld`; see [`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for
-why. No distro packages are installed for
-libraries: `cmake/Dependencies.cmake` builds pinned curl and SDL3 source
-tarballs when system packages are unavailable. Each step tees its output into
+requirement is added once; it installs `zstd` and, on Windows, the full
+OpenSSL development package only when absent, and requires CMake >= 3.20.
+Hosted Windows images have shipped OpenSSL as the light install (runtime
+DLLs in `system32`, no headers; `actions/runner-images#371`, `#7283`), so
+the action checks for `include/openssl/ssl.h`; when it is absent it installs
+the full Chocolatey `openssl` package pinned as
+`OPENSSL_WINDOWS_CHOCO_VERSION` in `deps/pins.env` and exports
+`OPENSSL_ROOT_DIR`, which `FindOpenSSL` reads from the environment.
+The macOS leg passes `install-lld: 'true'` because the static link needs
+`ld64.lld`; see [`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for
+why. Apart from that Windows toolchain install, no distro packages are
+installed for libraries: `cmake/Dependencies.cmake` builds pinned curl and
+SDL3 source tarballs when system packages are unavailable. Each step tees its output into
 `ci-logs/`; the logs are uploaded as an artifact on failure. Before configuring,
 the job regenerates `data/meta.json` from `data/WebClient.fsindex.txt` and fails
 if the committed file differs, so a stale asset size fails the change that made
@@ -249,8 +271,14 @@ SDL3. It configures each once into `${build}/assets/<name>-build` with
 `WEBLOX_HAVE_NGTCP2`, `WEBLOX_HAVE_NGHTTP3` and `WEBLOX_HAVE_NGTCP2_TLS` are
 defined only when the corresponding archive is actually linked; a failed
 download, failed nested build or missing TLS provider leaves the original
-no-op logging path and the smoke test intact. No distro packages are needed:
-OpenSSL, when present, supplies QUIC TLS via `libngtcp2_crypto_ossl`.
+no-op logging path and the smoke test intact. OpenSSL is the only TLS
+provider, on all three platforms: with development files present,
+`libngtcp2_crypto_ossl` supplies the QUIC handshake. Hosted Windows images
+have shipped only the light runtime, so `verify-toolchain` installs the full
+package as above. Without OpenSSL the original no-op logging path remains and
+the smoke test still passes; the stack stays optional for consumers but is
+present on every CI leg, so Windows exercises the same code as Linux and
+macOS.
 
 ### Dawn prebuilt
 
@@ -296,3 +324,19 @@ GLES dispatch resolves every imported `gl*` symbol through
 `SDL_GL_GetProcAddress` (or GLAD when built), queries real context attributes,
 and returns invalid GL values rather than fabricated capabilities when an entry
 point is missing.
+
+## Pinned runner images, measured
+
+The matrices run `ubuntu-24.04`, `macos-15` (arm64) and `windows-2022`;
+`generate-c.yml` uses `ubuntu-24.04`. On those images `host-smoke` run
+`47179252908` (2026-12-03) failed on Linux and Windows with the stale O3
+engine hash (`db58dcae…`, the 1ef archive) because the branch still pinned
+the old value: `FetchAsset.cmake` rejected the download before unpacking.
+That is the intended failure mode for a partial bump, not a runner problem.
+The macOS leg was cancelled before starting (no runner), same as the macOS O3
+leg of `build-engine` run `47145531396`.
+
+On Windows the same run printed `ngtcp2 TLS backend unavailable; connect()
+reports an error` while configuring the nested ngtcp2, so the Windows host
+has no WebTransport TLS backend even though `build-engine` succeeded there.
+Treat Windows WebTransport as untested until that configure line changes.

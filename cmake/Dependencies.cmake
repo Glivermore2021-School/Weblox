@@ -377,22 +377,37 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# ngtcp2 (QUIC) - OPTIONAL.  OpenSSL is used as the TLS provider when present;
-# without a provider the core library still builds but the handshake path is
-# disabled (WEBLOX_HAVE_NGTCP2_TLS stays undefined).
+# ngtcp2 (QUIC) - OPTIONAL.  OpenSSL is the one TLS provider on every
+# platform, so the QUIC stack is the same code path on Linux, macOS and
+# Windows.  Without OpenSSL the core library still builds but the handshake
+# path is disabled (WEBLOX_HAVE_NGTCP2_TLS stays undefined).
+#
+# There is no Windows-specific alternative: Schannel is not an ngtcp2 TLS
+# backend.  Hosted Windows images have shipped only the OpenSSL runtime (no
+# headers), so .github/actions/verify-toolchain installs the full package and
+# exports OPENSSL_ROOT_DIR.  FindOpenSSL reads that variable from the
+# environment (Modules/FindOpenSSL.cmake: ENV OPENSSL_ROOT_DIR), so the nested
+# ngtcp2 configure finds the same library.
 # ---------------------------------------------------------------------------
 weblox_optional_source_dir(ngtcp2
   "https://github.com/ngtcp2/ngtcp2/archive/refs/tags/v${PIN_NGTCP2_VERSION}.tar.gz"
   "${PIN_NGTCP2_SHA256}" ngtcp2_source)
 find_package(OpenSSL QUIET)
-if(OPENSSL_FOUND AND NOT WIN32)
+if(OPENSSL_FOUND)
   set(_ngtcp2_tls_args
     "-DENABLE_OPENSSL=ON;-DENABLE_GNUTLS=OFF;-DENABLE_BORINGSSL=OFF;-DENABLE_PICOTLS=OFF;-DENABLE_WOLFSSL=OFF")
 else()
-  # Schannel is not an ngtcp2 TLS backend; Windows falls back to the no-op path
-  # unless the user supplies an OpenSSL build through CMAKE_PREFIX_PATH.
+  # No provider: the core library still builds, but no handshake.  There is no
+  # OS-specific QUIC TLS backend (Schannel/SecureTransport) to fall back to.
   set(_ngtcp2_tls_args
     "-DENABLE_OPENSSL=OFF;-DENABLE_GNUTLS=OFF;-DENABLE_BORINGSSL=OFF;-DENABLE_PICOTLS=OFF;-DENABLE_WOLFSSL=OFF")
+endif()
+# The nested configure is a separate project, so a -DOPENSSL_ROOT_DIR on this
+# configure is not inherited.  Derive it from the library that was found: the
+# env var covers a runner, and the argument covers a user-supplied cache entry.
+if(OPENSSL_INCLUDE_DIR)
+  get_filename_component(_openssl_root "${OPENSSL_INCLUDE_DIR}" DIRECTORY)
+  list(APPEND _ngtcp2_tls_args "-DOPENSSL_ROOT_DIR=${_openssl_root}")
 endif()
 weblox_build_static_lib(ngtcp2 "${ngtcp2_source}"
   "${_ngtcp2_tls_args};-DENABLE_LIB_ONLY=ON;-DENABLE_STATIC_LIB=ON;-DENABLE_SHARED_LIB=OFF;-DENABLE_WERROR=OFF"
@@ -415,7 +430,7 @@ else()
   set(WEBLOX_HAVE_NGTCP2 FALSE)
   message(STATUS "ngtcp2 unavailable; WebTransport QUIC layer remains no-op")
 endif()
-if(WEBLOX_HAVE_NGTCP2 AND WEBLOX_NGTCP2_CRYPTO_ARCHIVE AND OPENSSL_FOUND AND NOT WIN32)
+if(WEBLOX_HAVE_NGTCP2 AND WEBLOX_NGTCP2_CRYPTO_ARCHIVE AND OPENSSL_FOUND)
   set(WEBLOX_HAVE_NGTCP2_TLS TRUE)
   message(STATUS "ngtcp2 TLS backend: ${WEBLOX_NGTCP2_CRYPTO_ARCHIVE}")
 else()

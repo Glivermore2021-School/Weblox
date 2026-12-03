@@ -569,3 +569,35 @@ real deviation fixed; the connect is still the open step.
 5. Why is an injected `joinScriptUrl` not fetched by the 0.749 engine, even
    though the page's `GameLaunch` path is documented to consume it? The engine
    makes no `[http]` request after the host's `gamejoin` POST.
+
+## The engine is handed the page's join inputs and still never joins
+
+Measured 2026-12-03 against `version-aef21dbbee1e453e` (`WC.h` 290,078 B,
+`5f58ea91…`), place 1818, `WC_PREJOIN=1`:
+
+- The host now makes the same calls the page's `WasmPlayer.js` makes, in the
+  same order: `set_place_id`, then
+  `set_launch_params({"userId":"2477467842","placeId":"1818"})` (the page builds
+  that JSON from the account cookie), then `set_authenticated_user_id`, then the
+  browser tracker id read from the `browserid` cookie that
+  `RBXEventTrackerV2` leaves behind.
+- The host injects the page's Join.ashx strings (`JoinScript` 4,633 B,
+  `JobId` a UUID, `JoinTicket` 7,666 B, `JoinScriptUrl` ~1,500 B) into both the
+  settings root and `applicationSettings`, under both key spellings.
+- The run prints `[prep] launch params {"userId":"2477467842","placeId":"1818"}`
+  and still never prints `GameJoinV2` / `NetworkClient`, and still logs
+  `Waiting for an available server`.
+- The engine reads 18 startup host-info keys (`osName`, `browserVersion`,
+  `gpuRenderer`, `screenWidthPx`, `mobile`, …) and never asks for any
+  join-related one.
+- No engine HTTP request appears: the only `[http]` line is the host's own
+  `gamejoin` POST, and the engine never imported `emscripten_start_fetch`
+  (see `docs/IMPORTS.md`).
+
+So the join input is not what is missing. The remaining gap is the *trigger*:
+the engine has not started its join task. `UgcExperienceController: join:
+initialized dm` runs on a worker thread (`start=531`, an empty stack), and the
+300-turn 0.749 O0 run stopped at `submitStartGameTask: scrips are loaded`
+without a join request. The next step is to port whatever page code signals
+that start (the `GameLaunch`/`WasmPlayer.js` boot sequence) rather than to
+patch more settings keys.

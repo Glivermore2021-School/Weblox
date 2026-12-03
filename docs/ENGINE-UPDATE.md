@@ -182,10 +182,16 @@ WASM_VERSION
 WASM_SHA256
 WC_H_SHA256
 GENERATED_C_SHA256
-ENGINE_LINUX_STATIC_SHA256
-ENGINE_MACOS_STATIC_SHA256
-ENGINE_WINDOWS_STATIC_SHA256
+ENGINE_LINUX_STATIC_O0_SHA256 / ENGINE_LINUX_STATIC_O3_SHA256
+ENGINE_MACOS_STATIC_O0_SHA256 / ENGINE_MACOS_STATIC_O3_SHA256
+ENGINE_WINDOWS_STATIC_O0_SHA256 / ENGINE_WINDOWS_STATIC_O3_SHA256
 ```
+
+The two opt levels have separate hashes and separate asset names, so a missing
+O3 archive (macOS on 2026-12-03) leaves its hash empty and CMake stops rather
+than pairing the O3 archive with an O0 hash.  Set the hash only after the asset
+is published; `WASM_VERSION` and `WC_H_SHA256` must both name the same client
+build that the archive was built from.
 
 Never update `WASM_VERSION` without the engine hashes, and never update an
 engine hash without the asset it names. A partial bump fails hash verification

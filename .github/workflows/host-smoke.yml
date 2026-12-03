@@ -42,11 +42,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             install-lld: 'false'
-          - os: windows-latest
+          - os: windows-2022
             install-lld: 'false'
-          - os: macos-latest
+          - os: macos-15
             install-lld: 'true'
     defaults:
       run:

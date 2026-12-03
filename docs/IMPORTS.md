@@ -370,3 +370,27 @@ ctest --test-dir build-static
 The configure line reports `generated 0 import stubs` for the pinned header.
 The smoke test instantiates the engine and prints `SMOKE_OK`; it does not
 exercise every import's runtime behaviour.
+
+## Import coverage (measured 2026-12-03)
+
+`WEBLOX_IMPORT_COVERAGE=1` prints `[imp ] <name>` the first time the engine
+calls an implemented import (a static bitmap in `src/abort_debug.c`). A 300-turn
+run with the prejoin join data and the 0.749 settings blob reached **52**
+imports. It never called:
+
+- `rbx_wasm_rna_connect_js` (the WebTransport start)
+- `js_web_client_start_webtransport_probe`,
+  `js_web_client_take_webtransport_probe_result`
+- `js_web_client_ms_since_navigation`
+- `js_fetch_file`, `emscripten_start_fetch`, `emscripten_fetch` and every
+  other `…_fetch_*`
+- any join-related `read_host_info_*` key
+
+It did call `emscripten_websocket_new` plus its callback setters and
+send/close, the `js_keyboard_layout_*` group, and the UI/audio/GPU imports.
+So the engine's only network attempt is the SignalR websocket, which fails
+with error 22 because the `userhub` URL is built with an empty id.
+
+Re-run with `WEBLOX_IMPORT_COVERAGE=1` after any import change: the list is
+the cheapest way to see which host functions a real client build actually
+needs.

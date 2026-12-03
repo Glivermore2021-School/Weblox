@@ -20,6 +20,11 @@ void weblox_http_drop(u32 fetch);
 // transport, HTTP >= 400, or size-limit failure.
 int weblox_http_get(const char* url, size_t max_bytes, char** out, size_t* out_len);
 
+// The page reads RBXEventTrackerV2 from document.cookie and passes its
+// `browserid` to set_browser_tracker_id.  Same source here: WC_COOKIE or the
+// cookie file, with WC_BROWSER_TRACKER_ID as an override.  Empty when absent.
+const char* weblox_http_browser_tracker_id(void);
+
 // Resolve the cookie's account id from /v1/users/authenticated.  This is the
 // `authenticatedUserId` the page passes to set_authenticated_user_id before
 // the engine runs GameJoinV2.  On success returns 0 and stores a positive id.
