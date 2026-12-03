@@ -249,6 +249,13 @@ and this engine build are all joinable, and the remaining gap is **on the host
 side** — the loader/host inputs or the engine call that starts its own join — not
 the server's answer.
 
+Matching the browser's loader inputs is not enough by itself: with
+`WC_PREJOIN=off WC_LAUNCH_PARAMS=off` on `build-749` (150 turns, place 189707)
+the host passes `set_place_id` with no launch JSON, like the page, and still does
+not join: one `[ws] open`, `join: initialized dm` only at the end, `draws=0`,
+`viewport=0,0,0,0`, and no `gamejoin` request. So the next evidence has to come
+from the working browser's own post-boot traffic, not from the loader inputs.
+
 ### 0.749 aef run (2026-12-03)
 
 Measured against the live **`version-aef21dbbee1e453e`** engine, 0.749 O0
