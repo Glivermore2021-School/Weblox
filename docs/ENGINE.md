@@ -62,8 +62,13 @@ skipped both platform jobs in 16 s with
 held five assets — O0 for linux/macos/windows, `generated-c.tar.zst`,
 `simde-v0.8.2.tar.gz` — and no O3 asset. The working dispatch is
 `gh workflow run build-engine.yml --ref engine/aef21dbb -f opt=O3 -f publish=true -f force=true -f platforms=all`;
-run `47145531396` started on that ref at 2026-12-03T16:01:07Z and was still in
-progress when this note was written. The build lever to take for the O3 run is `opt=O3,
+run `47145531396` started on that ref at 2026-12-03T16:01:07Z. Its macOS leg was
+cancelled before it started: `The job was not acquired by Runner of type hosted
+even after multiple attempts` (runner capacity). Retry it with
+`gh run rerun 47145531396 --failed` after the other legs finish. The build only
+compiles objects and runs `llvm-ar`; cross-building the Mach-O archive on an
+Ubuntu runner is possible in principle, but needs a macOS SDK/sysroot and has
+not been attempted. The build lever to take for the O3 run is `opt=O3,
 wc0_opt=O0`: **2.23x** on linux-x64 (1 h 38 m -> 44 m) and **2.92x** on
 windows-x64 (1 h 27 m -> 30 m), for ~4 us/turn (+5.6%) on the fixed-turn
 harness — see

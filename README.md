@@ -399,8 +399,10 @@ published`. The 0.749 Release then had five assets — O0 for linux/macos/window
 `generated-c.tar.zst`, `simde-v0.8.2.tar.gz` — and no O3 asset. The correct
 command is
 `gh workflow run build-engine.yml --ref engine/aef21dbb -f opt=O3 -f publish=true -f force=true -f platforms=all`;
-run `47145531396` started on that ref at 2026-12-03T16:01:07Z and was still
-compiling when this entry was written.
+run `47145531396` started on that ref at 2026-12-03T16:01:07Z. Its macOS leg
+was cancelled before starting (`The job was not acquired by Runner of type
+hosted even after multiple attempts`, a capacity incident); retry it with
+`gh run rerun 47145531396 --failed` after the Linux and Windows legs finish.
 
 ### 0.749 O0 live run: DM initializes, transport still absent
 
