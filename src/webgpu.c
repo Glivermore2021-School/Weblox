@@ -638,6 +638,19 @@ static void on_device(WGPURequestDeviceStatus status, WGPUDevice device,
   g_device_done = 1;
 }
 
+#if defined(WGPU_REQUEST_ADAPTER_CALLBACK_INFO_2_INIT)
+static void on_adapter2(WGPURequestAdapterStatus status, WGPUAdapter adapter,
+                        const char* message, void* u1, void* u2) {
+  (void)u1; (void)u2;
+  on_adapter(status, adapter, message, NULL);
+}
+static void on_device2(WGPURequestDeviceStatus status, WGPUDevice device,
+                       const char* message, void* u1, void* u2) {
+  (void)u1; (void)u2;
+  on_device(status, device, message, NULL);
+}
+#endif
+
 #if defined(WGPU_STRLEN)
 static void on_adapter_sv(WGPURequestAdapterStatus status, WGPUAdapter adapter,
                           WGPUStringView message, void* u1, void* u2) {
@@ -680,6 +693,12 @@ bool webgpu_init(void) {
   ai.mode = WGPUCallbackMode_AllowSpontaneous;
   ai.callback = on_adapter_sv;
   wgpuInstanceRequestAdapter(g_instance, NULL, ai);
+#elif defined(WGPU_REQUEST_ADAPTER_CALLBACK_INFO_2_INIT)
+  WGPURequestAdapterCallbackInfo2 ai;
+  memset(&ai, 0, sizeof ai);
+  ai.mode = WGPUCallbackMode_AllowSpontaneous;
+  ai.callback = on_adapter2;
+  wgpuInstanceRequestAdapter2(g_instance, NULL, ai);
 #else
   wgpuInstanceRequestAdapter(g_instance, NULL, on_adapter, NULL);
 #endif
@@ -697,6 +716,12 @@ bool webgpu_init(void) {
   di.mode = WGPUCallbackMode_AllowSpontaneous;
   di.callback = on_device_sv;
   wgpuAdapterRequestDevice(g_adapter, &dd, di);
+#elif defined(WGPU_REQUEST_ADAPTER_CALLBACK_INFO_2_INIT)
+  WGPURequestDeviceCallbackInfo2 di;
+  memset(&di, 0, sizeof di);
+  di.mode = WGPUCallbackMode_AllowSpontaneous;
+  di.callback = on_device2;
+  wgpuAdapterRequestDevice2(g_adapter, NULL, di);
 #else
   wgpuAdapterRequestDevice(g_adapter, NULL, on_device, NULL);
 #endif
