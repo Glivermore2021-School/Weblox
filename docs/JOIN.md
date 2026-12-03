@@ -242,6 +242,13 @@ surface has 0 missing entry points, and all 55 `1ef` asm-const keys (plus the
 the started data model to the render job, plus the server connect — not another
 `w2c_env_*` implementation.
 
+The same `aef` engine in a browser now joins: the user loaded
+`tools/keep-play-extension/` on 2026-12-03 and `play.roblox.com` joined the
+experience with no engine change at all. So the account, the place, the endpoint
+and this engine build are all joinable, and the remaining gap is **on the host
+side** — the loader/host inputs or the engine call that starts its own join — not
+the server's answer.
+
 ### 0.749 aef run (2026-12-03)
 
 Measured against the live **`version-aef21dbbee1e453e`** engine, 0.749 O0
@@ -467,8 +474,10 @@ So the bounce away from `play.roblox.com` is **client-side, one `fetch` deep,
 before the client boots**. Blocking the `www.roblox.com` navigation alone would
 not help: the page `return`s after the redirect call. `tools/keep-play-extension/`
 answers that one request with `{"hasAccess":true}` from a MAIN-world
-`document_start` content script. The extension is written from this measurement
-and has **not yet been loaded in a browser**.
+`document_start` content script. The user loaded it on 2026-12-03 and the web
+page **joined the experience**: the access answer is the only gate between the
+browser client and a join. The host's engine join path still never runs, so the
+remaining gap is on the host side, not in the account or the endpoint.
 
 ### An archive and an asset list from different clients do not mix
 

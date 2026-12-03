@@ -165,8 +165,9 @@ Added 2026-12-03. Measured with `curl` and by reading the page's own chunk:
 `window.location.replace("https://www.roblox.com/games/start?<query>&wasmRedirect=1")`
 and returns — the engine is never started. The bounce is client-side and one
 `fetch` deep. `tools/keep-play-extension/` answers that request with
-`{"hasAccess":true}`; it is written from this measurement and **not loaded in a
-browser yet**. See
+`{"hasAccess":true}`; the user loaded it on 2026-12-03 and the web page
+**joined the experience**, so this access answer is the only gate between the
+browser client and a join. See
 [`docs/JOIN.md`](docs/JOIN.md#the-web-play-page-redirects-itself-before-the-client-boots-2026-12-03).
 
 ### One QUIC stack on every platform

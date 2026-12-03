@@ -55,5 +55,6 @@ Also measured: `GET https://play.roblox.com/` is **302 → `https://www.roblox.c
 - `rule 1` hardcodes place `1818` for the bare root only; edit `rules.json` for a
   different default place, then press **Reload** on the extension card.
 - `world: "MAIN"` content scripts need Chrome 111+.
-- Not verified in a browser by an agent: it was written from the measured page
-  and chunk, and has only been syntax-checked.
+- Verified by the user on 2026-12-03: loaded unpacked, the web page **joined the
+  experience** with nothing else changed. No agent has run it — it was written
+  from the measured page and chunk and syntax-checked here.
