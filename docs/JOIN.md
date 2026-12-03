@@ -428,7 +428,10 @@ https://gameinternationalization.roblox.com/… -> 403`) and ends at
 `[LIFECYCLE] joinGameFailed state=12`, the client's "you do not have permission
 to join the experience". No `gamejoin` POST appears in its XHR log in either
 mode: its default `rbx-user-agent: Roblox/Darwin` and `WC_WEB_JOIN_UA=1`
-(`Roblox/Web`, the host's identity) both end at that state. Deno 2.9.8 also logs
+(`Roblox/Web`, the host's identity) both end at that state. Neither run reaches
+WebTransport: `draft02` appears **0** times in both logs, so there is no
+`[draft02] CONNECT`, no `INCOMING STREAM ACCEPTED`, no `Connection accepted`,
+no `Time taken to initialize schema` and no `Assigned peer id`. Deno 2.9.8 also logs
 `[wasm-cors] engine sent non-allowlisted request header: Roblox-Usage-Context`
 and `… rbx-public-caller-application-name`, so Deno's wasm network sandbox drops
 headers the engine sends. The Deno host is therefore not a live oracle for a
