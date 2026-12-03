@@ -101,9 +101,23 @@ jobs:
           set -euo pipefail
           # A leg outside `platforms` exits here, in seconds, and uploads no
           # timings artifact: a skipped leg cannot be mistaken for a
-          # measurement.
+          # measurement.  The short names (`macos`, `linux`, `windows`) are
+          # accepted because the matrix platform carries the architecture
+          # suffix and `platforms=macos` used to skip every macOS leg while
+          # the run still reported success.
+          wanted() {
+            case "$1" in
+              macos|macos-arm64) echo macos-arm64 ;;
+              linux|linux-x64)   echo linux-x64 ;;
+              windows|windows-x64) echo windows-x64 ;;
+              *)                 echo "$1" ;;
+            esac
+          }
+          target=$(wanted "$PLATFORM")
           if [ "$PLATFORMS" != "all" ] \
-             && ! printf '%s\n' "$PLATFORMS" | tr ',' '\n' | grep -qx "$PLATFORM"; then
+             && ! printf '%s\n' "$PLATFORMS" | tr ',' '\n' \
+                | while read -r want; do wanted "$want"; done \
+                | grep -qx "$target"; then
             echo "$PLATFORM is not in platforms=$PLATFORMS; nothing to do"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0

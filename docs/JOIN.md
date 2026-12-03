@@ -601,3 +601,32 @@ initialized dm` runs on a worker thread (`start=531`, an empty stack), and the
 without a join request. The next step is to port whatever page code signals
 that start (the `GameLaunch`/`WasmPlayer.js` boot sequence) rather than to
 patch more settings keys.
+
+## The engine reaches launchUGCGame and then waits
+
+The 0.749 O3 host log (2026-12-03, place 1818, launch params and tracker
+injected) shows the engine's own sequence:
+
+```
+[log ] launchUGCGame
+[FLog::UgcExperienceController] UgcExperienceController: initialize:
+[FLog::UgcExperienceController] UgcExperienceController: join: initialized dm
+[LIFECYCLE] ugcGameLuaWillStart
+[FLog::UgcExperienceController] submitStartGameTask: scrips are loaded
+[asm] loading status source=gui-service msg="Waiting for an available server" err=-1 status=-1
+```
+
+`launchUGCGame` is printed by the engine itself: the string does not appear in
+`WasmPlayer.js` at all. `WebPlayGameLaunch joinScriptUrl is empty` never
+appears either, so that class is not reached. And no
+`GameJoinUtil::joinGamePostStandard` line appears, which would print the join
+URL and body — so the join request is never sent. `Waiting for an available
+server` with `err=-1 status=-1` is the engine reporting a join it never
+started, not a failed request; the same message appears without the prejoin
+injection too.
+
+The next step is inside `launchUGCGame`: find what makes it call
+`GameJoinUtil` (the engine's string table proves it has
+`joinGamePostStandard`, `joinGamePostGameInstance` and
+`joinGamePostReservedServer`) instead of only
+`UgcExperienceController::initialize`.
