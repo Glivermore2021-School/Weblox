@@ -630,3 +630,16 @@ The next step is inside `launchUGCGame`: find what makes it call
 `joinGamePostStandard`, `joinGamePostGameInstance` and
 `joinGamePostReservedServer`) instead of only
 `UgcExperienceController::initialize`.
+
+### Remaining page calls ported (2026-12-03)
+
+`set_account_locales` now runs after `set_preloaded_flags`, matching
+`WasmPlayer.js` (the locale lives in the settings the flags install). The host
+also calls `set_can_store_telemetry(1)` and `set_session_tracking(uuid, "[]")`,
+which the page gates on `FFlagWebSessionTrackingPersistence2` (True in the live
+blob). Measured after the change: `[prep] session tracking <uuid>` and
+`bindings=35 failures=0`, places the calls in the page's order, and leaves the
+join unchanged — no `GameJoinUtil`, no `NetworkClient`, still
+`Waiting for an available server`. A real `browserTrackerId` (32 hex chars, as
+`RBXEventTrackerV2`'s `browserid` would supply) was also tested and changed
+nothing.

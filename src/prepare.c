@@ -262,6 +262,27 @@ static int64_t place_id(void) {
   return (int64_t)v;
 }
 
+// A UUID v4 string, the shape the page's crypto.randomUUID() produces for the
+// session tracking id.  /dev/urandom where available, rand() otherwise.
+static void make_uuid(char out[37]) {
+  unsigned char b[16];
+  size_t got = 0;
+  FILE* f = fopen("/dev/urandom", "rb");
+  if (f) {
+    got = fread(b, 1, sizeof b, f);
+    fclose(f);
+  }
+  if (got != sizeof b) {
+    for (size_t i = 0; i < sizeof b; ++i) b[i] = (unsigned char)(rand() & 0xff);
+  }
+  b[6] = (unsigned char)((b[6] & 0x0f) | 0x40);
+  b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+  snprintf(out, 37,
+           "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+           b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10],
+           b[11], b[12], b[13], b[14], b[15]);
+}
+
 static int call(w2c_WebClient* inst, const char* name, weblox_arg arg) {
   int ok = weblox_embind_call(inst, name, arg, WEBLOX_ARG_END);
   if (!ok) fprintf(stderr, "[prep] embind call %s failed\n", name);
@@ -363,14 +384,16 @@ int weblox_prepare(w2c_WebClient* inst) {
     failures += !call(inst, "set_roblox_base_url",
                       weblox_arg_string("https://www.roblox.com/"));
     failures += !call(inst, "set_channel", weblox_arg_string(""));
+    // The page passes the settings blob as a guest std::string struct, then
+    // calls set_account_locales; the order matters because the locale lives in
+    // the settings that set_preloaded_flags installs.
+    failures += !call(inst, "set_preloaded_flags", weblox_arg_string(settings));
     if (!weblox_embind_call(inst, "set_account_locales",
                             weblox_arg_string("en-us"),
                             weblox_arg_string("en-us"), WEBLOX_ARG_END)) {
       fprintf(stderr, "[prep] embind call set_account_locales failed\n");
       ++failures;
     }
-    // The page passes the settings blob as a guest std::string struct.
-    failures += !call(inst, "set_preloaded_flags", weblox_arg_string(settings));
     failures += !call(inst, "set_place_id", weblox_arg_i64(place));
     if (launch_json) {
       if (!weblox_embind_call(inst, "set_launch_params",
@@ -396,6 +419,22 @@ int weblox_prepare(w2c_WebClient* inst) {
               *tracker ? "present" : "absent");
       failures += !call(inst, "set_browser_tracker_id",
                         weblox_arg_string(tracker));
+    }
+    /* The page enables telemetry when the host allows it and then starts a
+     * session (FFlagWebSessionTrackingPersistence2 is True in the live
+     * settings).  Both calls are conditional in WasmPlayer.js, so a missing
+     * binding must not fail the prepare. */
+    if (weblox_embind_call(inst, "set_can_store_telemetry", weblox_arg_i32(1),
+                           WEBLOX_ARG_END)) {
+      char session[37];
+      make_uuid(session);
+      if (!weblox_embind_call(inst, "set_session_tracking",
+                              weblox_arg_string(session),
+                              weblox_arg_string("[]"), WEBLOX_ARG_END)) {
+        fprintf(stderr, "[prep] embind call set_session_tracking failed\n");
+      } else {
+        fprintf(stderr, "[prep] session tracking %s\n", session);
+      }
     }
   } else {
     fprintf(stderr, "[prep] WC_NOBIND: skipping embind configuration\n");
