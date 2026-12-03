@@ -19,7 +19,9 @@ ctest --test-dir build --output-on-failure
 
 CMake reads `deps/pins.env`, downloads the pinned engine bundle and `WC.h` from
 the Release named by `WASM_VERSION`, verifies SHA-256, and generates the import
-stubs from `WC.h`. A passing smoke test prints `SMOKE_OK`.
+stubs from `WC.h`. It also downloads the pinned `native-dawn` v0.1.6 prebuilt,
+verifies its SHA-256, and links it; `-DWEBLOX_DAWN_PREBUILT=OFF` builds without
+WebGPU. A passing smoke test prints `SMOKE_OK`.
 
 Offline: drop the bundle and header into `.cache/engine/` and point
 `WEBLOX_ASSET_DIR` at it — nothing is fetched twice.
@@ -28,7 +30,10 @@ Offline: drop the bundle and header into `.cache/engine/` and point
 `weblox.pc` and `meta.json`. Configure with the prefix it will be installed to,
 because `weblox.pc` bakes `CMAKE_INSTALL_PREFIX`. The engine is a separate
 package extracted into the same prefix; see
-[`docs/RELEASE.md`](docs/RELEASE.md).
+[`docs/RELEASE.md`](docs/RELEASE.md). A package that links the prebuilt Dawn
+leaves `libwebgpu_dawn` external; `build-host.yml` passes
+`-DWEBLOX_DAWN_PREBUILT=OFF` for the self-contained static package. See
+[`docs/DAWN.md`](docs/DAWN.md).
 
 ## Engine modes
 
@@ -63,7 +68,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `tools/fsindex_to_meta.py` | converts the client index to the list `vfs.c` registers |
 | `tools/wasm_imports.py` | audits the wasm import section against `WC.h` |
 | `data/` | `WebClient.fsindex.txt` and the generated `meta.json` asset list |
-| `.github/workflows/` | `build-engine.yml`, `build-host.yml`, `build-dawn.yml`, `generate-c.yml`, `host-smoke.yml` |
+| `.github/workflows/` | `build-engine.yml`, `build-host.yml`, `generate-c.yml`, `host-smoke.yml` |
 | `cmake/meta.json.in`, `cmake/weblox.pc.in` | the packaged host's engine pairing and full link line |
 | `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
 | `.github/actions/engine-release/` | the Release resolver both engine workflows share |
@@ -74,11 +79,13 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | --- | --- |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | the two blocks, import surface, fibers, threads, memory |
 | [`docs/ENGINE.md`](docs/ENGINE.md) | engine pins, how it is built, symbol limits, update procedure |
+| [`docs/DAWN.md`](docs/DAWN.md) | why Dawn is a pinned prebuilt, the platform archives, and the measured source-build attempts |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | release streams, artifact set, build order |
 | [`docs/CI.md`](docs/CI.md) | all workflows in detail, dependency pinning |
 | [`docs/WEBTRANSPORT-STACK.md`](docs/WEBTRANSPORT-STACK.md) | libwtf/picoquic comparison and why ngtcp2 + nghttp3 stays |
 | [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md) | what is inside the wasm, the JS loader contract, the WebGPU discrepancy |
 | [`docs/JOIN.md`](docs/JOIN.md) | gamejoin request, loader handoff, host pre-join, the black-frame blocker |
+| [`docs/RENDERING.md`](docs/RENDERING.md) | WebGPU-first decision, GL fallback gate, the Deno client as oracle |
 | [`docs/ENGINE-UPDATE.md`](docs/ENGINE-UPDATE.md) | the per-client engine update runbook |
 | [`data/README.md`](data/README.md) | the client asset index and how to regenerate it |
 | [`docs/INEXPERIENCE.md`](docs/INEXPERIENCE.md) | `InExperience.rbxm` contents, bytecode layout, signatures |
@@ -96,6 +103,45 @@ under `docs/`.
 ## Findings
 
 Measured against `version-1ef59424f70d4932` unless stated otherwise.
+
+### A matched 0.749 host boots and renders; the engine never joins
+
+Added 2026-12-02. `build-749`
+(`cmake -S . -B build-749 -DWEBLOX_ENGINE_OPT=O0`) pairs the pinned 0.749 O0
+archive (`914990cc…`) with the `aef` base URL and the `data/meta.json` built
+from the `aef` fsindex, and it boots: the InExperience patch loads and its Lua
+runs, `join: initialized dm` appears, the GL renderer comes up
+(GL ES 3.2, 1,827 shaders loaded, 786 compiled, `SceneManager` resized to
+1366x699), and a 200-turn run exits 0 (`RUN_TURNS=200`). The window is still
+black: the engine makes **no** join request and `rbx_wasm_rna_connect_js` is
+never called, and four `DefaultUnifiedPlasticVS…` material shaders are missing
+from `shaders_glsles3_web.pack` (`draws=3`). `WC_PREJOIN=off` logs the same
+`join: initialized dm` with zero `[http]` requests, so the injected join keys
+are not what starts the join. The pinned 0.749 player is `43,618 B`
+(`9bb9474d…`, not the 38,371 B `1ef` copy the docs described); it calls
+`set_launch_params` only for a deep-link URL, and the loader's own
+`{"userId":"…","placeId":"1818"}` shape is accepted (`WC_DEEPLINK`) and
+still makes no `gamejoin` request. Its `__wasmDevSettings` is the auth object,
+not a join payload. The corrections and the archive/asset mismatch that killed
+the previous build (the `1ef` engine asked for 15,714,082 B of InExperience
+while its CDN serves 15,401,092 B) are in
+[`docs/JOIN.md`](docs/JOIN.md#the-matched-0749-host-2026-12-02).
+
+### A 1,500-turn run draws 8,497 black frames; the loading GUI is DOM
+
+Added 2026-12-03. On the `build-749` host, a 1,500-turn run makes 8,497
+`glDraw*` and 4,391 `glClear*` calls. Every logged draw runs on the thread
+that owns the GL context (`ctx=1`), and the last draw targets the default
+framebuffer (`draw_fbo=0`), so the path is not a missing-context no-op.
+Capturing the default framebuffer at turns 250, 500, 750, 1000 and 1250
+(1366x699) returns `(0,0,0)` for all 954,834 pixels each time: the engine
+renders black. The loading overlay seen on roblox.com is the `loading-overlay`
+DOM built by `WasmPlayer.js`, so the SDL window cannot show it; this was
+suspected before and is now measured. Capture switches:
+`WEBLOX_CAPTURE_PPM=<prefix>` and `WEBLOX_CAPTURE_EVERY=<turns>`. The
+oracle's join path (page XHR with `Roblox/Darwin`, retry on an empty
+`NetStackTokenValue`, `qdmux` fqdn derivation) and the host's matching fqdn
+are in [`docs/JOIN.md`](docs/JOIN.md#the-oracles-join-is-page-xhr-the-host-already-derives-its-fqdn-2026-12-03).
 
 ### One User-Agent policy for every host request
 
@@ -133,10 +179,13 @@ The bytes around it show the shape, not just the fault: a 2-byte prefix at
 `0xf78906`, then three **host** pointers (PIE `0x5555…`) starting at `+6`,
 `+14` and `+22` — `0x55559053cc20`, `0x55558fcfadb0`, `0x55559053cbb8`. That is
 a native 64-bit-pointer object written into a wasm32 slot, not a guest object.
-The trap is caught by `weblox_deferred_service` and the run continues; it is
-**not** the 0.749 start blocker. The code that writes the host object into
-guest memory is still unidentified, no generated C or `WC-impl.h` was changed,
-and the alignment check itself is WABT's.
+In that run the trap was caught by `weblox_deferred_service` and the run
+continued; on 2026-12-03 the same path trapped in the turn root and a
+1,500-turn run made no further engine turn (11 draws), so whether it is fatal
+varies between runs. It is **not** what keeps the frame black (see
+[below](#the-turn-root-dies-on-an-unaligned-atomic-2026-12-03)). The code that
+writes the host object into guest memory is still unidentified, no generated C
+or `WC-impl.h` was changed, and the alignment check itself is WABT's.
 
 ### `joinTicket` is an object, and the host was dropping it
 
@@ -168,7 +217,11 @@ returned **HTTP 200, 1,440,303 B** on 2026-12-02 (v1 is 404). Its 24,931
 have; the real values are `FIntWasmMemoryPages=32767` and
 `FFlagWasmPreferWebGPU=True`. The test blob `/tmp/wc-settings-749.json` is that
 response with the page's two overrides (`32768`, `False`) applied. It did not
-change the transport result: still no connect.
+change the transport result: still no connect. A 2026-12-03 run with the saved
+`/tmp/wc-settings-webgpu.json` (`FFlagWasmPreferWebGPU=True`,
+`FIntWasmMemoryPages=32768`) also did not change it: one `[http]` line (the
+auth `GET`), 48 `[fetch]` lines, no `[wt] connect`, and `Waiting for an
+available server`; exit 0.
 
 ### nghttp3 is RFC 9114, not a WebTransport draft
 
@@ -207,14 +260,27 @@ into a guest allocation and `BufferUnmap` frees it, mirroring the loader's
 Measured on Linux x64 with the `native-dawn` v0.1.6 prebuilt (Dawn commit
 `1e975e28f98a0285e44150a7f64b3bb89f27c719`, Vulkan + X11): `webgpu_init()` and
 `webgpu_create_surface()` both succeed, the process exits 0, and the earlier
-wgpu-native GLES panic is gone. The engine still logs
-`Mode 4 failed: WebGPU browser device was not initialized`; in that run the
+wgpu-native GLES panic is gone, and the SDL3 window is 1280x720. The engine
+reaches `launchUGCGame` and `initialize` returns 0, but it still draws nothing:
+`[gl] draws=0 clears=0 last_fbo=0 draw_fbo=0` and `first_frame_ms=0`. The
 `emscripten_webgpu_get_device` import was never called, so the pipelines were
 not exercised by the engine. `webgpu_device_handle()` now returns the host's
 device-table handle when the engine does reach that import. The renderer
-preference therefore stays `False` until a live WebGPU frame is measured. The
-Dawn library itself is built by `.github/workflows/build-dawn.yml`, which has
-not been run yet. See [`docs/IMPORTS.md`](docs/IMPORTS.md).
+preference therefore stays `False` until a live WebGPU frame is measured.
+Dawn itself is now a pinned prebuilt; see the finding below.
+
+### Dawn is a pinned prebuilt, not a CI build
+
+`native-dawn` v0.1.6 is the prebuilt for Dawn commit `1e975e28…`. It was
+published before the six source-build attempts, and it is what `webgpu_init()`
+and `webgpu_create_surface()` were verified against on Linux x64. CMake now
+downloads the platform archive, verifies its SHA-256, checks the archive's
+`build.json` against `DAWN_VERSION`, and links it. The from-source
+`build-dawn.yml` was deleted. Those six attempts took 13m43s–25m14s each
+(**2h05m34s** of measured job time), and the only linkable artifact they
+produced was built from the older `2dc7e645…` pin, whose ABI crashed against
+the new headers. The prebuilt removes the Chromium checkout and the 1,403-target
+build from every host run. See [`docs/DAWN.md`](docs/DAWN.md).
 
 ### The 0.749 engine now has all three O0 static archives
 
@@ -271,13 +337,70 @@ mapping are translated too (see the WebGPU finding above). A configure without
 a Dawn library still prints `Dawn backend unavailable; WebGPU imports remain
 no-op stubs`, so that build links the GPU group but cannot exercise it.
 `prepare.c` still pins `FFlagWasmPreferWebGPU=False` because the live engine
-has not yet reached a WebGPU frame, and the GL path is the one that renders.
-See [`docs/IMPORTS.md`](docs/IMPORTS.md).
+has not yet reached a WebGPU frame; the GL path runs but also reports
+`draws=0`. See [`docs/IMPORTS.md`](docs/IMPORTS.md).
 
 A 30 s 0.749 run after the change still boots normally: `join: initialized dm`,
 `No DM yet` and `Bind workspace now` once each, `RUN_TURNS=112`, 44 draws / 42
 clears, `draw_fbo=0`, and no new `[err ]` or trap. The remaining blocker is
 still that `rbx_wasm_rna_connect_js` is never called.
+
+### The 0.749 import implementations are one JS object
+
+Added 2026-12-03. The 0.749 `WebClient.js`
+(`https://setup.rbxcdn.com/webclient/version-aef21dbbee1e453e-RobloxWebClient/WebClient.js`)
+is **HTTP 200, 171,077 B**, SHA-256 `c09b2ddb…` — the same file the live-beta
+row recorded on 2026-12-02. `WasmPlayer.js` loads it with a `<script>` tag and
+passes one object as both namespaces: `var e={env:We,
+wasi_snapshot_preview1:We}`. Measured: `We` has **350 entries**, the 0.749
+`WC.h` declares **343** `w2c_env_*` functions and **all 343 are keys** (0
+header-only); the 7 extra are the 6 WASI names plus `emscripten_has_asyncify`,
+which is JS glue. Every value is the name of a function in the same file, so
+"the JS implementation of import X" is a mechanical lookup. The `1ef` file
+measures the same way: 343 entries, 336/336 header names, the same 7 extras.
+The file decomposes exactly: **342 `env` functions + 6 WASI functions +
+`memory` + `emscripten_has_asyncify`**. The 343rd declared `w2c_env_*` function
+is the `w2c_env_memory` accessor, not a function import; `w2c_env_instance` is a
+struct field. **106** of the 350 values are `var alias = realFunction` chains,
+so a lookup that only searches `function <name>(` misses them. On the C side,
+**327** imports have a hand-written body, **21** callback setters come from
+three macros (`WIN_REGISTER`, `WIN_REGISTER_GAMEPAD`, `WS_SETTER`), `memory` is
+the accessor, and `emscripten_has_asyncify` is JS glue: 0 stubs. The audit still
+only proves symbol coverage, not behaviour; see
+[`docs/IMPORTS.md`](docs/IMPORTS.md#the-0749-import-implementations-live-in-webclientjs).
+
+### `is_mouse_sourced_event` always returned 0
+
+Added 2026-12-03. `WebClient.js` starts `lastPointerType = "mouse"` and its
+`is_mouse_sourced_event` returns true for mouse input; the C import returned `0`
+for every call, and `install_pointer_source_tracking` was an empty body. On a
+desktop the engine therefore saw no mouse-sourced events. `src/window_sdl.c` now
+records mouse, finger and pen events, `src/host_info.c` keeps the JS state
+(`lastPointerType`, `penContactActive`, `penFiresTouchEvents`), and
+`is_touch_screen_device` now uses `SDL_GetTouchDevices` instead of `0`. The host
+build passes. A 200-turn smoke with the WebGPU settings reached `join:
+initialized dm` but drew 0 (that settings file selects the WebGPU path); a
+1500-turn run with the 0.749 settings exited 0 with `draws=6298 clears=3081` at
+viewport `0,0,1366,699`. Rendering is exercised; no live mouse/pen measurement
+exists yet. See
+[`docs/IMPORTS.md`](docs/IMPORTS.md#pointer-source-tracking-one-real-divergence).
+
+### O3 must be dispatched on `engine/aef21dbb`, not `host-c`
+
+Added 2026-12-03. The live client is `0.749.0.7491426` /
+`version-aef21dbbee1e453e` (the version endpoint returned this on 2026-12-03),
+and that is what the local `engine/aef21dbb` branch pins and what `build-749`
+links (`WC.h` 290,078 B / `5f58ea91…`). `host-c` still pins the older
+`version-1ef59424f70d4932`, so a `workflow_dispatch` without `--ref` checks out
+that branch and targets the **1ef** Release: run `47144121872`
+(2026-12-03T15:54:05Z) logged `TAG: version-1ef59424f70d4932` and skipped both
+platform jobs in 16 s with `engine-linux-x64-static-o3.tar.zst is already
+published`. The 0.749 Release then had five assets — O0 for linux/macos/windows,
+`generated-c.tar.zst`, `simde-v0.8.2.tar.gz` — and no O3 asset. The correct
+command is
+`gh workflow run build-engine.yml --ref engine/aef21dbb -f opt=O3 -f publish=true -f force=true -f platforms=all`;
+run `47145531396` started on that ref at 2026-12-03T16:01:07Z and was still
+compiling when this entry was written.
 
 ### 0.749 O0 live run: DM initializes, transport still absent
 
@@ -840,12 +963,30 @@ wasm starts. It reads `?renderer=webgpu|webgl` (behind the
 the parameter it uses its own `ut()` default; for this pin the host's default
 settings took the GL path.
 
-Measured on this box: `"True"` fails with `Mode 4 failed: "WebGPU browser
-device was not initialized"`; `"False"` reaches the GL path. `prepare.c` now
-pins `"False"`, which is the loader's `?renderer=webgl` value. The handle table
-and a Dawn library are now both in place (see the WebGPU finding above), but
-the engine's pre-initialized-device path has not run, so the preference is not
-flipped yet.
+Measured on this box with the prebuilt: `"True"` reaches `launchUGCGame`,
+`initialize` returns 0, and `first_frame_ms=3`, but still `draws=0`; `"False"`
+reaches the GL path. The prebuilt removed the old `Mode 4 failed` result, but
+neither setting has produced a live frame. `prepare.c` keeps `"False"` until a
+WebGPU draw is measured.
+
+### WebGPU is the primary renderer; GL is a fallback, added later
+
+Decided 2026-12-02. The live 0.749 settings blob carries
+`FFlagWasmPreferWebGPU=True`, so WebGPU is the path the client actually uses;
+the GL branch here is a host-side choice. The measured GL path executes real
+calls and still shows nothing: 787 `glDraw*` / 487 `glClear*` in 20 s,
+`draw_fbo=0`, viewport `0,0,1280,699`, and a black window. GL is also
+thread-bound — `window_sdl.c:605-610` makes the context current once on the
+main thread, while the engine renders on minicoro fibres, and a GL query from a
+fibre already crashed Mesa's stack probe — so a correct fallback needs all 103
+imports marshalled onto the owning thread, which WebGPU/Dawn does internally.
+
+So WebGPU gets the first visible frame, and the fallback is gated on two
+measurements: a 600-turn visible WebGPU frame, and a target platform with no
+usable WebGPU adapter. Until both exist, a GL fallback is unverifiable work.
+The Deno client (`build/deno-old`) stays an out-of-tree oracle: it shows
+WebGPU joining, and its `page/gl.ts` is shape-only, so it is no evidence for
+GL. See [`docs/RENDERING.md`](docs/RENDERING.md).
 
 ### GL `glGen*` wrote through guest addresses
 
@@ -875,6 +1016,9 @@ GL.
 ### The window is black until a game joins
 
 The loading screen is `WasmPlayer.js` (HTML/CSS); the host does not render it.
+Measured 2026-12-03: five framebuffer captures from a 1,500-turn run are 100%
+black even though 8,497 draws reach `FBO 0` on the context thread, so the black
+is the engine's output, not a missing swap or a wrong GL thread.
 After `launchUGCGame` the engine logs
 `[asm] loading status … "Waiting for an available server"` and
 `RenderJob::stepDataModelJob: No DM yet` until a join succeeds. With no cookie
@@ -883,6 +1027,45 @@ run.
 
 `WC_COOKIE` or `WC_COOKIE_FILE` supplies `.ROBLOSECURITY`; `WC_PLACE` selects
 the place (default `189707`). The cookie file stays outside the repo.
+
+### The turn root dies on an unaligned atomic (2026-12-03)
+
+Place 1818 is **Crossroads** (universe 13058, creator Roblox, measured from
+`games.roblox.com/v1/games?universeIds=13058`), so the black frame is not an
+empty place. Measured 2026-12-03 on the `aef` 0.749 O0 host: the engine's turn
+root logged `[def] main_loop_iteration trapped: Unaligned atomic memory access`
+at ~19.5 s (turn ~300, just after `submitStartGameTask: scrips are loaded`),
+and the 1,500-turn run ended with `draws=11 clears=27` — the engine made no
+further turn. gdb pinned two sites, `i32_atomic_rmw_add_shared_unchecked`
+(a spinlock try-lock) and `i64_atomic_load_shared_unchecked` (a tagged-pointer
+read), both under `w2c_WebClient_f146298`, at guest addresses whose low bits
+were 2. wasm2c traps a naturally-unaligned atomic there and V8 (Node 20) rejects
+the same accesses, so the access is real. The host now makes only that trap
+non-fatal in `deps/wabt/wasm-rt-impl.c`; after the change there is no `[trap]`
+line and `draws=207 clears=144`, but the frame at turn 400 is still **100%
+black** (1366x699, 954,834 px), so the trap was not what kept the frame black.
+Recipe and the address table:
+[`docs/JOIN.md`](docs/JOIN.md#the-turn-root-dies-on-an-unaligned-atomic-2026-12-03),
+which also records that a changed `libwc_runtime.a` alone does **not** relink
+`build-749/weblox`.
+
+### The futex import reported "timed out" instead of waiting (2026-12-03)
+
+`w2c_env_0x5F_asyncjs_0x5FrbxFutexWaitMainJspi` is the engine's
+`Atomics.waitAsync` bridge, and the pinned `WebClient.js` (`na.sig="iiid"`)
+maps "ok" to 0, "not-equal" to 1 and "timed-out" to 2, with
+`timeout === 1/0` becoming `undefined`. The host returned **2** for an
+infinite wait on the main thread reached from a host-stack callback, and the
+engine retries that: a 400-turn run logged `[futex] wait addr=15955912
+want=2147483658 timeout=infms main=1` **11 times in a row** with no engine
+turn and no mailbox drain between them. `src/atomics.c` now blocks in
+`wait_for_value(…, service_callbacks=1)` there, pumping SDL events and the
+deferred queue (which calls `_emscripten_check_mailbox`) while the wait is
+outstanding. After the change: 74 `[futex]` and 80 `[wait ]` lines per
+400-turn run, `[DFLog::RbxTransportWasmRna] Initialized WasmRna`, 244 draws /
+165 clears, exit 0 — and still **no** `rbx_wasm_rna_connect_js`, no
+`NetworkClient`, no `[wt] connect`, frame black. Details:
+[`docs/JOIN.md`](docs/JOIN.md#the-main-thread-futex-import-reported-timed-out-instead-of-waiting-2026-12-03).
 
 ### Version resolution
 
@@ -966,7 +1149,16 @@ there (403).
 `emscripten_asm_const_*` indexes. Measured for `1ef`: **55** keys,
 **9,098,847–9,120,436**. The host's `f807` table had **52** keys
 (`8666895`–`8687386`), and **none of the 52 exists in `1ef`**, so every
-asm-const call returned 0 until `src/asm_const.c` was re-keyed. Re-extract the
+asm-const call returned 0 until `src/asm_const.c` was re-keyed.
+
+The **live engine is `aef21dbbee1e453e`**, not `1ef`, and its table is
+**59** keys, **9,165,958–9,187,167** (extracted 2026-12-03 from the working
+Deno mirror's `WebClient.js`, 171,077 B). The 1ef table does not fire on it:
+`performance.now()` is **9,166,919** (the 1ef performance key is 9,099,687),
+and the engine loading-status hook is **9,166,367**. The host returned 0 for
+both until the aef table was added; it then starts the game Lua and logs
+`[asm] loading status source=gui-service msg="Waiting for an available
+server"`, but still no `NetworkClient:Create`. Re-extract the
 table on every client update; the recipe is in
 [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md#the-asm-const-keys-are-the-gr-closure-table).
 
@@ -1056,9 +1248,9 @@ still reports `No DM yet`. No `[wt]` connect occurs. Draws were 315–14,294 acr
 (14,294 draws / 7,302 clears / 3,274 turns in the best manual run), with
 `draw_fbo=0`, so the GL path is live but the data model is not attached. The
 31 embind bindings load with 0 failures and the pinned header generates 0
-stubs, so this is not an import gap. All **55** `1ef` asm-const keys also have
-a host case; the page-only ones are webview-tab and WebGPU-device closures, not
-a window path. The wasm itself contains `updateWindowHandle(%p) unimplemented`,
+stubs, so this is not an import gap. All **55** `1ef` and **59** `aef`
+asm-const keys also have a host case; the page-only ones are webview-tab and
+WebGPU-device closures, not a window path. The wasm itself contains `updateWindowHandle(%p) unimplemented`,
 so a null window handle is not unique to this host. Details:
 [`docs/JOIN.md`](docs/JOIN.md).
 

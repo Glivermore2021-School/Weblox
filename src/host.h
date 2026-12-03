@@ -13,4 +13,19 @@ extern w2c_WebClient* weblox_instance;
 void* weblox_mem_base(void);
 uint64_t weblox_mem_size(void);
 
+// WebClient.js starts with lastPointerType = "mouse" and updates it on every
+// pointer event; is_mouse_sourced_event() reads that state.  The SDL event pump
+// reports the same three sources, so the C host keeps the state here.
+enum {
+  WEBLOX_POINTER_MOUSE = 0,
+  WEBLOX_POINTER_TOUCH = 1,
+  WEBLOX_POINTER_PEN = 2
+};
+
+void weblox_pointer_source_reset(void);
+void weblox_pointer_source_mouse(void);
+void weblox_pointer_source_touch(void);
+// contact: 1 for down, 0 for up/cancel, -1 for motion/axis/buttons.
+void weblox_pointer_source_pen(int contact);
+
 #endif

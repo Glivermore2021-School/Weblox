@@ -32,6 +32,9 @@ static SDL_GLContext g_gl_context;
 #endif
 static int g_width = 1280, g_height = 720;
 static int g_ready, g_should_close;
+// Thread that had the GL context made current.  Recorded through SDL so gl.c
+// can tell an engine draw on the context thread from one that is a no-op.
+static unsigned long g_gl_thread;
 
 /* ------------------------------------------------------------------------- */
 /* Registered engine callbacks                                               */
@@ -377,6 +380,7 @@ static void pump_sdl_events(void) {
       }
       case SDL_EVENT_MOUSE_BUTTON_DOWN:
       case SDL_EVENT_MOUSE_BUTTON_UP: {
+        weblox_pointer_source_mouse();
         u32 at = scratch(sizeof(EmsMouse));
         if (!at) break;
         memset(guest_ptr(at, sizeof(EmsMouse)), 0, sizeof(EmsMouse));
@@ -389,6 +393,7 @@ static void pump_sdl_events(void) {
         break;
       }
       case SDL_EVENT_MOUSE_MOTION: {
+        weblox_pointer_source_mouse();
         u32 at = scratch(sizeof(EmsMouse));
         if (!at) break;
         memset(guest_ptr(at, sizeof(EmsMouse)), 0, sizeof(EmsMouse));
@@ -399,6 +404,7 @@ static void pump_sdl_events(void) {
         break;
       }
       case SDL_EVENT_MOUSE_WHEEL: {
+        weblox_pointer_source_mouse();
         u32 at = scratch(sizeof(EmsWheel));
         if (!at) break;
         memset(guest_ptr(at, sizeof(EmsWheel)), 0, sizeof(EmsWheel));
@@ -414,6 +420,7 @@ static void pump_sdl_events(void) {
       case SDL_EVENT_FINGER_DOWN:
       case SDL_EVENT_FINGER_UP:
       case SDL_EVENT_FINGER_MOTION: {
+        weblox_pointer_source_touch();
         int type = event.type == SDL_EVENT_FINGER_DOWN ? 22 :
                    event.type == SDL_EVENT_FINGER_UP ? 23 : 24;
         u32 kind = event.type == SDL_EVENT_FINGER_DOWN ? CB_TOUCHSTART :
@@ -425,6 +432,19 @@ static void pump_sdl_events(void) {
         dispatch(kind, type, at);
         break;
       }
+      case SDL_EVENT_PEN_DOWN:
+        weblox_pointer_source_pen(1);
+        break;
+      case SDL_EVENT_PEN_UP:
+      case SDL_EVENT_PEN_PROXIMITY_OUT:
+        weblox_pointer_source_pen(0);
+        break;
+      case SDL_EVENT_PEN_MOTION:
+      case SDL_EVENT_PEN_AXIS:
+      case SDL_EVENT_PEN_BUTTON_DOWN:
+      case SDL_EVENT_PEN_BUTTON_UP:
+        weblox_pointer_source_pen(-1);
+        break;
       case SDL_EVENT_WINDOW_MINIMIZED:
       case SDL_EVENT_WINDOW_HIDDEN:
       case SDL_EVENT_WINDOW_RESTORED:
@@ -607,6 +627,7 @@ bool weblox_window_init(int width, int height) {
     fprintf(stderr, "[window] GLES context failed: %s\n", SDL_GetError());
     return false;
   }
+  g_gl_thread = (unsigned long)SDL_GetCurrentThreadID();
   SDL_GL_SetSwapInterval(1);
   if (!gl_init(weblox_window_gl_loader())) {
     fprintf(stderr, "[window] GL loader failed\n");
@@ -696,6 +717,24 @@ void weblox_window_shutdown(void) {
 #endif
   memset(g_callbacks, 0, sizeof g_callbacks);
   g_ready = 0;
+}
+
+bool weblox_window_gl_current(void) {
+#if defined(WEBLOX_HAVE_SDL3)
+  return SDL_GL_GetCurrentContext() != NULL;
+#else
+  return false;
+#endif
+}
+
+unsigned long weblox_window_gl_thread(void) { return g_gl_thread; }
+
+unsigned long weblox_window_current_thread(void) {
+#if defined(WEBLOX_HAVE_SDL3)
+  return (unsigned long)SDL_GetCurrentThreadID();
+#else
+  return 0;
+#endif
 }
 
 weblox_gl_proc_fn weblox_window_gl_loader(void) {

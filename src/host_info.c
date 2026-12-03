@@ -157,13 +157,58 @@ u32 w2c_env_is_touch_mobile(struct w2c_env* env) {
 u32 w2c_env_is_touch_screen_device(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_is_touch_screen_device", (u64)(uintptr_t)env);
   (void)env;
+  // navigator.maxTouchPoints > 0: SDL's equivalent is a registered touch
+  // device.  A desktop with no touch screen reports 0, matching Chrome.
+#if defined(WEBLOX_HAVE_SDL3)
+  int count = 0;
+  SDL_TouchID* ids = SDL_GetTouchDevices(&count);
+  if (ids) SDL_free(ids);
+  return count > 0 ? 1u : 0u;
+#else
   return 0;
+#endif
+}
+
+// WebClient.js install_pointer_source_tracking() starts at "mouse" and lets
+// pointer events move lastPointerType; is_mouse_sourced_event() then answers
+// false only for touch, and for pen according to penContactActive /
+// penFiresTouchEvents.  SDL reports mouse, finger and pen events, so the same
+// state is maintained from window_sdl.c instead of DOM listeners.
+static int g_pointer_type = WEBLOX_POINTER_MOUSE;
+static int g_pen_fires_touch = -1;  // JS null
+static int g_pen_contact;           // JS penContactActive
+
+void weblox_pointer_source_reset(void) {
+  g_pointer_type = WEBLOX_POINTER_MOUSE;
+  g_pen_fires_touch = -1;
+  g_pen_contact = 0;
+}
+
+void weblox_pointer_source_mouse(void) {
+  g_pointer_type = WEBLOX_POINTER_MOUSE;
+}
+
+void weblox_pointer_source_touch(void) {
+  // The JS touchstart listener only records that a pen fired touch events;
+  // the pointer event that precedes it sets lastPointerType = "touch".
+  if (g_pointer_type == WEBLOX_POINTER_PEN) g_pen_fires_touch = 1;
+  g_pointer_type = WEBLOX_POINTER_TOUCH;
+}
+
+void weblox_pointer_source_pen(int contact) {
+  g_pointer_type = WEBLOX_POINTER_PEN;
+  if (contact >= 0) g_pen_contact = contact != 0;
 }
 
 u32 w2c_env_is_mouse_sourced_event(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_is_mouse_sourced_event", (u64)(uintptr_t)env);
   (void)env;
-  return 0;
+  if (g_pointer_type == WEBLOX_POINTER_TOUCH) return 0;
+  if (g_pointer_type != WEBLOX_POINTER_PEN) return 1;
+  // A pen that is in contact but has not produced a touchstart yet is not a
+  // mouse event; a touchstart after pen contact makes it one.
+  if (g_pen_fires_touch < 0 && g_pen_contact) g_pen_fires_touch = 0;
+  return g_pen_fires_touch == 0 ? 1u : 0u;
 }
 
 u32 w2c_env_js_web_client_page_visible(struct w2c_env* env) {
@@ -197,6 +242,9 @@ void w2c_env_js_request_keyboard_layout(struct w2c_env* env) {
 void w2c_env_install_pointer_source_tracking(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_install_pointer_source_tracking", (u64)(uintptr_t)env);
   (void)env;
+  // The listeners live in the SDL event pump; installing the state is the
+  // equivalent first step, and it re-runs on every loader install.
+  weblox_pointer_source_reset();
 }
 
 void w2c_env_preallocate_emscripten_key_event_buffer(struct w2c_env* env,

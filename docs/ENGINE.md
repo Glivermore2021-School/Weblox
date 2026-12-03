@@ -39,8 +39,10 @@ Verified for the current pin:
 `89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2`, and
 `WebClient.js` at **171,077 B**, SHA-256
 `c09b2ddb0466f5945c9ef6fac72637443b79a0629c43d53ceb12d334166c3462`. The C is
-regenerated and pinned: `WC.h` 290,078 B / `5f58ea91…`, 349 imports (7 new),
-32 TUs / 2,409,937,745 B, and `generated-c.tar.zst` `683533f2…`. All three
+regenerated and pinned: `WC.h` 290,078 B / `5f58ea91…`, **348 imports** (342
+`env` functions + 6 WASI; the `We` object also carries `memory` and
+`emscripten_has_asyncify`, which are not function imports), 32 TUs /
+2,409,937,745 B, and `generated-c.tar.zst` `683533f2…`. All three
 platforms have published O0 static archives (run `46934440397`), each carrying
 the same `WC.h`; they are pinned in `deps/pins.env`. The import audit leaves
 **0 stubs**; the five imports new in 0.749 (`rbx_opfs_category_list`,
@@ -49,7 +51,19 @@ the same `WC.h`; they are pinned in `deps/pins.env`. The import audit leaves
 `emscripten_set_visibilitychange_callback_on_thread`) are implemented. The two
 WebTransport probe imports are implemented. The 0.749 O3 archives do
 not exist yet, so `prebuilt` O3 still selects the 1ef set and must not be paired
-with this header. The build lever to take for the O3 run is `opt=O3,
+with this header.
+
+**Dispatch 0.749 builds with `--ref engine/aef21dbb`.** `host-c` still pins
+`version-1ef59424f70d4932`, so a `workflow_dispatch` without `--ref` checks out
+`host-c` and resolves the **1ef** Release. Measured 2026-12-03: run
+`47144121872` did exactly that, logged `TAG: version-1ef59424f70d4932`, and
+skipped both platform jobs in 16 s with
+`engine-linux-x64-static-o3.tar.zst is already published`. The 0.749 Release
+held five assets — O0 for linux/macos/windows, `generated-c.tar.zst`,
+`simde-v0.8.2.tar.gz` — and no O3 asset. The working dispatch is
+`gh workflow run build-engine.yml --ref engine/aef21dbb -f opt=O3 -f publish=true -f force=true -f platforms=all`;
+run `47145531396` started on that ref at 2026-12-03T16:01:07Z and was still in
+progress when this note was written. The build lever to take for the O3 run is `opt=O3,
 wc0_opt=O0`: **2.23x** on linux-x64 (1 h 38 m -> 44 m) and **2.92x** on
 windows-x64 (1 h 27 m -> 30 m), for ~4 us/turn (+5.6%) on the fixed-turn
 harness — see
