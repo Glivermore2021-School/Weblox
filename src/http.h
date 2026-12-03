@@ -25,6 +25,11 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out, size_t* out_l
 // cookie file, with WC_BROWSER_TRACKER_ID as an override.  Empty when absent.
 const char* weblox_http_browser_tracker_id(void);
 
+// The session cookie, `.ROBLOSECURITY=...` or the bare value.  The browser
+// attaches the jar to every same-site request, including a WebSocket upgrade;
+// the host needs the same one source for both.
+const char* weblox_http_cookie(void);
+
 // Resolve the cookie's account id from /v1/users/authenticated.  This is the
 // `authenticatedUserId` the page passes to set_authenticated_user_id before
 // the engine runs GameJoinV2.  On success returns 0 and stores a positive id.

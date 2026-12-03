@@ -305,6 +305,11 @@ static const char* cookie_value(void) {
 // the realtime session id.  Parsed from the same cookie source as the session
 // cookie, never logged.  `WC_BROWSER_TRACKER_ID` overrides it for a run that
 // has no tracker cookie.
+const char* weblox_http_cookie(void) {
+  const char* value = cookie_value();
+  return value ? value : "";
+}
+
 const char* weblox_http_browser_tracker_id(void) {
   static char id[32];
   static int loaded;

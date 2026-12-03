@@ -328,7 +328,9 @@ further than the 1ef runs above:
   `ngtcp2/nghttp3 RNA layer ready (ALPN h3)`.
 - The engine opens `wss://realtime-signalr.roblox.com/userhub/?id=` with an
   empty id, three times in 60 s. The host WebSocket layer logs `[ws] error 22`
-  (curl HTTP error) and the engine logs `SignalRCoreError ... Handshake timed
+  (curl HTTP error; the upgrade lacked the cookie, fixed 2026-12-03 — see
+  [below](#the-signalr-upgrade-needs-the-cookie-and-the-engine-still-sends-nothing-2026-12-03))
+  and the engine logs `SignalRCoreError ... Handshake timed
   out`. No `negotiate` request is made. The same empty-id attempt happens with
   and without `set_launch_params`; passing the join payload to
   `set_launch_params` is wrong and was removed.
@@ -396,6 +398,49 @@ POST (the host's pre-join only injects the reply into settings), and
 `rbx_wasm_rna_connect_js` is never called. `WasmLoader.js` is only engine
 resolution (channel/version, `WasmPlayer.js` injection); it has no join code.
 Porting the page's GameLaunch join into the host is the next step.
+
+### The SignalR upgrade needs the cookie, and the engine still sends nothing (2026-12-03)
+
+`src/websocket.c` used to open `wss://realtime-signalr.roblox.com/userhub/?id=`
+without the page's credentials, so every attempt logged `[ws] error 22` (curl
+`CURLE_HTTP_RETURNED_ERROR`, an HTTP error status in reply to the upgrade). A
+browser supplies the cookie jar and an `Origin` on the upgrade; the host now
+adds `Cookie`, `Origin: https://play.roblox.com` and a `Referer` for Roblox
+hosts. Measured on `build-749` (0.749 O0, place 1818, `WC_PREJOIN=1`, 200
+turns): the socket logs `[ws] open …` twice, the engine's own asset fetches run
+(`[fetch] js_fetch_file …/content/…`, 43 calls) and the run reports `draws=21`.
+Nothing else changed measurably: the engine sends **no** frame (`[ws] send` and
+`[ws] send-binary` never print), receives **no** frame (`[ws] message` never
+prints), `rbx_wasm_rna_is_supported_js` and `rbx_wasm_rna_connect_js` are still
+never called, `[wt]` still prints only `ngtcp2/nghttp3 RNA layer ready (ALPN
+h3)`, and the loading status is still `Waiting for an available server`. The
+`?id=` stays empty, so the socket can be open without a session the server
+routes to (a synthetic `browserTrackerId` does not fill it; see the 0.749 O0
+section above).
+
+### The Deno host did not join on 2026-12-03 either
+
+Measured with `build/deno-old` (its mirror is the same `aef` engine the host
+pins) on place 189707. It boots, posts its own requests (`[xhr] POST
+https://assetdelivery.roblox.com/v3/assets/prewarm -> 401`, `[xhr] GET
+https://apis.roblox.com/realtime-replay-api/v1/config -> 401`, `[xhr] GET
+https://gameinternationalization.roblox.com/… -> 403`) and ends at
+`[LIFECYCLE] joinGameFailed state=12`, the client's "you do not have permission
+to join the experience". No `gamejoin` POST appears in its XHR log in either
+mode: its default `rbx-user-agent: Roblox/Darwin` and `WC_WEB_JOIN_UA=1`
+(`Roblox/Web`, the host's identity) both end at that state. Deno 2.9.8 also logs
+`[wasm-cors] engine sent non-allowlisted request header: Roblox-Usage-Context`
+and `… rbx-public-caller-application-name`, so Deno's wasm network sandbox drops
+headers the engine sends. The Deno host is therefore not a live oracle for a
+successful join right now, and Deno is not a usable oracle for this gate.
+
+Measured by hand with the same cookie (`curl`, `rbx-user-agent: Roblox/Web`):
+`users.roblox.com/v1/users/authenticated` is HTTP 200 (61 B, id 2477467842),
+and `gamejoin.roblox.com/v1/join-game` is HTTP 200 for place 1818 (14,060 B)
+and 189707 (14,168 B), both `status=2` with a real `…qdmux.roblox.com`
+`gameFqdn` and a `NetStackTokenValue`. The identity and the endpoint are live;
+state 12 comes from the engine's own request path, not from the account or the
+place.
 
 ### An archive and an asset list from different clients do not mix
 

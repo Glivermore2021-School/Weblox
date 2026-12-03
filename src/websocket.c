@@ -9,6 +9,7 @@
 #include "guest.h"
 #include "websocket.h"
 #include "abort_debug.h"
+#include "http.h"
 #include "ua.h"
 
 #include <stdint.h>
@@ -123,7 +124,23 @@ static void fire_close(ws_t* w, int was_clean, unsigned code, const char* reason
   free_event(ev);
 }
 
+// SignalR frames carry the join/matchmaking state; a silent drop here looks
+// exactly like a server that never assigns one.  Print the frame shape and a
+// short printable preview (the protocol is JSON plus 0x1e terminators).
+static void log_message(ws_t* w) {
+  char preview[81];
+  size_t n = 0;
+  for (size_t i = 0; i < w->msg_len && n < sizeof preview - 1; ++i) {
+    unsigned char c = w->msg[i];
+    preview[n++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+  }
+  preview[n] = 0;
+  fprintf(stderr, "[ws] message %zu B text=%d \"%s\"\n", w->msg_len,
+          w->msg_text, preview);
+}
+
 static void deliver_message(ws_t* w) {
+  log_message(w);
   u32 ev = alloc_event(16);
   if (!ev) {
     w->msg_len = 0;
@@ -214,8 +231,33 @@ u32 w2c_env_emscripten_websocket_new(struct w2c_env* env, u32 attrs) {
     snprintf(header, sizeof header, "Sec-WebSocket-Protocol: %s",
              guest_str(proto_ptr));
     w->headers = curl_slist_append(NULL, header);
-    if (w->headers) curl_easy_setopt(w->easy, CURLOPT_HTTPHEADER, w->headers);
   }
+  // A browser WebSocket upgrade carries the page's credentials: the cookie
+  // jar and the page's Origin.  Measured 2026-12-03 against the SignalR hub:
+  // without them the upgrade is answered 401 and curl reports error 22
+  // (CURLE_HTTP_RETURNED_ERROR), so the engine never gets a realtime
+  // session.
+  if (strstr(url, ".roblox.com") || strstr(url, ".rbxcdn.com")) {
+    const char* jar = weblox_http_cookie();
+    if (jar && *jar) {
+      size_t n = strlen(jar) + 40;
+      char* text = (char*)malloc(n);
+      if (text) {
+        if (!strncmp(jar, ".ROBLOSECURITY=", 15))
+          snprintf(text, n, "Cookie: %s", jar);
+        else
+          snprintf(text, n, "Cookie: .ROBLOSECURITY=%s", jar);
+        struct curl_slist* next = curl_slist_append(w->headers, text);
+        if (next) w->headers = next;
+        free(text);
+      }
+    }
+    struct curl_slist* next = curl_slist_append(w->headers, "Origin: https://play.roblox.com");
+    if (next) w->headers = next;
+    next = curl_slist_append(w->headers, "Referer: https://play.roblox.com/");
+    if (next) w->headers = next;
+  }
+  if (w->headers) curl_easy_setopt(w->easy, CURLOPT_HTTPHEADER, w->headers);
   curl_easy_setopt(w->easy, CURLOPT_URL, w->url);
   curl_easy_setopt(w->easy, CURLOPT_CONNECT_ONLY, 2L);
   curl_easy_setopt(w->easy, CURLOPT_NOSIGNAL, 1L);
@@ -234,6 +276,7 @@ u32 w2c_env_emscripten_websocket_send_binary(struct w2c_env* env, u32 socket,
   if (!w || w->state != 2) return (u32)-3;
   const void* data = guest_ptr(ptr, len);
   if (!data && len) return (u32)-3;
+  fprintf(stderr, "[ws] send-binary %u B\n", len);
 #if WEBLOX_HAVE_WS
   size_t off = 0;
   while (off < len) {
@@ -256,6 +299,16 @@ u32 w2c_env_emscripten_websocket_send_utf8_text(struct w2c_env* env,
   if (!w || w->state != 2) return (u32)-3;
   const char* text = guest_str(ptr);
   size_t len = strlen(text);
+  {
+    char preview[81];
+    size_t n = 0;
+    for (size_t i = 0; i < len && n < sizeof preview - 1; ++i) {
+      unsigned char c = (unsigned char)text[i];
+      preview[n++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+    }
+    preview[n] = 0;
+    fprintf(stderr, "[ws] send %zu B \"%s\"\n", len, preview);
+  }
 #if WEBLOX_HAVE_WS
   size_t off = 0;
   while (off < len) {
@@ -365,8 +418,10 @@ void weblox_websocket_pump(void) {
           free_event(ev);
         } else {
           w->state = 0;
-          fprintf(stderr, "[ws] error %d %s\n", (int)msg->data.result,
-                  w->url ? w->url : "(null)");
+          long http = 0;
+          curl_easy_getinfo(w->easy, CURLINFO_RESPONSE_CODE, &http);
+          fprintf(stderr, "[ws] error %d (http %ld) %s\n",
+                  (int)msg->data.result, http, w->url ? w->url : "(null)");
           fire_error(w);
           cleanup(w);
         }

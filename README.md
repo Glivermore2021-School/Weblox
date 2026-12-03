@@ -138,6 +138,21 @@ the previous build (the `1ef` engine asked for 15,714,082 B of InExperience
 while its CDN serves 15,401,092 B) are in
 [`docs/JOIN.md`](docs/JOIN.md#the-matched-0749-host-2026-12-02).
 
+### The SignalR upgrade needs the cookie, and the engine still sends nothing
+
+Added 2026-12-03. Without the cookie jar and `Origin` on the realtime upgrade,
+`src/websocket.c` logged `[ws] error 22` (curl
+`CURLE_HTTP_RETURNED_ERROR`) on every attempt. With them the socket opens
+(`[ws] open …`, twice on `build-749`), yet the engine sends and receives no
+frame, still never calls `rbx_wasm_rna_is_supported_js` or
+`rbx_wasm_rna_connect_js`, and still shows `Waiting for an available server`.
+The 2026-12-03 Deno runs also failed (`[LIFECYCLE] joinGameFailed state=12`,
+"you do not have permission to join the experience") with no `gamejoin` POST in
+its XHR log, so that host is not an oracle right now. Measured by hand with
+the same cookie, `gamejoin` is HTTP 200 `status=2` with a real `gameFqdn` for
+places 1818 and 189707 under `rbx-user-agent: Roblox/Web`. See
+[`docs/JOIN.md`](docs/JOIN.md#the-signalr-upgrade-needs-the-cookie-and-the-engine-still-sends-nothing-2026-12-03).
+
 ### One QUIC stack on every platform
 
 Added 2026-12-03. WebTransport is ngtcp2 + nghttp3 + OpenSSL on Linux, macOS
