@@ -805,9 +805,12 @@ So the join input is not what is missing. The remaining gap is the *trigger*:
 the engine has not started its join task. `UgcExperienceController: join:
 initialized dm` runs on a worker thread (`start=531`, an empty stack), and the
 300-turn 0.749 O0 run stopped at `submitStartGameTask: scrips are loaded`
-without a join request. The next step is to port whatever page code signals
-that start (the `GameLaunch`/`WasmPlayer.js` boot sequence) rather than to
-patch more settings keys.
+without a join request. It is **not page code**: a joined client's join is the
+engine's own `emscripten_start_fetch` from an `em-pthread` worker, with no
+page `fetch()` among it, so the next step is the engine's own join reply
+handoff, not another settings key and not a `WasmPlayer.js` call (measured
+2026-12-03,
+[the worker realm](#the-engines-network-thread-is-a-worker-realm-2026-12-03)).
 
 ## The engine reaches launchUGCGame and then waits
 
@@ -835,8 +838,11 @@ injection too.
 The next step is inside `launchUGCGame`: find what makes it call
 `GameJoinUtil` (the engine's string table proves it has
 `joinGamePostStandard`, `joinGamePostGameInstance` and
-`joinGamePostReservedServer`) instead of only
-`UgcExperienceController::initialize`.
+`joinGamePostReservedServer`) and reach its worker's
+`emscripten_start_fetch`, instead of only
+`UgcExperienceController::initialize`. In the joined client that fetch runs
+on an `em-pthread` worker, 242 times, and the same realm's RNA layer then
+calls `rbx_wasm_rna_is_supported_js` and `rbx_wasm_rna_connect_js`.
 
 ### Remaining page calls ported (2026-12-03)
 
