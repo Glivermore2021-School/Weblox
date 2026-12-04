@@ -280,6 +280,16 @@ static double eval(u32 key, u32 sigp, u32 argbuf) {
     case 9166949:
       fprintf(stderr, "[asm] EXPERIENCE JOINED\n");
       return 0.0;
+    case 9186568:
+      /* `Gr[9186568]` is
+       * `console.warn("[wasm-cors] engine sent non-allowlisted request
+       * header: " + S(e))`.  The engine's HTTP worker calls it once per
+       * fetch record that carries such a header, immediately before its
+       * `emscripten_start_fetch` burst, so it is the earliest visible
+       * sign that a worker is building requests at all. */
+      fprintf(stderr, "[asm] cors: non-allowlisted header %s\n",
+              n ? guest_str(a[0].v.p) : "");
+      return 0.0;
     case 9166117:
       fprintf(stderr, "[asm] EXPERIENCE LEFT\n");
       return 0.0;

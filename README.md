@@ -1696,6 +1696,19 @@ answered with `:status 200` and `x-rbx-capabilities`, so the join inputs and
 the route are not what is missing. Details:
 [`docs/JOIN.md`](docs/JOIN.md#the-engine-never-starts-its-client-network-2026-12-04).
 
+A joined page's HTTP is a worker realm's: there it calls
+`emscripten_runtime_keepalive_push` once at 117 ms and then
+`emscripten_start_fetch` **309×** at 121 ms, and its `join-game` POST (two
+fields, HTTP 200, 9,921 B) comes from that realm at 7,382 ms. That realm is
+13 `em-pthread` realms beside the page's; our run creates **10** threads, and
+the engine's HTTP entry `w2c_WebClient_f152990` (wasm2c table index 166,492)
+is never spawned. Our workers do reach `keepalive_push` from a worker thread
+(`main=0`), so the worker glue now matches the page's `cmd:2` handler
+(`_embind_initialize_bindings` before the start routine, an *armed* non-blocking
+`_emscripten_thread_mailbox_await`, and a mailbox box created on the first
+signal). Details:
+[`docs/JOIN.md`](docs/JOIN.md#the-joins-http-is-a-worker-realms-and-that-worker-is-never-spawned-2026-12-04).
+
 ## Known constraints
 
 - **Two Windows portability bugs, both caught by the gate.**

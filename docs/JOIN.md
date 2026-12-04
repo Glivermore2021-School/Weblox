@@ -1083,6 +1083,65 @@ are a worker realm's and not the page realm's (see
 [the worker realm](#the-engines-network-thread-is-a-worker-realm-2026-12-03)),
 and the page realm there calls `emscripten_websocket_new` 4 times.
 
+### The join's HTTP is a worker realm's, and that worker is never spawned (2026-12-04)
+
+Measured 2026-12-04 in an attached Chrome against
+`version-aef21dbbee1e453e`, 45 s run, with the worker log from
+`tools/cdp_join.py --workerlog`.
+
+The joined page runs **13 `em-pthread` realms**: 9 import 85 wasm exports and
+4 import none. Exactly one realm, `F1A963D8…`, makes the join:
+
+| Event in that realm | Time |
+| --- | --- |
+| `_embind_register_*` (~10 calls) | ~114 ms |
+| `emscripten_runtime_keepalive_push` ×1 | 117 ms |
+| `emscripten_asm_const_int_sync_on_main_thread` ×6, key `9186568` | 119 ms |
+| `emscripten_start_fetch` ×309 | 121 ms |
+| `_emscripten_fetch_get_response_headers` ×309 | 121 ms |
+| `emscripten_fetch_free` ×309 | 312 ms |
+
+Its join POST is `https://gamejoin.roblox.com/v1/join-game` with the two-field
+body `{"placeId":1818,"gameJoinAttemptId":"<uuid>"}` → **HTTP 200, 9,921 B**
+at 7,382 ms; the page realm sends only the `OPTIONS` preflight. The same realm
+POSTs `https://assetdelivery.roblox.com/v3/assets/prewarm` with
+`{"target":{"place":{"placeId":1818}}}` → **HTTP 400**. Key `9186568` is
+`Gr[9186568]`, which warns
+`[wasm-cors] engine sent non-allowlisted request header: …`.
+
+The `keepalive_push` call site is `WC_11.c:285229`, in
+`w2c_WebClient_f152990` — the engine's HTTP thread entry. It is reachable only
+through the wasm2c function table, as `wrap_w2c_WebClient_f152990` at table
+index **166,492**.
+
+Our host reaches `keepalive_push` from a worker (`main=0`, one call), and
+`_embind_initialize_bindings` now runs once per worker (10 prints), but
+`f152990` is never spawned: the run creates 10 threads (`start=153721` ×1,
+`start=531` ×8, `start=153932` ×1) against the page's 13 realms, gdb
+breakpoints on `w2c_WebClient_f152990` and `w2c_env_emscripten_start_fetch`
+never stop in an 18–20 s run, and the log never prints
+`NetworkClient:Create`, `Transport selection` or `! Joining game`. The engine
+still ends at `submitStartGameTask` / `Waiting for an available server`.
+
+The engine does not call `emscripten_create_worker` (0 call sites in the
+generated C), so the worker it wants is a pthread, not a JS worker.
+
+#### The worker glue, as the page runs it
+
+The page's `cmd:2` handler is
+`_o(ptr), sn(ptr,0,0,1,0,0), U.threadInitTLS(), Fr(ptr), yr||(Fi(), yr=!0);
+await mo(start_routine,arg)`, where `Fr` is `_emscripten_thread_mailbox_await`
+and `Fi` is `_embind_initialize_bindings`. Three consequences, each now
+implemented in `src/thread.c` / `src/mailbox.c`:
+
+- `_embind_initialize_bindings` must run once per worker, **before** the
+  start routine. Without it the worker's handler table is empty.
+- `_emscripten_thread_mailbox_await` only **arms** an `Atomics.waitAsync` on
+  the thread's mailbox word. Blocking there parks the worker before the start
+  routine ever runs.
+- `_emscripten_notify_mailbox_postmessage` must create the target's mailbox
+  box, so a signal that arrives before the target first waits is not dropped.
+
 ### The live gamejoin is a real allocation (2026-12-04)
 
 Measured against `https://gamejoin.roblox.com/v1/join-game` with the Chrome

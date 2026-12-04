@@ -5,6 +5,7 @@
 #include "host.h"
 #include "guest.h"
 #include "abort_debug.h"
+#include "fibers.h"
 #include "webgpu.h"
 
 #include <errno.h>
@@ -173,6 +174,11 @@ void w2c_env_emscripten_runtime_keepalive_push(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_emscripten_runtime_keepalive_push",
                            (u64)(uintptr_t)env);
   (void)env;
+  /* A joined client's HTTP worker calls this once, immediately before its
+   * `emscripten_start_fetch` burst, so it marks the start of the engine's
+   * fetch path (measured 2026-12-04 in the worker realm: 117 ms). */
+  fprintf(stderr, "[keep] keepalive_push main=%d\n",
+          weblox_fiber_on_main_thread());
 }
 
 u32 w2c_env_emscripten_stack_snapshot(struct w2c_env* env) {

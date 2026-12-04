@@ -19,6 +19,7 @@ typedef struct mailbox {
   SDL_Mutex* lock;
   SDL_Condition* cond;
   int used;
+  int armed;
   int sig;
 } mailbox;
 
@@ -67,7 +68,12 @@ static mailbox* mb_for(u32 id, int create) {
 }
 
 int weblox_mailbox_signal(u32 id) {
-  mailbox* box = mb_for(id, 0);
+  // `Atomics.notify` does not need a waiter: the word is set whether or not
+  // the target is already parked.  The page arms each worker's mailbox in
+  // its `cmd:2` handler before the start routine runs, so a notification
+  // can arrive first; creating the box here keeps that notification
+  // instead of dropping it.
+  mailbox* box = mb_for(id, 1);
   if (!box) return 0;
   SDL_LockMutex(box->lock);
   box->sig = 1;
@@ -104,9 +110,14 @@ void w2c_env_0x5Femscripten_thread_mailbox_await(struct w2c_env* env, u32 p) {
     SDL_UnlockMutex(box->lock);
     return;
   }
+  // The page's worker glue calls this once in its `cmd:2` handler, before
+  // the start routine, and `Atomics.waitAsync` only *arms* the wait: it
+  // returns a promise and never blocks the worker.  Arming here is what
+  // makes a later `_emscripten_notify_mailbox_postmessage` reach this
+  // thread at all; a blocking wait would park the worker before the engine
+  // ever runs its start routine.
   SDL_LockMutex(box->lock);
-  while (!box->sig) SDL_WaitCondition(box->cond, box->lock);
-  box->sig = 0;
+  box->armed = 1;
   SDL_UnlockMutex(box->lock);
 }
 

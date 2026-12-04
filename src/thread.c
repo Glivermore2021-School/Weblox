@@ -112,6 +112,34 @@ static int SDLCALL worker_main(void* param) {
     weblox_runtime_restore(&saved);
   }
 
+  // The page's worker glue arms the worker's mailbox before the start
+  // routine: `cmd:2` is `_o(ptr), sn(ptr,0,0,1,0,0), U.threadInitTLS(),
+  // Fr(ptr), yr||(Fi(), yr=!0); await mo(start_routine,arg)`, `Fr` is
+  // `_emscripten_thread_mailbox_await` and it only arms an
+  // `Atomics.waitAsync` on the thread's mailbox word.
+  w2c_env_0x5Femscripten_thread_mailbox_await(&g_env, w->pthread_ptr);
+
+  // The same handler runs `_embind_initialize_bindings()` once per
+  // worker, before the start routine (`Fi()` in the quote above).  Static constructors run only on the
+  // main thread (`gn()` is `!E && __wasm_call_ctors`, and `E` is true in a
+  // worker), so the shared C++ stores are already initialised, but embind's
+  // registered-type and function tables are per realm.  A worker without
+  // this call cannot invoke an embind-registered function, and the engine's
+  // HTTP worker never reaches `emscripten_start_fetch`.
+  {
+    weblox_runtime_state saved;
+    weblox_runtime_capture(&saved);
+    wasm_rt_trap_t trap = wasm_rt_impl_try();
+    if (trap == WASM_RT_TRAP_NONE) {
+      w2c_WebClient_0x5Fembind_initialize_bindings(&w->inst);
+      fprintf(stderr, "[thread] embind init ptr=%u inst=%p\n",
+              w->pthread_ptr, (void*)&w->inst);
+    } else
+      fprintf(stderr, "[thread] embind init trap: %s\n",
+              wasm_rt_strerror(trap));
+    weblox_runtime_restore(&saved);
+  }
+
   void* root = weblox_run_on_root(&w->inst, worker_entry_fn, w);
   if (!root) {
     fprintf(stderr, "[thread] start root failed ptr=%u start=%u\n",
