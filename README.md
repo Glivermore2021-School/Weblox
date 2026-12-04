@@ -259,12 +259,33 @@ WebTransport SETTINGS alike (`:status 200`, measured 2026-12-02), and Chrome
 
 The host now has the same client the import starts: `wt_connect(url)` in
 `src/webtransport.c` and `WC_WT_CONNECT=1` via `weblox_http_wt_connect()` in
-`src/http.c`. Built and run on `build-749` (200 turns, place 1818,
-`WC_PREJOIN=1`): it printed `[http] wt connect:
-https://<gameFqdn>:50550/wt?X-Rbx-Capabilities=…` for the host's own join and
-`[wt] QUIC/h3 client created`, and the run exited 0 — but no `[wt] CONNECT`
-line, so the first flight was not sent in those 200 turns and the connection is
-unproven past client creation.
+`src/http.c`, which writes the first flight itself (a new client's
+expiry-gated pump never sends it). Measured 2026-12-04 on `build-749` (200
+turns, place 1818, `WC_PREJOIN=1`): `[wt] first flight 1200 bytes` — the
+padded QUIC Initial — with no `[wt] send` error, and **no `[wt] CONNECT` line**
+and no datagram returned, so the qdmux server does not answer the host's
+Initial. The port is still unproven.
+
+### Does the host need a browser jar?
+
+No, and it can build one anyway. The host's own six-field body allocates
+without a jar (`status 2`), so it does not ask for one. The engine's two-field
+body does: with `WC_COOKIE_JAR=1` the host seeds a curl cookie share with
+`.ROBLOSECURITY`, one `GET https://www.roblox.com/` sets the rest (measured
+6 cookies, 2026-12-03), and then the two-field body returns `status 2` in a
+14,167 B reply — versus `status 12` in 208 B with only `.ROBLOSECURITY`. That
+is the same self-bootstrap a browser page gets, and it is what the host would
+need if the engine's own two-field join body were ever used.
+
+### O0 vs O3, same probe
+
+Measured 2026-12-04, 200 turns, place 1818: both builds send the 1200 B first
+flight and get `gamejoin status=2`, neither reaches `CONNECT`. `build-749` (O0):
+`loop_ms=32420`, `engine_us_median=171`, `engine_us_p95=18567`;
+`build-o3` (O3): `loop_ms=21684`, `engine_us_median=1447`,
+`engine_us_p95=28892`. The O3 binary is the older engine build (`joinScript`
+4,639 B vs 4,654 B), so these are not a like-for-like timing comparison —
+only the join behaviour is comparable, and it matches.
 
 ### The web page needs WebGPU, and Chrome needs Vulkan for it
 

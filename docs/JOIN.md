@@ -634,10 +634,34 @@ Built and run on `build-749` (200 turns, place 1818, `WC_PREJOIN=1`, exit 0):
 [wt] QUIC/h3 client created for dffcc33d…:50550
 ```
 
-No `[wt] CONNECT` line followed in those 200 turns, so the client is created
-but the first flight is not sent yet: the pump has to write it. The engine's
-run was unchanged by the probe (`submitStartGameTask: scrips are loaded`,
-`Waiting for an available server err=-1`, `draws=36`).
+No `[wt] CONNECT` line followed in those 200 turns. A new client's
+`ngtcp2_conn_get_expiry` does not fire the first flight, so `wt_conn_start`
+now writes it explicitly. Re-run 2026-12-04 (`build-749`, 200 turns):
+
+```
+[wt] QUIC/h3 client created for 7f081e0a…:50550
+[wt] first flight 1200 bytes
+```
+
+1200 B is the padded QUIC Initial; `wt_send_packet` logged no error. Still no
+`[wt] CONNECT` and no `[wt] read pkt` line, i.e. the server never answered
+the Initial, so the host's WebTransport port stops at the first flight and is
+not proven. The engine's run was unchanged by the probe
+(`submitStartGameTask: scrips are loaded`, `Waiting for an available server
+err=-1`, `draws=36`).
+
+`WC_COOKIE_JAR=1` builds the jar from `.ROBLOSECURITY` alone: one
+`GET https://www.roblox.com/` sets `RBXSessionTracker`, `RBXEventTrackerV2`,
+`RBXRoute_sp`, `GuestData` and `rbx-ip2` (6 cookies logged, 2026-12-03), and
+a two-field body then answers `status 2` in 14,167 B instead of `status 12` in
+208 B. With the jar the join reply also carried a real `gameFqdn`
+(`[http] gamejoin status=2 http=200 … fqdn=b9fa28eb…qdmux.roblox.com`). The
+host's own six-field body needs none of this.
+
+O3 comparison (2026-12-04, same probe): `build-o3` also sends 1200 B and gets
+`gamejoin status=2`, no `CONNECT`; `loop_ms=21684` vs `32420` on O0, but the
+O3 engine is an older build (`joinScript` 4,639 B vs 4,654 B), so only the
+join behaviour is a like-for-like comparison.
 
 That browser join needs a WebGPU device. `WasmPlayer.js` picks WebGPU by default
 (`W = k.renderer !== void 0 ? k.renderer === "webgpu" : Ut()`, `Ut` is

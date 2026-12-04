@@ -531,6 +531,70 @@ static char* patch_join(const char* body, size_t len, size_t* outlen) {
   return out;
 }
 
+// A cookie jar built from `.ROBLOSECURITY` alone.  The host has only that
+// one cookie, but the engine's own two-field `gamejoin` body needs the
+// session cookies too: measured 2026-12-03, `{"placeId":1818,
+// "gameJoinAttemptId":"…"}` returns `status:12` with one cookie and
+// `status:2` after a single `GET https://www.roblox.com/` has set
+// `RBXSessionTracker`, `RBXEventTrackerV2`, `RBXRoute_sp`, `GuestData` and
+// `rbx-ip2`.  `WC_COOKIE_JAR=1` turns that bootstrap on; the host's own
+// six-field body allocates without it, so the default stays off.
+static CURLSH* g_cookie_share;
+
+static void cookie_share_enable(CURL* curl) {
+  if (!g_cookie_share) {
+    g_cookie_share = curl_share_init();
+    if (g_cookie_share)
+      curl_share_setopt(g_cookie_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
+  }
+  curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+  if (g_cookie_share) curl_easy_setopt(curl, CURLOPT_SHARE, g_cookie_share);
+}
+
+static size_t jar_sink(char* ptr, size_t size, size_t nmemb, void* userdata) {
+  (void)ptr;
+  (void)userdata;
+  return size * nmemb;
+}
+
+// Seed the share with `.ROBLOSECURITY` and let www.roblox.com set the rest.
+static int cookie_jar_bootstrap(const char* cookie) {
+  if (!cookie || !*cookie) return -1;
+  CURL* curl = curl_easy_init();
+  if (!curl) return -1;
+  cookie_share_enable(curl);
+  const char* value = cookie;
+  if (!strncmp(value, ".ROBLOSECURITY=", 15)) value += 15;
+  char line[4096];
+  snprintf(line, sizeof line,
+           "Set-Cookie: .ROBLOSECURITY=%s; Domain=.roblox.com; Path=/; Secure; HttpOnly",
+           value);
+  curl_easy_setopt(curl, CURLOPT_COOKIELIST, line);
+  curl_easy_setopt(curl, CURLOPT_URL, "https://www.roblox.com/");
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, weblox_user_agent());
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, jar_sink);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+  CURLcode rc = curl_easy_perform(curl);
+  curl_easy_cleanup(curl);
+  if (rc != CURLE_OK) {
+    fprintf(stderr, "[http] cookie jar bootstrap: %s\n", curl_easy_strerror(rc));
+    return -1;
+  }
+  struct curl_slist* cookies = NULL;
+  CURL* list = curl_easy_init();
+  if (list) {
+    cookie_share_enable(list);
+    curl_easy_getinfo(list, CURLINFO_COOKIELIST, &cookies);
+    int n = 0;
+    for (struct curl_slist* c = cookies; c; c = c->next) ++n;
+    fprintf(stderr, "[http] cookie jar: %d cookie(s)\n", n);
+    curl_slist_free_all(cookies);
+    curl_easy_cleanup(list);
+  }
+  return 0;
+}
+
 // Host-side WebTransport connect for WC_WT_CONNECT=1: the same client the
 // engine's `rbx_wasm_rna_connect_js` import starts, driven from the host.  The
 // URL is the one a real client builds (measured 2026-12-03):
@@ -630,6 +694,14 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
 
     CURL* curl = curl_easy_init();
     if (!curl) return -1;
+    if (getenv("WC_COOKIE_JAR")) {
+      static int bootstrapped;
+      if (!bootstrapped) {
+        bootstrapped = 1;
+        cookie_jar_bootstrap(cookie);
+      }
+      cookie_share_enable(curl);
+    }
     struct curl_slist* list = NULL;
     size_t cn = strlen(cookie) + 40;
     char* cookie_hdr = (char*)malloc(cn);

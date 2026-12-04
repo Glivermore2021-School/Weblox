@@ -617,7 +617,9 @@ static int wt_open_socket(wt_conn* c) {
 
 static void wt_send_packet(wt_conn* c, const unsigned char* buf, size_t len) {
   if (!c->sock_connected || !len) return;
-  (void)send(c->sock, (const char*)buf, (int)len, 0);
+  wt_ssize sent = send(c->sock, (const char*)buf, (int)len, 0);
+  if (sent < 0)
+    fprintf(stderr, "[wt] send %zu: %s\n", len, strerror(wt_last_error()));
 }
 
 static void wt_conn_reset(wt_conn* c) {
@@ -878,6 +880,19 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
     return;
   }
   fprintf(stderr, "[wt] QUIC/h3 client created for %s:%u\n", conn->host, conn->port);
+  /* A new client sends nothing until asked: the pump writes only when
+   * `ngtcp2_conn_get_expiry` has passed, which does not fire the first
+   * flight (measured 2026-12-03: client created, no CONNECT, nothing sent).
+   * Write the Initial here so the handshake starts. */
+  ngtcp2_ssize first = ngtcp2_conn_write_pkt(conn->qc, &conn->qpath, NULL,
+                                             conn->pkt, sizeof conn->pkt,
+                                             (ngtcp2_tstamp)wt_now_us());
+  if (first > 0) {
+    wt_send_packet(conn, conn->pkt, (size_t)first);
+    fprintf(stderr, "[wt] first flight %ld bytes\n", (long)first);
+  } else {
+    fprintf(stderr, "[wt] first flight: %s\n", ngtcp2_strerror((int)first));
+  }
 #else
   wt_log_once("connect_js handshake (ngtcp2 + nghttp3 + TLS required)");
   wt_signal_connect_error(conn, -1200);
