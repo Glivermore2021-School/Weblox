@@ -8,6 +8,7 @@
 #include "host.h"
 #include "guest.h"
 #include "websocket.h"
+#include "fibers.h"
 #include "abort_debug.h"
 #include "http.h"
 #include "ua.h"
@@ -37,7 +38,10 @@ typedef struct {
   struct curl_slist* headers;
   u32 onopen, onerror, onclose, onmessage;
   u32 user_open, user_error, user_close, user_message;
+  u32 handle; /* value the engine passed back to the callback */
   int state; /* 0 free, 1 connecting, 2 open, 3 closing */
+  int fake;  /* WC_WS_FAKE diagnostic: open without curl */
+  int fake_opened;
   int added;
   unsigned char* msg;
   size_t msg_len;
@@ -71,7 +75,17 @@ static u32 invoke(u32 callback, u32 user, u32 event) {
   wasm_rt_funcref_t fn = table->data[callback];
   if (!fn.func) return 0;
   typedef u32 (*cb_t)(void*, int, u32, u32);
-  return ((cb_t)fn.func)(fn.module_instance, 0, event, user);
+  fprintf(stderr, "[ws] invoke cb=%u g3=%u main=%d\n", callback,
+          weblox_instance ? weblox_instance->w2c_g3 : 0,
+          weblox_fiber_on_main_thread());
+  wasm_rt_trap_t caught = wasm_rt_impl_try();
+  if (caught != WASM_RT_TRAP_NONE) {
+    fprintf(stderr, "[ws] callback trapped: %s\n", wasm_rt_strerror(caught));
+    return 0;
+  }
+  u32 r = ((cb_t)fn.func)(fn.module_instance, 0, event, user);
+  fflush(stdout);
+  return r;
 }
 
 static u32 alloc_event(u32 size) {
@@ -99,14 +113,28 @@ static void cleanup(ws_t* w) {
   memset(w, 0, sizeof *w);
 }
 
+/* Every callback receives the same 520-byte EmscriptenWebSocketEvent union the
+ * glue keeps in `ie.socketEvent`, with the socket handle in the first word:
+ * the glue writes `p[socketEvent>>>2]=e` before each dispatch.  Without that
+ * word the engine cannot match an event to its socket and ignores the open,
+ * so it never sends the SignalR handshake (measured on the userhub socket). */
+static u32 alloc_socket_event(ws_t* w) {
+  u32 ev = alloc_event(520);
+  if (ev) {
+    unsigned char* p = guest_ptr(ev, 4);
+    if (p) memcpy(p, &w->handle, 4);
+  }
+  return ev;
+}
+
 static void fire_error(ws_t* w) {
-  u32 ev = alloc_event(16);
+  u32 ev = alloc_socket_event(w);
   invoke(w->onerror, w->user_error, ev);
   free_event(ev);
 }
 
 static void fire_close(ws_t* w, int was_clean, unsigned code, const char* reason) {
-  u32 ev = alloc_event(520);
+  u32 ev = alloc_socket_event(w);
   if (!ev) return;
   unsigned char* p = guest_ptr(ev, 520);
   if (p) {
@@ -141,7 +169,7 @@ static void log_message(ws_t* w) {
 
 static void deliver_message(ws_t* w) {
   log_message(w);
-  u32 ev = alloc_event(16);
+  u32 ev = alloc_socket_event(w);
   if (!ev) {
     w->msg_len = 0;
     return;
@@ -196,6 +224,15 @@ u32 w2c_env_emscripten_websocket_new(struct w2c_env* env, u32 attrs) {
   (void)attrs;
   return (u32)-1;
 #else
+  // Diagnostic: the Deno client's realtime socket fails immediately
+  // (`WebSocket error`) and the engine still joins, while the C host's socket
+  // completes the upgrade and the engine then waits 16 s for a SignalR
+  // handshake that never arrives.  WC_WS_FAIL=1 reproduces the oracle's
+  // failure mode to see whether the stalled socket is what holds up the join.
+  if (getenv("WC_WS_FAIL")) {
+    (void)attrs;
+    return (u32)-1;
+  }
   const unsigned char* p = guest_ptr(attrs, 8);
   if (!p) return (u32)-5;
   u32 url_ptr = 0, proto_ptr = 0;
@@ -204,7 +241,8 @@ u32 w2c_env_emscripten_websocket_new(struct w2c_env* env, u32 attrs) {
   if (!url_ptr) return (u32)-5;
   const char* url = guest_str(url_ptr);
   if (!*url) return (u32)-5;
-  fprintf(stderr, "[ws] new %s\n", url);
+  fprintf(stderr, "[ws] new %s on_main=%d\n", url,
+          weblox_fiber_on_main_thread());
 
   int slot = -1;
   for (int i = 0; i < WS_MAX; ++i)
@@ -216,6 +254,12 @@ u32 w2c_env_emscripten_websocket_new(struct w2c_env* env, u32 attrs) {
 
   ws_t* w = &g_ws[slot];
   memset(w, 0, sizeof *w);
+  w->handle = (u32)(slot + 1);
+  if (getenv("WC_WS_FAKE")) {
+    w->fake = 1;
+    w->state = 2;
+    return (u32)(slot + 1);
+  }
   w->easy = curl_easy_init();
   if (!w->easy) return (u32)-1;
   /* The browser supplies the UA on the upgrade request; curl must not send
@@ -371,6 +415,8 @@ u32 w2c_env_emscripten_websocket_delete(struct w2c_env* env, u32 socket) {
     (void)env;                                                                 \
     (void)thread;                                                              \
     ws_t* w = get_socket(socket);                                              \
+    fprintf(stderr, "[ws] set " #name " socket=%u thread=%u on_main=%d\n",    \
+            socket, thread, weblox_fiber_on_main_thread());                   \
     if (!w) return (u32)-3;                                                    \
     w->field = callback;                                                       \
     w->user_field = user;                                                      \
@@ -388,6 +434,16 @@ void weblox_websocket_pump(void) {
 #else
   if (!g_multi) g_multi = curl_multi_init();
   if (!g_multi) return;
+
+  for (int i = 0; i < WS_MAX; ++i) {
+    ws_t* w = &g_ws[i];
+    if (!w->fake || w->fake_opened || w->state != 2) continue;
+    w->fake_opened = 1;
+    fprintf(stderr, "[ws] fake-open %s\n", w->url ? w->url : "(null)");
+    u32 ev = alloc_socket_event(w);
+    invoke(w->onopen, w->user_open, ev);
+    free_event(ev);
+  }
 
   int connecting = 0;
   for (int i = 0; i < WS_MAX; ++i) {
@@ -408,12 +464,20 @@ void weblox_websocket_pump(void) {
       for (int i = 0; i < WS_MAX; ++i) {
         ws_t* w = &g_ws[i];
         if (w->easy != msg->easy_handle) continue;
-        curl_multi_remove_handle(g_multi, w->easy);
-        w->added = 0;
+        if (msg->data.result != CURLE_OK) {
+          curl_multi_remove_handle(g_multi, w->easy);
+          w->added = 0;
+        }
+        // A successful CONNECT_ONLY=2 handle must stay attached to the multi:
+        // removing it detaches data->conn, and curl_ws_recv then answers
+        // CURLE_BAD_FUNCTION_ARGUMENT (43) on its very first call.  Measured
+        // with libcurl 8.14.1; cleanup() removes it when the socket is freed.
         if (msg->data.result == CURLE_OK) {
           w->state = 2;
-          fprintf(stderr, "[ws] open %s\n", w->url ? w->url : "(null)");
-          u32 ev = alloc_event(16);
+          fprintf(stderr, "[ws] open %s (open=%u msg=%u err=%u close=%u)\n",
+                  w->url ? w->url : "(null)", w->onopen, w->onmessage,
+                  w->onerror, w->onclose);
+          u32 ev = alloc_socket_event(w);
           invoke(w->onopen, w->user_open, ev);
           free_event(ev);
         } else {
@@ -440,6 +504,8 @@ void weblox_websocket_pump(void) {
       CURLcode rc = curl_ws_recv(w->easy, buf, sizeof buf, &got, &meta);
       if (rc == CURLE_AGAIN) break;
       if (rc != CURLE_OK) {
+        fprintf(stderr, "[ws] recv error %d (%s)\n", (int)rc,
+                curl_easy_strerror(rc));
         fire_error(w);
         cleanup(w);
         break;

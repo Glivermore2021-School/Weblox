@@ -9,8 +9,10 @@
 // the native host stack.
 #include "deferred.h"
 #include "abort_debug.h"
+#include "asm_const.h"
 #include "atomics.h"
 #include "fibers.h"
+#include "guest.h"
 
 #include <SDL3/SDL.h>
 
@@ -121,6 +123,20 @@ void w2c_env_schedule_main_loop(struct w2c_env* env) {
 
 void weblox_deferred_mailbox(void) { queue_push(MAILBOX_FN, 0); }
 
+// A `target == self` post is a mailbox turn for the posting thread.  Main has
+// the deferred ring; a worker's turn belongs to its own instance, so it is
+// marked here and drained at the worker's next safe point.  Filing it in the
+// main ring made check_mailbox run against main's instance instead.
+static _Thread_local int g_local_mailbox_pending;
+
+void weblox_deferred_mailbox_local(void) {
+  if (weblox_fiber_on_main_thread()) {
+    weblox_deferred_mailbox();
+    return;
+  }
+  g_local_mailbox_pending = 1;
+}
+
 void weblox_worker_pump_mailbox(void) {
   // Main-thread work is driven by the host loop; only workers need this.
   if (weblox_fiber_on_main_thread()) return;
@@ -135,6 +151,7 @@ void weblox_worker_pump_mailbox(void) {
   if (caught == WASM_RT_TRAP_NONE)
     w2c_WebClient_0x5Femscripten_check_mailbox(inst);
   weblox_runtime_restore(&saved);
+  g_local_mailbox_pending = 0;
   in_pump = 0;
 }
 
@@ -159,6 +176,9 @@ int weblox_deferred_service(w2c_WebClient* inst, wasm_rt_trap_t* trap) {
   wasm_rt_trap_t caught = wasm_rt_impl_try();
   if (caught == WASM_RT_TRAP_NONE) {
     if (item.fn == MAILBOX_FN) {
+      // A worker's sync-on-main asm const is queued ahead of the guest
+      // mailbox; running it first matches the page's mailbox turn.
+      weblox_asm_const_run_pending();
       w2c_WebClient_0x5Femscripten_check_mailbox(inst);
     } else if (item.fn < inst->w2c_0x5F_indirect_function_table.size) {
       wasm_rt_funcref_t* entry =
@@ -285,6 +305,58 @@ static int launch_root(w2c_WebClient* inst, void (*fn)(void*), void* arg,
   return 1;
 }
 
+/* Diagnostic: read the calling thread's mailbox struct (TCB+104) and its
+ * 12-byte task ring.  `WC_MBX_LOG=1` prints every change; a mailbox that never
+ * fills is why a worker's main-thread task can never run. */
+void weblox_mailbox_probe(w2c_WebClient* inst, const char* when) {
+  if (!inst || !getenv("WC_MBX_LOG")) return;
+  const unsigned char* t = guest_ptr(inst->w2c_g3 + 104u, 4);
+  u32 mb = 0;
+  if (t) memcpy(&mb, t, 4);
+  const unsigned char* m = mb ? guest_ptr(mb, 56) : NULL;
+  if (!m) {
+    fprintf(stderr, "[mbx] %s tcb=%u mb=%u (unreadable)\n", when,
+            inst->w2c_g3, mb);
+    return;
+  }
+  u32 head, tail, cap;
+  memcpy(&head, m + 44, 4);
+  memcpy(&tail, m + 48, 4);
+  memcpy(&cap, m + 40, 4);
+  if (cap && head < cap) {
+    u32 base = 0;
+    memcpy(&base, m + 36, 4);
+    for (u32 i = head; i != tail && i < cap; i = (i + 1) % cap) {
+      const unsigned char* rec = guest_ptr(base + i * 12u, 12);
+      if (!rec) break;
+      u32 w0, w1, fn;
+      memcpy(&w0, rec, 4);
+      memcpy(&w1, rec + 4, 4);
+      memcpy(&fn, rec + 8, 4);
+      fprintf(stderr, "[mbx] %s rec[%u] w0=%u w1=%u fn=%u\n", when, i, w0, w1,
+              fn);
+    }
+  }
+  static u32 last_mb, last_head, last_tail;
+  if (mb != last_mb) {
+    fprintf(stderr, "[mbx] %s tcb=%u mb=%u cap=%u head=%u tail=%u table=%llu\n",
+            when, inst->w2c_g3, mb, cap, head, tail,
+            (unsigned long long)inst->w2c_0x5F_indirect_function_table.size);
+    fprintf(stderr, "[mbx] words:");
+    for (int i = 0; i < 14; ++i) {
+      u32 w = 0;
+      memcpy(&w, m + i * 4, 4);
+      fprintf(stderr, " %u", w);
+    }
+    fprintf(stderr, "\n");
+    last_mb = mb;
+  } else if (head != last_head || tail != last_tail) {
+    fprintf(stderr, "[mbx] %s mb=%u head=%u tail=%u\n", when, mb, head, tail);
+  }
+  last_head = head;
+  last_tail = tail;
+}
+
 int weblox_deferred_pump(w2c_WebClient* inst) {
   if (!inst) inst = weblox_fiber_instance();
   if (!inst) return 0;
@@ -306,8 +378,12 @@ int weblox_deferred_pump(w2c_WebClient* inst) {
     weblox_runtime_state saved;
     weblox_runtime_capture(&saved);
     wasm_rt_trap_t caught = wasm_rt_impl_try();
-    if (caught == WASM_RT_TRAP_NONE)
+    if (caught == WASM_RT_TRAP_NONE) {
+      weblox_asm_const_run_pending();
+      weblox_mailbox_probe(inst, "before");
       w2c_WebClient_0x5Femscripten_check_mailbox(inst);
+      weblox_mailbox_probe(inst, "after");
+    }
     weblox_runtime_restore(&saved);
   }
 

@@ -23,9 +23,15 @@ int weblox_deferred_service(w2c_WebClient* inst, wasm_rt_trap_t* trap);
 // units of work performed.  Intended to be called from main.c's loop.
 int weblox_deferred_pump(w2c_WebClient* inst);
 
+// Diagnostic mailbox-ring probe (no-op unless WC_MBX_LOG=1).
+void weblox_mailbox_probe(w2c_WebClient* inst, const char* when);
+
 
 // A worker posted to the main thread's mailbox: drain it on the next pump.
 void weblox_deferred_mailbox(void);
+
+// `target == self` mailbox post: defer on main, mark this worker's own turn.
+void weblox_deferred_mailbox_local(void);
 
 // Worker-safe-point mailbox drain, called from emscripten_get_now.  A blocking
 // worker never reaches the host loop, so posted messages must be checked here.

@@ -104,10 +104,13 @@ and every one of the 350 entries is accounted for.
 
 `tools/gen_stubs.py` proves **symbol coverage**: every import the module declares
 has a definition. It does not compare behaviour, so "0 stubs" says nothing about
-whether the C does what the JS does. A 2026-12-03 pass built one row per import
-by parsing `We` and matching each value (through its alias chain) to a C body,
-but that pass used a throwaway AST script; the reusable
-tool is still not committed.
+whether the C does what the JS does. `tools/import_map.py <WebClient.js>
+<WC.h>` now emits the reusable mapping: one row per `env` import (name, the
+resolved JS body and size, the C definition file/line and body size), plus the
+JS bodies at least `--min` bytes. Against the pinned 0.749 pair it maps
+**342/342** `env` functions with **0** unresolved JS values and **0** missing C
+definitions; the full table and the 67 bodies at least 250 B are in
+[IMPORT-MAP.md](IMPORT-MAP.md).
 
 Byte size is not a fidelity metric — C is much denser than minified JS — but a
 large JS body with a tiny C body is a reason to read both. Measured on the 0.749
@@ -163,9 +166,26 @@ Other large-body candidates read so far, and why the byte ratio is not a gap:
 ignores the `share` flag; there is no native share prompt. That is a deliberate
 reduction (the browser UI cannot exist), not a silent stub.
 
-The audit tool is still not written: `tools/import_map.py <WebClient.js> <WC.h>`
-would emit one row per import (name, `WC.h` signature, JS body, C definition and
-file), and that output is what a port is checked against.
+### Functional comparison (2026-12-04)
+
+Reading the resolved bodies, not just their sizes, found one wrong value and a
+small set of reductions. Everything else reviewed is either a thin forward to an
+equivalent native API or a browser-UI path the engine does not need here.
+
+| Import | JS | C | Verdict |
+| --- | --- | --- | --- |
+| `emscripten_get_now`, `clock_time_get` (clocks 1-3) | `performance.timeOrigin + performance.now()`: epoch milliseconds | elapsed milliseconds since host start (clocks 1-3 added 1000 ms) | **wrong value, fixed 2026-12-04**: C now returns epoch ms and clock 1-3 the same instant in ns |
+| `_emscripten_receive_on_main_thread_js` | awaits the closure's promise and reports through `_emscripten_run_js_on_main_thread_done` | calls that completion inline with the synchronous result | an async closure would complete too early; never exercised in the measured runs |
+| `emscripten_asm_const_int_sync_on_main_thread` | suspends the worker (JSPI) until main runs the closure | blocks the worker on a semaphore (20 s cap) while main drains the queue | same ordering, different suspension mechanism |
+| `js_linking_open_url` | returns `2` when it shows the "open in a new tab" prompt | returns only `0`/`1`, `SDL_OpenURL` | no DOM prompt exists; the engine only treats nonzero as success |
+| `setup_font` | loads a `FontFace` into `document.fonts` | stores family/weight/size/italic for the native text state | the engine renders its own text; the DOM font is only for the browser input overlay |
+| `glBindBuffer`, `glGetProgramiv`, `glGetShaderiv`, `glDrawElements` | maintains a WebGL object-name map and computes `*_MAX_LENGTH` from active uniforms | forwards to native GL/GLES | equivalent on native GL, where those enums and real names exist; no browser name map needed |
+| `schedule_main_loop` | MessageChannel loop with a 1 ms floor | host pump turns every frame | documented reduction, same turn source |
+| `rbx_opfs_*` | caches `SyncAccessHandle`s and async directory handles | opens/reads the file per call | same observable listing/read/write results; different caching |
+
+The byte-size table is only an ordering for that reading. A small C body is not
+a proof of parity, and the rows marked "not exercised" are exactly that: no
+measured run has called them with an asynchronous closure.
 
 ## Time and timezone
 

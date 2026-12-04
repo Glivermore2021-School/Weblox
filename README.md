@@ -1732,6 +1732,111 @@ import without its JSPI `sig` property stalls the engine before
 those imports must preserve it. Details:
 [`docs/JOIN.md`](docs/JOIN.md#the-deno-client-joins-ours-stops-one-step-earlier-2026-12-04).
 
+### The WasmRna gate is one settings-driven byte (2026-12-04)
+
+The 0.749 host never created the WasmRna thread (`start=138141`) and never
+logged `Initialized WasmRna`; the Deno client does both ~1.5 s in. The gate is
+a single guest byte at **8798260** (`WC_0.c:2710599`, its only reader): the
+engine sets it itself while `LoadFlags` parses the fetched `WebClientApp`
+settings. The host's built-in 206-byte stub leaves it 0. With the **live** blob
+(`clientsettingscdn.roblox.com/v2/settings/application/WebClientApp`,
+1,450,045 B, 25,098 flags, `LoadFlags` 438.7 ms) the engine sets the byte, the
+host creates `start=138141` and logs `[DFLog::RbxTransportWasmRna] Initialized
+WasmRna`. `WC_FORCE_RNA_FLAG=1` (`src/thread.c`, diagnostic only) reproduces
+the thread without the blob.
+
+The same blob sets `FFlagWasmPreferWebGPU=True`, and the host has no browser
+WebGPU device: the engine logs `Mode 4 failed: WebGPU browser device was not
+initialized`, `RenderView is NULL`, `[gl] draws=0 clears=0`. Overriding the
+flag to `False` (what WasmPlayer does from a `renderer=webgl` URL) restores
+WebGL: `draws=464 clears=305` in a 30 s run.
+
+Even with WasmRna up and WebGL drawing, the host still makes **zero** engine
+HTTP requests: `[http]` shows only the host's own `users.roblox.com` GET. The
+Deno client's own wasm issues `POST https://gamejoin.roblox.com/v1/join-game`
+before `submitStartGameTask`, so the engine performs the join, not a page
+bundle. Details:
+[`docs/JOIN.md`](docs/JOIN.md#the-wasmrna-gate-and-the-missing-first-fetch-2026-12-04).
+
+### A main-thread futex wait dropped guest word changes (fixed, 2026-12-04)
+
+`Atomics.waitAsync` returns a promise; `src/atomics.c` blocked the main thread
+and woke only on `weblox_atomic_notify`, never re-reading the guest word. A
+mailbox post (`want=0x8000000a`, address `15955912`) changes the word and wakes
+no host waiter, so the main thread sat until an unrelated timeout: the patch
+deserialize → Lua-script gap was 10.8 s against the oracle's 2.1 s. The
+blocking path now returns 0 when the guest word differs from `want`, the rule
+the parked-fibre pump already used. Measured in a 30 s run: 145 `[futex]`
+waits, 120 parks and 120 pump wakes, `join: initialized dm` at **15.3 s**
+(18.8 s before the fix; oracle 6.8 s), `draws=1026 clears=618`.
+
+The realtime socket is not the gate either: the oracle's `userhub` WebSocket
+errors out immediately and the engine still joins, while the host's completes
+the upgrade and the engine then waits 16 s for a SignalR handshake that never
+arrives. `WC_WS_FAIL=1` (`src/websocket.c`, diagnostic) reproduces the
+oracle's failure mode without changing the join.
+
+- **A parked worker's instance must stay alive (fixed).** When a worker's start
+  routine raises `emscripten_exit_with_live_runtime`, `src/thread.c` logged
+  `start root parked` and then freed the instance, the wasm thread and the
+  host thread. The WasmRna worker (`start=138141`) does exactly this at ~1.6 s,
+  so it was destroyed right after `Initialized WasmRna` and no later mailbox
+  task could ever reach it. Parked roots now keep the instance and service the
+  worker mailbox (`weblox_worker_pump_mailbox`) until the root is done;
+  measured in a 30 s run, `start root parked … servicing mail` is followed by
+  the worker staying alive to process exit. This does not yet produce the
+  join by itself.
+- **A silent WebSocket still joins in the oracle (control).** With
+  `WC_FAKE_WS=1 WC_FAKE_WS_SILENT=1` (the fake socket creates and registers
+  callbacks but never fires open, error, message or close), the oracle still
+  issues `matchmaking-api/v1/client-status` at **3.8 s**, `gamejoin/v1/join-game`
+  and logs `join: initialized dm` at **5.0 s**, `joinGameSucceeded` shortly
+  after. The WebSocket is therefore not on the join path; earlier attempts to
+  wake the host by replaying the oracle's socket events cannot work.
+- **The first request is started by a worker→worker mailbox post.** In the
+  oracle the first `client-status` call runs inside `check_mailbox` on thread
+  `65708112` after that thread receives `{cmd:4}` from worker `30968896`:
+  `[mbx~] _emscripten_notify_mailbox_postmessage 65708112,30968896`, then
+  `[mbx2~] worker->main` and `[mbx2~] main->worker`, then
+  `dispatchWorkerMessage → nr → check_mailbox → emscripten_start_fetch`. The
+  host never makes a post whose target is a worker TCB; its mailbox log only
+  ever shows `target=15950528` (main), so the request-building worker is never
+  woken. That is the current blocker, not the socket and not WasmRna. With a
+  60 s budget the host does reach `join: initialized dm` at 14.6 s and
+  `setStage: (stage:UGCGame)` at 15.0 s (2,734 turns), then stops at
+  `Waiting for an available server` with no engine `gamejoin` request. See
+  [docs/JOIN.md](docs/JOIN.md#a-workerworker-mailbox-wake-starts-the-first-request-2026-12-04).
+- **The `experience-signals-ingest` abort is normal.** The oracle logs the same
+  `HttpResponse(#1 …) time:1000.2ms (net:0.0ms) error:9 HttpError: Aborted` for
+  `apis.roblox.com/experience-signals-ingest/public/v1/events/single`, so the
+  host's 1 s abort is not a symptom of a missing network path.
+
+- **The import map is reproducible now (2026-12-04).** `tools/import_map.py`
+  resolves every `We` entry through its alias chain and joins it to a C
+  definition: **342/342** `env` functions, 0 unresolved JS values, 0 missing C
+  bodies, 67 JS bodies at least 250 B. The full table is
+  [docs/IMPORT-MAP.md](docs/IMPORT-MAP.md); the reading notes and reductions are
+  in [docs/IMPORTS.md](docs/IMPORTS.md#functional-comparison-2026-12-04).
+  Reading it found a wrong value: `emscripten_get_now` and `clock_time_get`
+  clocks 1-3 returned host-relative elapsed time, while `WebClient.js` uses
+  `performance.timeOrigin + performance.now()` (epoch ms). Both now return the
+  epoch instant; a 30 s run still turns 1,086 frames.
+- **A `target == self` mailbox post is a turn for the posting thread.**
+  `WebClient.js`'s `_s` runs `setTimeout(nr)` for `target == self`, but
+  `src/mailbox.c` filed every self-post on main's deferred ring. A worker's
+  self-post therefore ran `check_mailbox` against main's instance. Worker
+  self-posts are now marked on that worker and drained at its next safe point
+  (`weblox_deferred_mailbox_local`). The mailbox `self` argument matches the
+  caller's `pthread_self()` on every measured post (`WC_TLS_LOG=1`).
+- **Worker TLS was not the join bug (corrected 2026-12-04).** The `main=1` on
+  the `[futex]` line is the main thread's own parked-root wait; every worker's
+  guest `pthread_self()` equals its TCB and its mailbox `self` matches. The
+  first worker (`start=153721`) still blocks in `memory.atomic.wait32` and
+  re-waits every ~1 s (`want=1,2,3,…`), never reaching the post +
+  `exit_with_live_runtime` that the oracle's same-`start` worker performs at
+  3.8 s. See
+  [docs/JOIN.md](docs/JOIN.md#worker-tls-is-correct-the-first-worker-never-dispatches-corrected-2026-12-04).
+
 ## Known constraints
 
 - **Two Windows portability bugs, both caught by the gate.**

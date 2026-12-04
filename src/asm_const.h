@@ -14,4 +14,9 @@
 // small elapsed values instead of a time-since-boot timestamp.
 void weblox_asm_const_init(void);
 
+// Run closures that a worker proxied to the main thread (the page's
+// `emscripten_asm_const_*_on_main_thread` imports).  Must be called from the
+// main thread; a no-op elsewhere.
+void weblox_asm_const_run_pending(void);
+
 #endif  // WEBLOX_ASM_CONST_H

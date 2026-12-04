@@ -74,8 +74,10 @@ static void worker_entry_fn(void* arg) {
   wasm_rt_funcref_table_t* table = &w->inst.w2c_0x5F_indirect_function_table;
   if (w->start < table->size && table->data[w->start].func) {
     wasm_rt_funcref_t* entry = &table->data[w->start];
-    fprintf(stderr, "[thread] start root ptr=%u start=%u key=%u\n",
-            w->pthread_ptr, w->start, weblox_fiber_current_key());
+    fprintf(stderr, "[thread] start root ptr=%u start=%u key=%u rel=%td\n",
+            w->pthread_ptr, w->start, weblox_fiber_current_key(),
+            (ptrdiff_t)((uintptr_t)entry->func -
+                        (uintptr_t)&w2c_env_emscripten_asm_const_int));
     ((void (*)(void*, u32))entry->func)(entry->module_instance, w->arg);
   } else {
     fprintf(stderr, "[thread] bad start index %u\n", w->start);
@@ -121,6 +123,13 @@ static int SDLCALL worker_main(void* param) {
     w2c_WebClient_0x5Femscripten_tls_init(&w->inst);
     weblox_runtime_restore(&saved);
   }
+  // WC_TLS_LOG: does the guest's own pthread_self() see this worker's TCB?
+  // The engine keys its thread dispatch on that value; if it reads the main
+  // TCB here, a task meant for this worker is posted to main instead.
+  if (getenv("WC_TLS_LOG"))
+    fprintf(stderr, "[thread] tls ptr=%u pthread_self=%u inst=%p\n",
+            w->pthread_ptr, w2c_WebClient_pthread_self(&w->inst),
+            (void*)&w->inst);
 
   // The page's worker glue arms the worker's mailbox before the start
   // routine: `cmd:2` is `_o(ptr), sn(ptr,0,0,1,0,0), U.threadInitTLS(),
@@ -159,10 +168,19 @@ static int SDLCALL worker_main(void* param) {
   } else if (weblox_root_done(root)) {
     weblox_root_free(root);
   } else {
-    // A worker has no host rAF pump.  Never destroy a suspended coroutine:
-    // leaving it parked is safer than resuming into freed stack memory.
-    fprintf(stderr, "[thread] start root parked ptr=%u start=%u\n",
+    // The page's worker stays alive after `await mo(start_routine,arg)`
+    // suspends: its event loop keeps delivering `cmd:4` mailbox turns.  This
+    // host used to log the parked root and then free the instance and exit, so
+    // the WasmRna worker (start=138141) died right after `Initialized
+    // WasmRna` and no later task could reach it.  Keep the thread and the
+    // instance alive and drain the worker's mailbox from here.
+    fprintf(stderr, "[thread] start root parked ptr=%u start=%u, servicing mail\n",
             w->pthread_ptr, w->start);
+    while (!weblox_root_done(root)) {
+      weblox_worker_pump_mailbox();
+      SDL_Delay(1);
+    }
+    weblox_root_free(root);
   }
 
   wasm2c_WebClient_free(&w->inst);
@@ -177,6 +195,17 @@ u32 w2c_env_0x5F_pthread_create_js(struct w2c_env* env, u32 pthread_ptr,
       "w2c_env_0x5F_pthread_create_js", (u64)(uintptr_t)env, (u64)pthread_ptr, (u64)attr, (u64)start, (u64)arg);
   (void)env;
   (void)attr;
+  /* Diagnostic: the startup guard reads this guest byte before creating the
+   * WasmRna thread (the Deno oracle prints the same address at every
+   * __pthread_create_js).  Remove once the thread appears in this host. */
+  {
+    unsigned char* flag = (unsigned char*)guest_ptr(8798260u, 1);
+    fprintf(stderr, "[thread] flag8798260=%d\n", flag ? (int)*flag : -1);
+    /* WC_FORCE_RNA_FLAG=1 sets the startup gate the Deno oracle has at 1 by
+     * its second thread; without it the engine skips WasmRna init and never
+     * issues its own gamejoin.  Diagnostic only. */
+    if (flag && getenv("WC_FORCE_RNA_FLAG")) *flag = 1;
+  }
   worker* w = calloc(1, sizeof *w);
   if (!w) return 11;  // EAGAIN
   w->pthread_ptr = pthread_ptr;

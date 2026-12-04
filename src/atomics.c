@@ -124,6 +124,14 @@ static u32 wait_for_value(wasm_rt_shared_memory_t* memory, u32 address,
   unsigned char* bytes = guest_ptr(address, width);
   if (!bytes) wasm_rt_trap(WASM_RT_TRAP_OOB);
   if (!weblox_atomic_init()) wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+  if (!weblox_fiber_on_main_thread() &&
+      (getenv("WC_ATOM_LOG") || getenv("WC_TLS_LOG"))) {
+    w2c_WebClient* inst = weblox_fiber_instance();
+    fprintf(stderr,
+            "[futex] worker ptr=%u addr=%u want=%llu timeout=%lld\n",
+            inst ? w2c_WebClient_pthread_self(inst) : 0, address,
+            (unsigned long long)expected, (long long)timeout_ns);
+  }
 
   const int infinite = timeout_ns < 0;
   u64 deadline = infinite ? 0 : SDL_GetTicksNS() + (u64)timeout_ns;
@@ -148,8 +156,20 @@ static u32 wait_for_value(wasm_rt_shared_memory_t* memory, u32 address,
   *link = &wait;
 
   int interrupted = 0;
+  int changed = 0;
   wasm_rt_trap_t callback_trap = WASM_RT_TRAP_NONE;
   while (!wait.signaled) {
+    // The guest word is the authority: a wasm store plus a mailbox post can
+    // change it without ever reaching `weblox_atomic_notify` here (the
+    // mailbox import only wakes the JS target).  The parked-fibre path in
+    // weblox_atomic_pump() already watches the word; the blocking path has to
+    // as well, or a main-thread wait on the mailbox word (want=0x8000000a)
+    // stays parked until an unrelated 14-second timeout and the engine's
+    // join/RPC turns are delayed by that much.
+    if (load_word(bytes, width) != expected) {
+      changed = 1;
+      break;
+    }
     if (service_callbacks) {
       SDL_UnlockMutex(g_lock);
       SDL_PumpEvents();
@@ -199,6 +219,7 @@ static u32 wait_for_value(wasm_rt_shared_memory_t* memory, u32 address,
     fputs("[atom] event wait interrupted by window close\n", stderr);
     wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
   }
+  if (changed) return 0u;  // woken because the guest word moved
   return wait.signaled ? 0u : 2u;
 }
 
@@ -324,6 +345,24 @@ u32 weblox_atomic_notify(wasm_rt_shared_memory_t* memory, u32 address,
     if (getenv("WC_ATOM_LOG"))
       fprintf(stderr, "[atom] notify addr=%u woke=%u\n", address, woken);
   return woken;
+}
+
+// Wake any blocking waiter parked on `address` without a guest notify.  The
+// mailbox import needs this: a worker blocked in `memory.atomic.wait` on its
+// mailbox word never runs the guest's check_mailbox, so a post from the main
+// thread would sit in the ring forever (measured 2026-12-04: main never
+// signalled a worker's mailbox and the HTTP worker never issued a fetch).
+void weblox_atomic_wake_addr(u32 address) {
+  if (!g_lock) weblox_atomic_init();
+  if (!g_lock) return;
+  SDL_LockMutex(g_lock);
+  for (waiter* wait = g_waiters; wait; wait = wait->next) {
+    if (!wait->signaled && wait->address == address) {
+      wait->signaled = 1;
+      SDL_SignalCondition(wait->ready);
+    }
+  }
+  SDL_UnlockMutex(g_lock);
 }
 
 // Called by the host pump after every turn.  Resuming a fibre runs wasm, so

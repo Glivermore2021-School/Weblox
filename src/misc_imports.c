@@ -81,27 +81,8 @@ void w2c_env_0x5Femscripten_log_formatted(struct w2c_env* env, u32 format,
   fprintf(stderr, "[log ] %s\n", guest_str(format));
 }
 
-f64 w2c_env_0x5Femscripten_receive_on_main_thread_js(
-    struct w2c_env* env, u32 index, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5,
-    u32 a6) {
-  WEBLOX_IMPORT_TRACE_CALL("w2c_env_0x5Femscripten_receive_on_main_thread_js",
-                           (u64)(uintptr_t)env, (u64)index, (u64)a1, (u64)a2,
-                           (u64)a3, (u64)a4, (u64)a5, (u64)a6);
-  // The measured runs never call this: a 400-turn and an 800-turn run both
-  // log no `[main]` line, and the engine's main-thread tasks arrive through
-  // `emscripten_check_mailbox` instead.  Keep the type-correct signature so
-  // a caller that does post one sees a no-op rather than a jump through a
-  // stale funcref.
-  (void)env;
-  (void)index;
-  (void)a1;
-  (void)a2;
-  (void)a3;
-  (void)a4;
-  (void)a5;
-  (void)a6;
-  return 0.0;
-}
+/* `_emscripten_receive_on_main_thread_js` lives in asm_const.c next to the
+ * `Gr` closure dispatch it feeds; see the comment there. */
 
 void w2c_env_0x5Femscripten_runtime_keepalive_clear(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_0x5Femscripten_runtime_keepalive_clear",

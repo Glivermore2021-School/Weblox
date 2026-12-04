@@ -12,6 +12,8 @@
 #include "asm_const.h"
 #include "guest.h"
 #include "abort_debug.h"
+#include "deferred.h"
+#include "fibers.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -141,10 +143,7 @@ static void unknown(u32 key, int argc) {
 
 /* ----------------------------------------------------------------- dispatch -- */
 
-static double eval(u32 key, u32 sigp, u32 argbuf) {
-  Arg a[ARG_MAX];
-  int n = argbuf ? decode(sigp, argbuf, a) : 0;
-
+static double eval_args(u32 key, const Arg* a, int n) {
   /* The key is an index into the `Gr` closure table in WebClient.js for the
    * pinned build, not a wasm index, and the table changes every client build.
    * The 1ef keys below are 55 entries, 9,098,847-9,120,436; the live
@@ -324,8 +323,121 @@ static double eval(u32 key, u32 sigp, u32 argbuf) {
   }
 }
 
+static double eval(u32 key, u32 sigp, u32 argbuf) {
+  Arg a[ARG_MAX];
+  int n = argbuf ? decode(sigp, argbuf, a) : 0;
+  return eval_args(key, a, n);
+}
+
+/* -------------------------------------------- worker -> main JS calls -- */
+/* `_emscripten_receive_on_main_thread_js` is how the engine runs a page-side
+ * closure on the main thread from a worker (or from the mailbox drain).
+ * WebClient.js implements it as `ms`:
+ *
+ *   function ms(index, func, callerThread, argBytes, argsPtr, cbFn, cbArg) {
+ *     // every argument is two 8-byte slots: an i64 tag, then the value;
+ *     // tag != 0 means an integer, tag == 0 means an f64.
+ *     var f = func ? Gr[func] : U_[index];
+ *     var r = f(...args);
+ *     if (cbFn) r.then(v => run_js_on_main_thread_done(cbFn, cbArg, v));
+ *     return r;
+ *   }
+ *
+ * `func` is a key in the same `Gr` closure table that asm_const dispatch
+ * already implements, and `U_` is the page's 48-entry table of pthread/browser
+ * helpers (`kr`, `_proc_exit`, `pthread_create`, websocket, canvas, ...).
+ * The old stub returned 0 and dropped every proxied call; that is why the
+ * engine's HTTP worker never reached `emscripten_start_fetch` (measured
+ * 2026-12-04: no `[http]` line from the engine in 30-40 s runs). */
+
+/* One log line per distinct closure key, so a long run stays readable. */
+#define RECV_SEEN_MAX 64
+static u32 g_recv_seen[RECV_SEEN_MAX];
+static int g_recv_count;
+
+static void recv_note(u32 key, int argc) {
+  for (int i = 0; i < g_recv_count; ++i)
+    if (g_recv_seen[i] == key) return;
+  if (g_recv_count < RECV_SEEN_MAX) g_recv_seen[g_recv_count++] = key;
+  fprintf(stderr, "[main] js key=%u argc=%d\n", key, argc);
+}
+
+/* U_ indices are fixed by the pinned WebClient.js; only the entries with an
+ * effect a native host can reproduce are handled here.  Everything else is a
+ * browser/UI syscall the engine also issues through its own imports. */
+static double recv_thread_op(u32 index, const Arg* a, int n) {
+  switch (index) {
+    case 1: /* _proc_exit */
+      fprintf(stderr, "[main] proc_exit(%d)\n", n ? arg_int(&a[0]) : 0);
+      break;
+    case 2: /* pthread_create(thread_ptr, attr, start, arg) */
+      if (n >= 4) {
+        extern u32 w2c_env_0x5F_pthread_create_js(struct w2c_env*, u32, u32, u32, u32);
+        extern struct w2c_env g_env;
+        return (double)w2c_env_0x5F_pthread_create_js(
+            &g_env, a[0].v.i, a[1].v.i, a[2].v.i, a[3].v.i);
+      }
+      break;
+    default:
+      break;
+  }
+  fprintf(stderr, "[main] thread-op index=%u argc=%d\n", index, n);
+  return 0.0;
+}
+
+f64 w2c_env_0x5Femscripten_receive_on_main_thread_js(
+    struct w2c_env* env, u32 index, u32 func, u32 caller, u32 arg_bytes,
+    u32 args_ptr, u32 cb_fn, u32 cb_arg) {
+  (void)env;
+  (void)caller;
+  Arg a[ARG_MAX];
+  int n = 0;
+  u32 p = args_ptr;
+  const u64 end = (u64)args_ptr + arg_bytes;
+  while (n < ARG_MAX && p && (u64)p + 16 <= end) {
+    const unsigned char* src = guest_ptr(p, 16);
+    if (!src) break;
+    u64 tag = 0;
+    u64 value = 0;
+    memcpy(&tag, src, 8);
+    memcpy(&value, src + 8, 8);
+    memset(&a[n], 0, sizeof a[n]);
+    if (tag) {
+      a[n].kind = A_I64;
+      a[n].v.j = value;
+    } else {
+      a[n].kind = A_F64;
+      memcpy(&a[n].v.d, src + 8, 8);
+    }
+    ++n;
+    p += 16;
+  }
+
+  double result = 0.0;
+  if (func) {
+    if (getenv("WC_RECV_LOG")) recv_note(func, n);
+    result = eval_args(func, a, n);
+  } else {
+    result = recv_thread_op(index, a, n);
+  }
+
+  /* The glue resolves a JS promise and reports the value through
+   * `_emscripten_run_js_on_main_thread_done`; a native call returns at once,
+   * so deliver the same notification inline. */
+  if (cb_fn) {
+    w2c_WebClient* inst = weblox_instance;
+    if (inst)
+      w2c_WebClient_0x5Femscripten_run_js_on_main_thread_done(inst, cb_fn,
+                                                              cb_arg, result);
+  }
+  return result;
+}
+
 u32 w2c_env_emscripten_asm_const_int(struct w2c_env* env, u32 key, u32 sig,
                                      u32 buf) {
+  if (getenv("WC_ASM_LOG"))
+    fprintf(stderr, "[asmc] int key=%u main=%d\n", key,
+            weblox_fiber_on_main_thread());
   WEBLOX_IMPORT_TRACE_CALL(
       "w2c_env_emscripten_asm_const_int", (u64)(uintptr_t)env, (u64)key, (u64)sig, (u64)buf);
   (void)env;
@@ -340,12 +452,98 @@ f64 w2c_env_emscripten_asm_const_double(struct w2c_env* env, u32 key, u32 sig,
   return eval(key, sig, buf);
 }
 
+/* ------------------------------------ asm consts that must run on main -- */
+/* WebClient.js implements both imports through `qn(e,r,n,t)`:
+ *
+ *   E ? M(0, e, t, ...a) : Gr[e](...a)
+ *
+ * On a worker (`E`) the closure is proxied to the main thread and the worker
+ * suspends until the promise resolves; only on the main thread does it run
+ * inline.  Running it inline on the worker instead skips the main-thread
+ * context the closure expects and, for the key that starts the network
+ * stack, leaves the engine with no `emscripten_start_fetch` at all
+ * (measured 2026-12-04: the oracle's first `_emscripten_receive_on_main_thread_js`
+ * is the worker's sync-on-main const, immediately followed by the
+ * `matchmaking-api/v1/client-status` fetch). */
+typedef struct main_const {
+  struct main_const* next;
+  u32 key, sig, buf;
+  SDL_Semaphore* done;  /* NULL = fire-and-forget async call */
+  u32 result;
+} main_const;
+
+static SDL_Mutex* g_main_lock;
+static main_const* g_main_head;
+static main_const* g_main_tail;
+
+static void main_const_push(main_const* c) {
+  if (!g_main_lock) g_main_lock = SDL_CreateMutex();
+  if (!g_main_lock) return;
+  SDL_LockMutex(g_main_lock);
+  if (g_main_tail)
+    g_main_tail->next = c;
+  else
+    g_main_head = c;
+  g_main_tail = c;
+  SDL_UnlockMutex(g_main_lock);
+}
+
+/* Drain on the main thread.  Called from the deferred pump and from the
+ * mailbox service path, so a worker's sync call also completes while main is
+ * parked in a futex wait that services callbacks. */
+void weblox_asm_const_run_pending(void) {
+  if (!weblox_fiber_on_main_thread() || !g_main_lock) return;
+  for (;;) {
+    SDL_LockMutex(g_main_lock);
+    main_const* c = g_main_head;
+    if (c) {
+      g_main_head = c->next;
+      if (!g_main_head) g_main_tail = NULL;
+    }
+    SDL_UnlockMutex(g_main_lock);
+    if (!c) break;
+    fprintf(stderr, "[asm] main-run key=%u\n", c->key);
+    const u32 result = (u32)eval(c->key, c->sig, c->buf);
+    if (c->done) {
+      c->result = result;
+      SDL_SignalSemaphore(c->done);
+    } else {
+      free(c);
+    }
+  }
+}
+
 u32 w2c_env_emscripten_asm_const_int_sync_on_main_thread(struct w2c_env* env,
                                                          u32 key, u32 sig,
                                                          u32 buf) {
   WEBLOX_IMPORT_TRACE_CALL(
       "w2c_env_emscripten_asm_const_int_sync_on_main_thread", (u64)(uintptr_t)env, (u64)key, (u64)sig, (u64)buf);
-  return w2c_env_emscripten_asm_const_int(env, key, sig, buf);
+  (void)env;
+  fprintf(stderr, "[asm] sync key=%u main=%d\n", key,
+          weblox_fiber_on_main_thread());
+  if (weblox_fiber_on_main_thread())
+    return w2c_env_emscripten_asm_const_int(env, key, sig, buf);
+  main_const* c = (main_const*)calloc(1, sizeof *c);
+  if (!c) return 0;
+  c->key = key;
+  c->sig = sig;
+  c->buf = buf;
+  c->done = SDL_CreateSemaphore(0);
+  main_const_push(c);
+  weblox_deferred_mailbox();
+  u32 result = 0;
+  if (c->done) {
+    /* The closure reads its arguments from the worker's stack, which the
+     * blocked worker keeps alive; the wait is bounded so a main thread that
+     * traps cannot wedge the whole client. */
+    if (!SDL_WaitSemaphoreTimeout(c->done, 20000))
+      fprintf(stderr, "[asm] main-run timeout key=%u\n", key);
+    else
+      result = c->result;
+    SDL_DestroySemaphore(c->done);
+  }
+  free(c);
+  return result;
 }
 
 void w2c_env_emscripten_asm_const_async_on_main_thread(struct w2c_env* env,
@@ -353,5 +551,18 @@ void w2c_env_emscripten_asm_const_async_on_main_thread(struct w2c_env* env,
                                                        u32 buf) {
   WEBLOX_IMPORT_TRACE_CALL(
       "w2c_env_emscripten_asm_const_async_on_main_thread", (u64)(uintptr_t)env, (u64)key, (u64)sig, (u64)buf);
-  (void)w2c_env_emscripten_asm_const_int(env, key, sig, buf);
+  (void)env;
+  fprintf(stderr, "[asm] async key=%u main=%d\n", key,
+          weblox_fiber_on_main_thread());
+  if (weblox_fiber_on_main_thread()) {
+    (void)eval(key, sig, buf);
+    return;
+  }
+  main_const* c = (main_const*)calloc(1, sizeof *c);
+  if (!c) return;
+  c->key = key;
+  c->sig = sig;
+  c->buf = buf;
+  main_const_push(c);
+  weblox_deferred_mailbox();
 }

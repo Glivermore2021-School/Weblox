@@ -36,6 +36,10 @@ u32 weblox_atomic_wait_js(wasm_rt_shared_memory_t* memory, u32 address,
 // the host stack; safe to call from any thread (no-ops off the main thread).
 void weblox_atomic_pump(void);
 
+// Wake blocking waiters on one guest word (any memory).  Used by the mailbox
+// import when a host-side post must release a worker parked on its mailbox.
+void weblox_atomic_wake_addr(u32 address);
+
 int weblox_atomic_init(void);   // idempotent; returns 1 on success
 void weblox_atomic_free(void);  // safe to call more than once
 

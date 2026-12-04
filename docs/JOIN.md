@@ -1253,3 +1253,146 @@ removed; workers still get only `_emscripten_thread_init`/`_tls_init`, as
 before. A live snapshot at 12 s shows each `weblox-worker` parked in
 `wait_for_value` (futex) inside `w2c_WebClient_f401`, so the engine's own
 threads are waiting, not blocked in the host.
+
+### The WasmRna gate and the missing first fetch (2026-12-04)
+
+Thread lists, oracle `[pth]` against host `[thread]`: the oracle creates
+`153721`, `531` ×8, **`138141`** (WasmRna, ~1.5 s), `153932` (experience
+coordinator) and `155887` near the join. The host creates `153721`, `531` ×8
+and `153932` — no `138141`, no `Initialized WasmRna`.
+
+That thread is gated by one guest byte at **8798260**. It is read in exactly
+one place (`WC_0.c:2710599`); when it is not 1 the engine skips the block that
+builds the WasmRna singleton and calls `__pthread_create_js`. The engine writes
+the byte itself while `LoadFlags` parses settings:
+
+| Settings source | Bytes | `applicationSettings` keys | `LoadFlags` | byte 8798260 | `start=138141` |
+| --- | --- | --- | --- | --- | --- |
+| host stub in `src/prepare.c` | 206 | 3 | 19.8 ms | 0 | no |
+| stale cached blob (2026-11-25) | — | 24,588 | 474.4 ms | 0 | no |
+| live `WebClientApp` blob | 1,450,045 | 25,098 | 438.7 ms | 1 | **yes** |
+
+The live blob is `GET https://clientsettingscdn.roblox.com/v2/settings/application/WebClientApp`
+with the Chrome 158 UA. `WC_FORCE_RNA_FLAG=1` (`src/thread.c`) writes the byte
+from the host and reproduces the thread without the blob, which is how the
+gate was proven.
+
+The blob also carries `FFlagWasmPreferWebGPU=True`. With it, the engine takes
+the WebGPU path and has no device: `Mode 4 failed: WebGPU browser device was
+not initialized`, `RenderView is NULL`, `[gl] draws=0 clears=0`. WasmPlayer
+pins `FFlagWasmPreferWebGPU` from the `renderer` URL parameter; overriding it
+to `False` and re-running gives WasmRna at 2.7 s, `draws=464 clears=305`.
+
+##### What the engine actually sends
+
+URLs read from the oracle's `emscripten_fetch_t` (`[fetch~]`: URL at +8,
+method at attributes +108), in order:
+`apis.roblox.com/matchmaking-api/v1/client-status`,
+`apis.roblox.com/realtime-replay-api/v1/config`,
+`ephemeralcounters.api.roblox.com/v1.1/Counters/BatchIncrement`,
+**`gamejoin.roblox.com/v1/join-game`**,
+`assetdelivery.roblox.com/v3/assets/prewarm`, then
+`experience-signals-ingest`, `ecsv2.roblox.com/client/pbe`,
+`economy.roblox.com`, `thumbnails.roblox.com`, `contentdelivery.roblox.com`.
+The gamejoin POST precedes `UgcExperienceController: submitStartGameTask`
+(7.99 s in the measured run), so the engine performs the join itself.
+
+The host calls **none** of them: `[http]` in a 30–40 s run contains only the
+host's own `GET users.roblox.com/v1/users/authenticated`. `WC_PREJOIN=off`
+changes nothing, so the injected `joinScript`/`jobId` keys are not what
+suppresses the engine's request.
+
+##### The canvas is black in the oracle too
+
+Frames dumped from the Deno client with `WC_DUMP=1`: at 4 s (800×600) and
+12 s (1366×701) the images contain **0 non-black samples** (~5,000 and ~9,900
+sampled pixels). "Joining server" / "Waiting for an available server" is the
+page's DOM overlay (`window.__onEngineLoadingStatus`), not engine canvas
+output. A black window before `join:` is faithful in both clients.
+
+##### Realtime socket
+
+The oracle's `wss://realtime-signalr.roblox.com/userhub/?id=` fails at once
+(`ws: 0 … WebSocket error`) and SignalR reconnects four times while the join
+proceeds. The host's upgrade succeeds, the engine sends no SignalR handshake,
+and `join: initialized dm` is delayed until the handshake times out (16 s).
+`WC_WS_FAIL=1` makes `emscripten_websocket_new` fail like the oracle; the join
+timing does not improve, so the socket is a symptom, not the gate.
+
+## A worker→worker mailbox wake starts the first request (2026-12-04)
+
+Measured 2026-12-04 against `version-aef21dbbee1e453e-RobloxWebClient` on both
+clients. This replaces the earlier working assumption that the engine's first
+fetch was woken by a WebSocket event.
+
+### The socket is not on the join path (control)
+
+`build/deno-old/main.ts` gained `WC_FAKE_WS_SILENT=1`: the fake socket is
+created and receives its callbacks, but never fires `open`, `error`, `message`
+or `close`. The oracle still joined:
+
+```
+[fetch~]  https://apis.roblox.com/matchmaking-api/v1/client-status   (3.8 s)
+[fetch~]  https://gamejoin.roblox.com/v1/join-game
+UgcExperienceController: join: initialized dm                        (5.0 s)
+[LIFECYCLE] joinGameSucceeded
+```
+
+So the host does not need to replay socket events to start the network; the
+earlier WS work (event layout, connect-only retention, mailbox dispatch) was
+necessary for the SignalR path but is not the join gate.
+
+### What actually starts the first request
+
+The oracle's first fetch runs inside `check_mailbox` on a worker after a
+worker→worker post:
+
+```
+[mbx~] _emscripten_notify_mailbox_postmessage 65708112,30968896
+[mbx2~] worker->main {"cmd":4,"target":65708112}
+[mbx2~] main->worker {"cmd":4,"target":65708112}
+...
+dispatchWorkerMessage -> nr -> check_mailbox -> emscripten_start_fetch
+```
+
+`65708112` is the target worker's TCB, `30968896` the posting worker's. The
+post is made from the posting worker's start routine immediately before
+`emscripten_exit_with_live_runtime`. `[mbx2~]` is a temporary tracer in
+`page/env.ts` around the engine `Worker` shim; it saw exactly one such post in
+a 15 s run.
+
+The host never logs a post whose target is a worker TCB: all of them are
+`target=15950528` (main). Consequently no worker ever runs the
+request-building fiber and `emscripten_start_fetch` is never imported by the
+engine (the only `[http]` line is the host's own `users.roblox.com` probe).
+
+### The parked-worker free bug (fixed)
+
+`src/thread.c` used to free a worker's instance and wasm thread when its root
+parked. The WasmRna worker (`start=138141`) parks at ~1.6 s right after
+`Initialized WasmRna`; it was destroyed at that moment. Parked roots now keep
+the instance and run a service loop over that worker's mailbox. A 30 s run
+shows `start root parked … servicing mail` and the thread surviving to process
+exit. This is necessary but not sufficient for the join.
+
+### Worker TLS is correct; the first worker never dispatches (corrected 2026-12-04)
+
+The earlier note in this file read the `[futex] … main=1` line as a worker wait
+and suspected the fibre/TLS bookkeeping. That was wrong. The line is the **main**
+thread's own `memory.atomic.wait32` (the parked root's fibre), and `main=1` is
+the correct answer for it. Measured with `WC_TLS_LOG=1` on a 20 s run: every
+worker's guest `pthread_self()` equals the TCB passed to
+`_emscripten_thread_init`, and `_emscripten_notify_mailbox_postmessage`'s `self`
+equals `pthread_self()` on every call.
+
+What is still measured is the dispatch gap. The host's first worker
+(`start=153721`, TCB `30999168`) never leaves its start routine: it blocks in
+`memory.atomic.wait32` on guest address `19757388` (that run's layout) with a
+~1 s timeout and re-waits with `want=1`, `want=2`, `want=3`, … on every retry
+(4,481 `want=3` retries logged 18 s into a 20 s run). It never calls `_emscripten_notify_mailbox_postmessage` and never
+reaches `emscripten_exit_with_live_runtime`. The oracle's same-`start` worker
+(`30968896`) posts `_s(65708112, 30968896)` at 3.8 s and exits with the live
+runtime. The host's only posts are `_s(main, main)` (the engine's local mailbox
+turn) and worker→main; there is no main→worker post, so the HTTP worker
+(`start=153932`) is created and then never given the request. The `start=153932`
+root also never parks or finishes in a 60 s run.

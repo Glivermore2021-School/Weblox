@@ -4,6 +4,7 @@
 // The main thread never blocks (Chrome delivers the ring as a message and
 // returns to wasm immediately), so it just pumps the deferred queue.
 #include "deferred.h"
+#include "atomics.h"
 #include "fibers.h"
 #include "guest.h"
 
@@ -79,6 +80,10 @@ int weblox_mailbox_signal(u32 id) {
   box->sig = 1;
   SDL_SignalCondition(box->cond);
   SDL_UnlockMutex(box->lock);
+  // The guest's mailbox word is the pthread struct itself (WebClient.js's
+  // `Fr(e)` arms `Atomics.waitAsync(m, e>>>2, e)`).  A worker's event loop
+  // parks there in wasm; the post must release it so it runs check_mailbox.
+  weblox_atomic_wake_addr(id);
   return 1;
 }
 
@@ -124,13 +129,30 @@ void w2c_env_0x5Femscripten_thread_mailbox_await(struct w2c_env* env, u32 p) {
 void w2c_env_0x5Femscripten_notify_mailbox_postmessage(struct w2c_env* env,
                                                        u32 target, u32 self) {
   (void)env;
-  fprintf(stderr, "[mailbox] notify target=%u self=%u\n", target, self);
-  if (!target || target == g_main_id || weblox_fiber_on_main_thread()) {
+  fprintf(stderr, "[mailbox] notify target=%u self=%u main=%d\n", target, self,
+          weblox_fiber_on_main_thread());
+  if (getenv("WC_TLS_LOG")) {
+    w2c_WebClient* inst = weblox_fiber_instance();
+    u32 pself = inst ? w2c_WebClient_pthread_self(inst) : 0;
+    fprintf(stderr, "[mailbox] pself=%u self=%u match=%d\n", pself, self,
+            pself == self);
+  }
+  /* WebClient.js's `_s(target, self)`:
+   *   target == self -> setTimeout(run_check_mailbox)   (local turn)
+   *   target == main -> postMessage to main, main drains main's ring
+   *   otherwise      -> postMessage to that worker
+   * The old code drained main's ring whenever the caller was on main, so a
+   * main -> worker post never reached the worker and the HTTP worker never
+   * ran the first fetch (measured 2026-12-04).  `target == self` on a worker
+   * is the same mistake in the other direction: it queued a main-ring turn,
+   * so check_mailbox ran against main's instance instead of the poster's.
+   * Those turns are now filed with the caller thread and drained there. */
+  if (!target || target == g_main_id) {
     weblox_deferred_mailbox();
     return;
   }
   if (target == self) {
-    weblox_mailbox_signal(target);
+    weblox_deferred_mailbox_local();
     return;
   }
   weblox_mailbox_signal(target);
