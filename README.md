@@ -195,11 +195,15 @@ Added 2026-12-03. Measured with `curl` and by reading the page's own chunk:
 `window.location.replace("https://www.roblox.com/games/start?<query>&wasmRedirect=1")`
 and returns — the engine is never started. The bounce is client-side and one
 `fetch` deep. `tools/cdp_join.py` answers that request with
-`Fetch.fulfillRequest` — the same answer an MV3 content script used to give in
-a hand-loaded Chrome; that extension was removed on 2026-12-03 — and the page
-then boots and joins. That gate belongs to the page, not the host: `src/` has
-no reference to `guac-v2`, `playtest-access` or `hasAccess` (measured
-2026-12-03), so the host never asks the question and needs no answer to boot.
+`Fetch.fulfillRequest`, and the page then boots and joins. The same answer
+as an MV3 content script works too: the `keep-play` extension was removed on
+2026-12-03 and restored outside the repo on 2026-12-04 (the commit `838324f`
+tree at `/home/john/keep-play-extension`), and with it loaded the page joined
+place 1818 (see
+[below](#the-restored-extension-carries-a-browser-join-2026-12-04)). That gate
+belongs to the page, not the host: `src/` has no reference to `guac-v2`,
+`playtest-access` or `hasAccess` (measured 2026-12-03), so the host never asks
+the question and needs no answer to boot.
 See
 [`docs/JOIN.md`](docs/JOIN.md#the-web-play-page-redirects-itself-before-the-client-boots-2026-12-03).
 
@@ -1595,7 +1599,7 @@ turns) against the direct allocation
   secrets, and `WC_WT_CAPS`, `WC_WT_ORIGIN`, `WC_WT_UA`, `WC_WT_PATH`,
   `WC_WT_ENC` switch the request shape for A/B probes.
 
-### Chrome's own join fails on the direct allocation too (2026-12-04)
+### Without the extension, Chrome's join fails on the direct allocation (2026-12-04)
 
 Captured with `dumpcap -i any -P -f udp -w /tmp/chrome-join.pcap` while
 `tools/cdp_join.py --place-id 1818` drove Chrome 158.0.8127.88 through the
@@ -1615,16 +1619,67 @@ The capture's 35.174.5.189:62090 5-tuple has **15 packets**:
 | 7–13 | client → server | 1,250 B Initials retransmitting CRYPTO at offsets 67/70/143/145/248 |
 | 14 | client → server | `CONNECTION_CLOSE`: `"25: No recent network activity after 4000522us. Timeout:4s num_undecryptable_packets: 0 {}"` |
 
-So Chrome **never gets a ServerHello** on this allocation and times out after
+So Chrome **never gets a ServerHello** on that allocation and times out after
 4 s; the host's own client gets further (ServerHello + 631 B Handshake) and
-only the h3 CONNECT stays unanswered. Both fail on the same endpoint, so
-admission cannot be tested until the endpoint answers Chrome again.
+only the h3 CONNECT stays unanswered. That run had no extension loaded, and a
+Chrome with the extension joined on 2026-12-04 (the section above), so this
+capture is not the endpoint's universal state.
 
 `SSLKEYLOGFILE` held 50 TLS-over-TCP sessions (all 32-byte CIDs) and no QUIC
 secrets, so the 1-RTT frames were not decryptable; the frames above are the
 Initials, decrypted with the Initial keys from the capture's own DCID.
 
 Details: [`docs/JOIN.md`](docs/JOIN.md).
+
+### The restored extension carries a browser join (2026-12-04)
+
+Measured 2026-12-04 on Chrome 158.0.8127.88 / Mesa 25.0.7 (this box, Intel
+UHD 620 plus llvmpipe), twice: once in a fresh profile and once after a
+browser restart, because the first reload of a joined engine ran out of
+browser memory (below). The window was launched as
+
+```
+google-chrome --remote-debugging-port=9222 --remote-allow-origins='*' \
+  --user-data-dir=/tmp/weblox-ext-profile --no-first-run \
+  --no-default-browser-check --window-size=1280,960 \
+  --disable-features=Translate,MediaRouter,OptimizationHints,ChromeWhatsNewUI \
+  --autoplay-policy=no-user-gesture-required --enable-unsafe-webgpu \
+  --enable-features=Vulkan --disable-vulkan-surface about:blank
+```
+
+with `/home/john/keep-play-extension` loaded unpacked and `.ROBLOSECURITY` set
+with `Network.setCookie` (`{"success":true}`, value 1,136 B). The observer
+enabled `Page`, `Runtime` and `Network`, but **not** `Fetch`, so no CDP client
+could answer the gate:
+
+- The console logged `[keep-play] answered …/guac-v2/v1/playtest-access/1818
+  hasAccess=true` at 0.1–0.8 s, and **0 of 100–101** page requests name
+  `playtest-access`: the extension answers at `window.fetch`, before the
+  network.
+- The frame stayed on `https://play.roblox.com/games/start?placeId=1818`, title
+  `Crossroads`; the engine loaded the same `version-aef21dbbee1e453e` client
+  (`WasmPlayer.js`, `WebClient.wasm.br`), logged `[WasmPlayer] Selected
+  WebGPU`, and its adapter reported `texture-compression-bc`, `-etc2`, `-astc`,
+  `texture-formats-tier1`, `rg11b10ufloat-renderable`, `float32-filterable`
+  and `timestamp-query` all true, then `[WebGPU] Device initialized …` and
+  `[WasmPlayer] Engine channel set to "production"`.
+- `SceneManager: resizing main targets to 1366x593` and `[MAIN] heartbeat`
+  every 500 ms followed, and the screenshot shows the experience itself: the
+  spawn plate, the avatar, the backpack bar, the health bar and the leaderboard
+  carrying the account (`MissGurl_2343`) with other players.
+- `gamejoin` is not among those 101 requests because the join is a worker's
+  POST (the 2026-12-03 finding above); that run attached no worker target, so
+  it proves the browser join, not its wire detail.
+
+Reload caveat: reloading while that engine was joined failed at 1.7 s with
+`[WasmPlayer] startup failed: RangeError: WebAssembly.Memory(): could not
+allocate memory`, with `free` showing 764 MiB available of 7.6 GiB; after
+Chrome was restarted (2.1 GiB available) the same profile joined again. Treat
+that failure as memory pressure in the browser, not a transport or gate result.
+
+That measurement does not reproduce the no-extension capture above: which of
+the gate answer path, the profile or the endpoint's state separates the two is
+unmeasured.
 
 ## Known constraints
 

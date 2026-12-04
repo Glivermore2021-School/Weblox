@@ -554,16 +554,18 @@ memory:
 So the bounce away from `play.roblox.com` is **client-side, one `fetch` deep,
 before the client boots**. Blocking the `www.roblox.com` navigation alone would
 not help: the page `return`s after the redirect call. `tools/cdp_join.py`
-answers that one request with `Fetch.fulfillRequest`; an MV3 content script
-gave the same answer until it was removed on 2026-12-03. The access answer is
-the only gate between the browser client and a join, and it is the page's gate
-only — `src/` never fetches `guac-v2/v1/playtest-access` (measured
-2026-12-03: `grep -rn` over `src/` for `guac`, `playtest-access` and
-`hasAccess` returns nothing), so the harness's answer is oracle scaffolding,
-never a host dependency. Measured after the relaunch: none of
-`/tmp/cdp-profile`, `/tmp/cdp-profile-verify` or `/tmp/weblox-cdp-profile`
-records an unpacked extension (`"location":4` count 0 in every `Preferences`)
-and `Extensions.loadUnpacked` is refused on a page session, so that join was
+answers that one request with `Fetch.fulfillRequest`; the MV3 content script
+gave the same answer until it was removed on 2026-12-03, and it was restored
+outside the repo on 2026-12-04 (`/home/john/keep-play-extension`, the commit
+`838324f` tree) and joins again (below). The access answer is the only gate
+between the browser client and a join, and it is the page's gate only — `src/`
+never fetches `guac-v2/v1/playtest-access` (measured 2026-12-03: `grep -rn`
+over `src/` for `guac`, `playtest-access` and `hasAccess` returns nothing),
+so the harness's answer is oracle scaffolding, never a host dependency.
+Measured after the relaunch: none of `/tmp/cdp-profile`,
+`/tmp/cdp-profile-verify` or `/tmp/weblox-cdp-profile` records an unpacked
+extension (`"location":4` count 0 in every `Preferences`) and
+`Extensions.loadUnpacked` is refused on a page session, so those joins were
 answered by the harness's `Fetch.fulfillRequest`. The host's engine join path
 still never runs, so the remaining gap is on the host side, not in the account
 or the endpoint.
@@ -584,8 +586,40 @@ dropped with `1011 keepalive ping timeout` at the end, so the harness writes
 `--rbxlog` on every progress tick and connects with `ping_interval=None`; the
 page kept running and gave the record above. That log's 54 requests contain
 no `gamejoin`, because the join is a worker's request and the worker targets
-got only `Runtime.enable` on that run; the extension is gone, so nothing
+got only `Runtime.enable` on that run; with no extension loaded, nothing
 answers the gate when no CDP client is attached.
+
+## The restored extension still joins (2026-12-04)
+
+Added 2026-12-04. `.ROBLOSECURITY` was set with `Network.setCookie` (value
+1,136 B, `{"success":true}`), the observer enabled `Page`, `Runtime` and
+`Network` but **not** `Fetch`, and the extension loaded unpacked from
+`/home/john/keep-play-extension`. The page joined place 1818 twice: once in a
+fresh profile and once after a browser restart.
+
+| Evidence | Measurement |
+| --- | --- |
+| gate | console `[keep-play] answered …/guac-v2/v1/playtest-access/1818 hasAccess=true` at 0.1–0.8 s |
+| gate on the network | **0** of 100–101 page requests name `playtest-access` |
+| frame | never leaves `https://play.roblox.com/games/start?placeId=1818`; title `Crossroads` |
+| engine | `version-aef21dbbee1e453e`: `WasmPlayer.js`, `WebClient.wasm.br`, `[WasmPlayer] Selected WebGPU`, `[WasmPlayer] Engine channel set to "production"` |
+| adapter | `texture-compression-bc`, `-etc2`, `-astc`, `texture-formats-tier1`, `rg11b10ufloat-renderable`, `float32-filterable`, `timestamp-query` all true |
+| render | `SceneManager: resizing main targets to 1366x593`; `[MAIN] heartbeat` every 500 ms |
+| join | screenshot: spawn plate, avatar, backpack bar, health bar, leaderboard with the account (`MissGurl_2343`) and other players |
+
+The page's 101 requests contain no `gamejoin`, because the join is a worker's
+POST (the section below); this run attached no worker target, so it proves the
+browser join, not the wire detail.
+
+Reload caveat: reloading while the first engine was joined failed at 1.7 s
+with `[WasmPlayer] startup failed: RangeError: WebAssembly.Memory(): could
+not allocate memory` (`free` 764 MiB available of 7.6 GiB); after Chrome was
+restarted (2.1 GiB available) the same profile joined again. That is browser
+memory pressure, not a transport result.
+
+That measurement contradicts the "never answers" section below for the
+browser: that section is the host's 1,200 B Initial with no extension
+involved. Which client, if any, the endpoint refuses today is unmeasured.
 
 ## The join is a worker's POST, then WebTransport (2026-12-03)
 
@@ -740,10 +774,12 @@ Two allocations on 2026-12-04 built different URLs from the same reply shape:
 
 The host resolves to IPv4 (`AF_UNSPEC` can hand back an IPv6 result that is
 sent to and silently dropped, so the lookup now asks for `AF_INET` first and
-logs `[wt] remote … family=IPv4`). Neither endpoint answered the 1200 B
+logs `[wt] remote … family=IPv4`). Neither endpoint answered the host's 1,200 B
 Initial: no `[wt] read pkt`, no `CONNECT`, and `send` reports no error. One
 run aborted (exit 134) right after the engine's thread spawn with no error
-text — cause unknown, not attributed to the transport.
+text — cause unknown, not attributed to the transport. A browser with the
+extension joined on 2026-12-04 (above), so this is a host result, not every
+client.
 
 Chromium's WebTransport is QUICHE, not ngtcp2, so the two clients are not
 byte-identical; no Chromium checkout was inspected on this machine and the
