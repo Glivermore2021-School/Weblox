@@ -236,11 +236,11 @@ runtime.
 **Corrected 2026-12-04:** the first rebuild still aborted. `wasm_rt_trap` was
 declared `WASM_RT_NO_RETURN`, so the compiler discarded the patch's `return`;
 the object logged `[trap] unaligned atomic ignored` and fell through to
-`abort()`. `deps/wabt/wasm-rt.h` now declares it normally. The second rebuild
-(run 47438097747, 136,928,110 B, `e058a593...`) carries the header change: a
-direct `wasm_rt_trap(9)` call against its `rt-wasm-rt-impl.o` returns 0, and
-`ENGINE_LINUX_STATIC_O0_SHA256` pins it. macOS and Windows O0 were not rebuilt
-and still carry the 2026-12-02 runtime.
+`abort()`. `deps/wabt/wasm-rt.h` now declares it normally. The all-platform rebuild (run 47441818668) carries the header change in all
+three O0 archives.  The Linux object returns 0 from `wasm_rt_trap(9)`; the
+macOS and Windows objects contain the same patched log and are built from the
+same header.  Sizes: Linux 136,928,796 B (`9b769095...`), macOS 139,891,981 B
+(`5e720ecb...`), Windows 159,101,176 B (`b5f6ea1e...`).
 
 The fix was an archive rebuild, not a host edit: `build-engine` with `opt=O0`,
 `platforms=linux-x64`, `force=true` recompiled `deps/wabt/wasm-rt-*.c` and

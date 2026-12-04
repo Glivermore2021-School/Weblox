@@ -157,9 +157,10 @@ after a 1,500-turn run), but prebuilt static mode deliberately does not link
 links the patched runtime. Rebuilding it exposed a second bug: `wasm_rt_trap`
 was declared `WASM_RT_NO_RETURN`, so the compiler discarded the patch's
 `return` and the object logged then aborted. `deps/wabt/wasm-rt.h` now declares
-it normally. Run 47438097747 rebuilt Linux O0 (136,928,110 B, `e058a593…`); a
-direct `wasm_rt_trap(9)` call against its `rt-wasm-rt-impl.o` returns 0, and
-that asset is pinned. macOS and Windows O0 still carry the 2026-12-02 runtime.
+it normally. Run 47441818668 then rebuilt all three O0 archives with that header; the Linux
+runtime returns 0, and the macOS/Windows objects contain the same patched log.
+The pinned sizes are Linux 136,928,796 B (`9b769095…`), macOS 139,891,981 B
+(`5e720ecb…`), Windows 159,101,176 B (`b5f6ea1e…`).
 
 In GL mode the same run loads 1,827 shaders, reaches `SceneManager`, and makes
 245 draws, but every captured pixel is zero; the four
@@ -300,7 +301,7 @@ unknown; both copies contain `rbx_wasm_rna_connect_js` once, so that string
 does not tell them apart. The host builds use the same generation: `build-o3`
 extracts `engine-linux-x64-static-o3.tar.zst` (stamp `6053487e…`, the 0.749 O3
 pin) and `build-749` extracts `engine-linux-x64-static-o0.tar.zst`
-(`914990cc…`, the 0.749 O0 pin at the time; Linux is now `e058a593…` after the
+(`914990cc…`, the 0.749 O0 pin at the time; Linux is now `9b769095…` after the
 2026-12-04 runtime rebuild), and their executables measure **375,194,368 B**
 and **984,010,672 B**. The 296,473,616 B executable in `docs/ENGINE.md` is the
 `1ef` O3 one. The macOS leg of run `47145531396` was cancelled before it
@@ -668,14 +669,13 @@ build from every host run. See [`docs/DAWN.md`](docs/DAWN.md).
 
 | Platform | Asset | Size | SHA-256 |
 | --- | --- | --- | --- |
-| linux-x64 | `engine-linux-x64-static-o0.tar.zst` | 136,928,110 B | `e058a593…` |
-| macos-arm64 | `engine-macos-arm64-static-o0.tar.zst` | 141,644,027 B | `15ec99eb…` |
-| windows-x64 | `engine-windows-x64-static-o0.tar.zst` | 158,905,050 B | `c1ed34ba…` |
+| linux-x64 | `engine-linux-x64-static-o0.tar.zst` | 136,928,796 B | `9b769095…` |
+| macos-arm64 | `engine-macos-arm64-static-o0.tar.zst` | 139,891,981 B | `5e720ecb…` |
+| windows-x64 | `engine-windows-x64-static-o0.tar.zst` | 159,101,176 B | `b5f6ea1e…` |
 
-Linux was rebuilt by run `47438097747` on 2026-12-04 (136,928,110 B,
-`e058a593…`) so its WABT runtime returns from unaligned atomics; macOS and
-Windows are still run `46934440397` and carry the 2026-12-02 runtime. All three
-carry `include/WC.h` at **290,078 B**, SHA-256
+All three were rebuilt by run `47441818668` on 2026-12-04 so the WABT runtime
+returns from unaligned atomics. All three carry `include/WC.h` at **290,078 B**,
+SHA-256
 `5f58ea913cfc33bf4177acfa8104ab83c299eb4e539714c418bb6fd5009e2a39`, which is
 the 0.749 `WC_H_SHA256` pin. They are the same module as
 `generated-c.tar.zst` and are pinned in `deps/pins.env`; `prebuilt` with
@@ -1140,7 +1140,7 @@ on that one function against all-O3) is in
 are not.** The 1ef `-o0` assets carry `include/WC.h` 233,354 B / 4,366 lines /
 `112c40e4…` — the retired `f807` module — while 1ef's pinned header is
 288,369 B / `d44188d6…`. The 0.749 O0 set was published on 2026-12-02 (run
-`46934440397`; Linux rebuilt 2026-12-04, run `47438097747`) and its header is
+`46934440397`; all rebuilt 2026-12-04, run `47441818668`) and its header is
 290,078 B / `5f58ea91…`, exactly
 `WC_H_SHA256`, so it is the same module as the pinned generated C. An O0-vs-O3
 timing on 0.749 uses the published 0.749 O3 archive on linux-x64 or windows-x64.
