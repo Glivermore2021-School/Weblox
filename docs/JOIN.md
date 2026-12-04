@@ -1424,3 +1424,16 @@ QUIC ACK/keepalive datagrams. The render side logs `No DM yet` at ~15 s; a
 `glReadPixels` capture is 100 % black. `WC_CLEAR_RED=1` makes the same capture
 100 % red, so the readback and the clear path are sound and the missing piece
 is the game-session DataModel, not GL.
+
+Further measurement (2026-12-04) narrowed the gap to the worker run loop. The
+qdmux connect is requested by worker TCB `31286568` and executed on main
+(`[wt] connect owner … main=1`); the embind call on main returns
+`[embind] call rbx_wasm_rna_on_connect_success(2) -> ok`. After it, the worker
+is still inside `memory.atomic.wait32`: `[futex] worker ptr=31286568
+addr=… want=1720 timeout≈10 s` re-waits with the same value, and none of
+`open_stream_js`, `write_stream_js` or `send_datagram_js` is called. Delivering
+the turn by waking every blocking wait of that worker from the mailbox signal
+was tried: the worker only re-waited (10 s timeouts) and the run ended with
+`draws=0`. That wake was reverted. The remaining work is to deliver the
+mailbox turn the way Emscripten's `postMessage` does (wake the mailbox word and
+run `check_mailbox`), not to notify unrelated futexes.

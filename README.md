@@ -1877,6 +1877,14 @@ oracle's failure mode without changing the join.
   readback itself is trustworthy. The next layer is the engine's WasmRna
   stream plumbing, not GL. Diagnostic captures:
   `WC_SCREENSHOT=<path.ppm> WC_SCREENSHOT_FRAME=<n>`.
+  Follow-up measurement: the connect is requested by worker TCB `31286568` and
+  executed on main; main's `on_connect_success` returns ok, but the worker is
+  still inside `memory.atomic.wait32` (re-waiting with a ~10 s timeout) and
+  never calls `open_stream_js`/`write_stream_js`/`send_datagram_js`. A mailbox
+  signal that woke every blocking wait of that worker only caused a re-wait
+  and `draws=0`, so it was reverted; the correct delivery is to wake the
+  mailbox word and run `check_mailbox`, as Emscripten's `postMessage` does.
+  See [docs/JOIN.md](docs/JOIN.md#webtransport-connects-but-no-datamodel-measured-2026-12-04).
 
 ## Known constraints
 

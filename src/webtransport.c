@@ -213,10 +213,8 @@ static void wt_log_once(const char* what) {
 // them synchronously with the engine's i32 arguments.  Without this the host
 // logged every event and never told the guest, so a connected WebTransport
 // stayed idle and the DataModel never arrived.
-static void wt_signal_embind(const char* name, const u32* args, u32 argc) {
-  // These events belong to the WasmRna worker that called connect, not to
-  // main.  Its embind invokers and TLS live in that worker's instance.
-  w2c_WebClient* inst = g_wt_signal_inst ? g_wt_signal_inst : weblox_instance;
+static void wt_signal_embind(w2c_WebClient* inst, const char* name,
+                             const u32* args, u32 argc) {
   if (!inst) return;
   switch (argc) {
     case 1:
@@ -250,7 +248,10 @@ static void wt_signal(const char* name, const u32* args, u32 argc) {
     g_signal(name, args, argc);
     return;
   }
-  wt_signal_embind(name, args, argc);
+  // The engine reaches these through `Module[name]` on the thread that
+  // created the transport; call the embind binding synchronously there.
+  w2c_WebClient* inst = weblox_fiber_instance();
+  wt_signal_embind(inst ? inst : g_wt_signal_inst, name, args, argc);
 }
 
 static int64_t wt_now_ns(void) {
@@ -373,6 +374,7 @@ static void wt_signal_connect_success(wt_conn* c) {
   // WebClient.js calls `rbx_wasm_rna_on_connect_success(id, maxDatagramSize)`.
   // The second argument was missing, so the engine saw an undefined MTU.
   u32 args[2] = {c->id, 1200};
+  fprintf(stderr, "[wt] signal connect_success id=%u mtu=%u\n", c->id, 1200u);
   wt_signal("rbx_wasm_rna_on_connect_success", args, 2);
 }
 
@@ -1433,9 +1435,12 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
                                      u32 a, u32 b, u32 c, u32 d,
                                      u32 stats_interval_ms) {
   (void)env; (void)a; (void)b; (void)c; (void)d; (void)stats_interval_ms;
-  // Signals for this connection are delivered back to the worker that owns
-  // it, the way WebClient.js calls `Module.rbx_wasm_rna_on_*` on that thread.
+  // This engine calls connect from a task main runs for the network worker
+  // (the qdmux connect is preceded by `notify target=main self=<worker>`), so
+  // the connection and its callbacks live on main.
   g_wt_signal_inst = weblox_fiber_instance();
+  fprintf(stderr, "[wt] connect owner inst=%p main=%d\n",
+          (void*)g_wt_signal_inst, weblox_fiber_on_main_thread());
   wt_conn_start(id, guest_str(url), hashes, nhashes, data, head, tail, slot,
                 nslots);
 }
@@ -1452,6 +1457,9 @@ bool wt_connect(const char* url) {
 void w2c_env_rbx_wasm_rna_open_stream_js(struct w2c_env* env, u32 id, u32 sid) {
   (void)env;
   wt_conn* conn = conn_get(id);
+  fprintf(stderr, "[wt] open_stream_js id=%u sid=%u conn=%s hs=%d qc=%d\n", id, sid,
+          conn ? "yes" : "no", conn ? conn->handshake_done : -1,
+          conn && conn->qc ? 1 : 0);
   if (!conn) return;
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
   if (conn->qc && conn->handshake_done && conn->nstreams < WT_STREAM_MAX) {
@@ -1489,6 +1497,9 @@ void w2c_env_rbx_wasm_rna_open_stream_js(struct w2c_env* env, u32 id, u32 sid) {
 void w2c_env_rbx_wasm_rna_write_stream_js(struct w2c_env* env, u32 id, u32 sid,
                                           u32 ptr, u32 len) {
   (void)env;
+  static int write_logged;
+  if (write_logged++ < 5)
+    fprintf(stderr, "[wt] write_stream_js id=%u sid=%u len=%u\n", id, sid, len);
   wt_conn* conn = conn_get(id);
   const unsigned char* bytes = guest_ptr(ptr, len);
   if (!conn || !bytes) {
@@ -1525,6 +1536,9 @@ void w2c_env_rbx_wasm_rna_write_stream_js(struct w2c_env* env, u32 id, u32 sid,
 void w2c_env_rbx_wasm_rna_send_datagram_js(struct w2c_env* env, u32 id, u32 ptr,
                                            u32 len, u32 hi, u32 lo) {
   (void)env;
+  static int dgram_logged;
+  if (dgram_logged++ < 5)
+    fprintf(stderr, "[wt] send_datagram_js id=%u len=%u hi=%u lo=%u\n", id, len, hi, lo);
   wt_conn* conn = conn_get(id);
   const unsigned char* bytes = guest_ptr(ptr, len);
   u32 args[3] = {id, hi, lo};
