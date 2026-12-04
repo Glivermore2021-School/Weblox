@@ -187,9 +187,9 @@ ENGINE_MACOS_STATIC_O0_SHA256 / ENGINE_MACOS_STATIC_O3_SHA256
 ENGINE_WINDOWS_STATIC_O0_SHA256 / ENGINE_WINDOWS_STATIC_O3_SHA256
 ```
 
-The two opt levels have separate hashes and separate asset names, so a missing
-O3 archive (macOS on 2026-12-03) leaves its hash empty and CMake stops rather
-than pairing the O3 archive with an O0 hash.  Set the hash only after the asset
+The opt levels have separate hashes and separate asset names.  A missing level
+leaves its hash empty and CMake falls to the next published lower level
+(O3 -> O2 -> O1 -> O0); it never pairs an archive with another level's hash.  Set the hash only after the asset
 is published; `WASM_VERSION` and `WC_H_SHA256` must both name the same client
 build that the archive was built from.
 

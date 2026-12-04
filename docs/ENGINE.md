@@ -540,8 +540,8 @@ cmake --build build-prebuilt-o0 -j
 A bare `prebuilt` configure on this branch pins 0.749
 (`version-aef21dbbee1e453e`) and selects the 0.749 O3 archive, so it passes the
 `WC.h` check; the 0.749 O0 build above is the debugging path, not the only one.
-macOS is the exception: no 0.749 O3 archive is published, so a bare configure
-there stops with an explicit error.
+macOS is the exception: no 0.749 O3 archive is published yet, so a bare
+configure there falls back to the pinned O0 archive.
 
 Do not ship a `source` build: the O0 development executable was **962 MB**
 because unoptimised generated C plus whole-archive is ~1.1 GB of object code;
