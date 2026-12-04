@@ -260,11 +260,11 @@ WebTransport SETTINGS alike (`:status 200`, measured 2026-12-02), and Chrome
 The host now has the same client the import starts: `wt_connect(url)` in
 `src/webtransport.c` and `WC_WT_CONNECT=1` via `weblox_http_wt_connect()` in
 `src/http.c`, which writes the first flight itself (a new client's
-expiry-gated pump never sends it). Measured 2026-12-04 on `build-749` (200
-turns, place 1818, `WC_PREJOIN=1`): `[wt] first flight 1200 bytes` — the
-padded QUIC Initial — with no `[wt] send` error, and **no `[wt] CONNECT` line**
-and no datagram returned, so the qdmux server does not answer the host's
-Initial. The port is still unproven.
+expiry-gated pump never sends it). Measured 2026-12-04 on `build-749` (place
+1818, `WC_PREJOIN=1`): the server answers the padded 1,200 B Initial with a
+113 B Retry, accepts the token-carrying Initial, completes TLS and h3, and then
+never answers the draft-02 CONNECT. The port is proven; the admission is not.
+See [below](#the-qdmux-connect-tls-and-h3-complete-qdmux-stays-silent-2026-12-04).
 
 ### Does the host need a browser jar?
 
@@ -281,10 +281,13 @@ The endpoint is not always qdmux: one 2026-12-04 allocation built
 `https://<hash>…qdmux.roblox.com:50550/wt?…`, another built
 `https://ec2-35-174-5-189.compute-1.amazonaws.com:62090/wt?…` from
 `MachineAddress` `35.174.5.189` and `NetStackPort` `62090`. Neither answered
-the 1200 B Initial (`send` reported no error, no `[wt] read pkt`); one run
-aborted (exit 134) after the engine's thread spawn with no error text, cause
-unknown. Chromium's client is QUICHE, not ngtcp2, and no Chromium checkout
-was inspected here, so the transport difference is unknown.
+the 1200 B Initial on that day; both blockers were found later the same day —
+the missing local address (the exit 134 abort was `ngtcp2_addr_eq` on a NULL
+`qpath.local`) and the 1,524-byte ClientHello — and the ec2 endpoint now
+completes TLS and h3. Chromium's client is QUICHE, not ngtcp2; its
+`net/quic/dedicated_web_transport_http3_client.cc` was read and matches this
+request shape (RFCv1, draft-02 only, `:protocol`, `sec-webtransport-http3-draft02`
+and an 8-byte DCID).
 
 ### O0 vs O3, same probe
 
@@ -460,11 +463,12 @@ available server`; exit 0.
 HTTP/3 datagrams (RFC 9297). It has **no WebTransport layer and no draft
 version**: draft-02's `SETTINGS_ENABLE_WEBTRANSPORT`, the CONNECT headers and
 the stream framing are ours, in `src/webtransport.c`. The CONNECT probe measured
-`:status 200` for draft-02 SETTINGS, draft-07 SETTINGS and none, so qdmux does
-not enforce a draft; the host sends Chrome's draft-02 shape. The pinned
-nghttp3 1.19 cannot emit `SETTINGS_ENABLE_WEBTRANSPORT`, and the probe shows
-that setting is not required for admission. See
-[`docs/JOIN.md`](docs/JOIN.md).
+`:status 200` for draft-02 SETTINGS, draft-07 SETTINGS and none, so qdmux does not enforce a draft; the host sends Chrome's draft-02 shape. nghttp3 1.19
+has no API for a custom SETTINGS frame, so the host owns the client control
+stream, writes the draft-02 SETTINGS list itself (stream type `0x00` first),
+and leaves only QPACK to nghttp3. The 2026-12-02 probe reported 200 with and
+without that setting, but that did not reproduce on 2026-12-04 (see below).
+See [`docs/JOIN.md`](docs/JOIN.md).
 
 ### WebGPU object table: handles are indices, and a backend can link
 
@@ -1558,6 +1562,40 @@ asm-const keys also have a host case; the page-only ones are webview-tab and
 WebGPU-device closures, not a window path. The wasm itself contains `updateWindowHandle(%p) unimplemented`,
 so a null window handle is not unique to this host. Details:
 [`docs/JOIN.md`](docs/JOIN.md).
+
+### The qdmux CONNECT: TLS and h3 complete, qdmux stays silent (2026-12-04)
+
+Measured on `build-749` (place 1818, `WC_PREJOIN=1 WC_WT_CONNECT=1`, 120–150
+turns) against the direct allocation
+`ec2-35-174-5-189.compute-1.amazonaws.com:62090` from `NetStackConfig`:
+
+- The Initial's SIGSEGV was `ngtcp2_addr_eq` on a NULL local address. The host
+  now records `getsockname()` into the connection and fills
+  `ngtcp2_path.local`.
+- The 1,524-byte ClientHello (OpenSSL 3.5 offers `X25519MLKEM768`) got a Retry
+  that was never completed; `SSL_set1_groups_list("X25519:P-256:P-384")` makes
+  it 294 B in one packet and the server answers.
+- `ngtcp2_conn_get_expiry` never reported the Retry, so the host now writes
+  `ngtcp2_conn_write_pkt` on every pump.
+- nghttp3 asserts `conn->tx.qenc`; QPACK must be bound before the request.
+- The control stream must start with the stream type `0x00`; without it the
+  server reads the SETTINGS frame type as the stream type. SETTINGS must carry
+  `0x2b603742`/`0x2b603743` (draft-02), and each multi-byte id in its 4- or
+  8-byte varint form.
+- The token is per join: `joinScript.NetStackConfig` is URL-encoded JSON with
+  `caps`, `port`, `pubKey` and `certHashes` (`caps=1a2ddbc750f3189e` on
+  2026-12-04). The hardcoded `102dcbc750b3189e` was a stale capture's token.
+- Still **no `:status`**: the server sends one 596 B 1-RTT packet (562 B of
+  1-RTT CRYPTO — a `NewSessionTicket`) and then only 42–46 B packets. A
+  deliberately wrong path (`/wt?cap=…`) also gets no reply, so the CONNECT
+  never reaches qdmux — this is not a token, draft or path rule. That
+  contradicts the 2026-12-02 probe's 400 for `/wt?cap=<caps>`; both are kept
+  side by side, and what differs between them is unknown.
+- `WC_WT_PCAP=<path>` records the datagrams, `WC_WT_KEYLOG=<path>` the TLS
+  secrets, and `WC_WT_CAPS`, `WC_WT_ORIGIN`, `WC_WT_UA`, `WC_WT_PATH`,
+  `WC_WT_ENC` switch the request shape for A/B probes.
+
+Details: [`docs/JOIN.md`](docs/JOIN.md).
 
 ## Known constraints
 

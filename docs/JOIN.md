@@ -62,8 +62,43 @@ host's. nghttp3 has no WebTransport session layer and no API for custom
 SETTINGS (upstream issue #501). The host
 now sends `:protocol: webtransport` and `sec-webtransport-http3-draft02: 1` and
 sets `enable_connect_protocol`/`h3_datagram`, but it cannot yet emit
-`SETTINGS_ENABLE_WEBTRANSPORT` through nghttp3. Finishing draft-02 needs either
-a patched nghttp3 settings writer or the hand-rolled H3 layer the Deno host uses.
+`SETTINGS_ENABLE_WEBTRANSPORT` through nghttp3. The host now takes the
+hand-rolled route: it owns the client control stream (unbound from nghttp3) and
+writes the draft-02 SETTINGS frame itself; nghttp3 binds only QPACK.
+
+## The request the server receives, and its silence (2026-12-04)
+
+Measured on `build-749`, place 1818, `WC_PREJOIN=1 WC_WT_CONNECT=1`, against
+the direct allocation `ec2-35-174-5-189.compute-1.amazonaws.com:62090`:
+
+| Step | Measured |
+| --- | --- |
+| ClientHello | 294 B in one packet with `SSL_set1_groups_list("X25519:P-256:P-384")`; a 1,524 B hello (X25519MLKEM768) got the Retry and nothing else |
+| Handshake | ServerHello, 631 B Handshake flight, client Finished → `[wt] handshake completed`, then a 1,200 B server Initial |
+| Control stream | stream type `0x00`, SETTINGS frame length 28: `0x08=1`, `0x33=1`, `0xffd277=1`, `0xc671706a=1`, `0x2b603743=1`, `0x2b603742=1` — the list the Deno host sent, and that joined |
+| Request | `CONNECT`, `:scheme https`, `:authority <host>:<port>`, `:path /wt?X-Rbx-Capabilities=<caps>&X-Rbx-Close-Reason=utf8-v1`, `:protocol webtransport`, `sec-webtransport-http3-draft02: 1`, `origin`, `user-agent` — on stream 0 |
+| Reply | one 596 B 1-RTT packet (5 B ACK + 562 B of 1-RTT CRYPTO, a `NewSessionTicket`), then only 42–46 B packets; no `:status`, no `sec-webtransport-http3-draft` response header |
+
+The caps token is per join: `joinScript.NetStackConfig` is URL-encoded JSON —
+`{"pubKey":"…","port":62090,"caps":"1a2ddbc750f3189e","certHashes":["…"]}` —
+so another session's token (`102dcbc750b3189e`) is not this one. The host reads
+`caps`, `port` and `certHashes` from it in `read_netstack_config`.
+
+A deliberately wrong path does not come back 400 on this allocation:
+`/wt?cap=<caps>` returned no reply at all, so the CONNECT does not reach qdmux.
+That contradicts the 2026-12-02 probe's 400 for the same wrong path; the two
+measurements are kept side by side, and what changed is unknown. The
+`sec-webtransport-http3-draft02` value, the path spelling with `%2D`, the
+`origin` (`https://www.roblox.com` and the endpoint itself) and no `origin`/UA
+were each measured with no reply.
+
+`DirectServerReturn=true`, `UdmuxEndpoints=[]` and `NetStackTokenValue` all
+zeros in this reply, so the derived `…qdmux.roblox.com` host cannot be built
+for it; the raw `gameFqdn` (the ec2 host) is the only endpoint.
+
+`WC_WT_PCAP` and `WC_WT_KEYLOG` capture every datagram and the TLS secrets;
+`WC_WT_CAPS`, `WC_WT_ORIGIN`, `WC_WT_UA`, `WC_WT_PATH` and `WC_WT_ENC` change
+the request shape for A/B probes.
 
 ## What the engine does not do
 

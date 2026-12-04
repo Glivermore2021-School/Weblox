@@ -106,6 +106,17 @@ typedef struct wt_write {
   int64_t stream_id;
   int fin;
 } wt_write;
+
+/* Bytes the host writes on a stream of its own (the HTTP/3 control stream).
+ * nghttp3 1.19 has no API for draft-02 settings, so the control stream is
+ * not bound to nghttp3 and the SETTINGS frame is written here. */
+typedef struct wt_raw {
+  struct wt_raw* next;
+  unsigned char* data;
+  size_t len, off;
+  int64_t stream_id;
+  int fin;
+} wt_raw;
 #endif
 
 typedef struct {
@@ -125,10 +136,13 @@ typedef struct {
   wt_socket sock;
   int sock_connected;
   int handshake_done;
+  int connect_opened;
   int connect_sent;
   int connect_status; /* HTTP/3 :status of the CONNECT response, -1 if absent */
   char draft[16];     /* sec-webtransport-http3-draft response, empty if absent */
   unsigned char pkt[WT_PKT_LEN];
+  struct sockaddr_storage local;
+  socklen_t local_len;
   struct sockaddr_storage remote;
   socklen_t remote_len;
 
@@ -148,6 +162,8 @@ typedef struct {
   wt_write* pending;
   wt_write* pending_tail;
   wt_write* sending;
+  wt_raw* raw;
+  wt_raw* raw_tail;
 #endif
 } wt_conn;
 
@@ -193,6 +209,107 @@ static int64_t wt_now_ns(void) {
 }
 
 static int64_t wt_now_us(void) { return wt_now_ns() / 1000; }
+
+/* ------------------------------------------------------------------------- */
+/* Packet capture                                                            */
+/* ------------------------------------------------------------------------- */
+
+/* `WC_WT_PCAP=<path>` records every QUIC datagram as a raw IPv4/UDP packet in
+ * a pcap file, so `tshark -r <path> -V` shows the Initial's QUIC version,
+ * DCID, token and the server's answer (or the absence of one).  A UDP socket
+ * has no link layer, so the Ethernet header is left out (LINKTYPE_RAW) and the
+ * IPv4/UDP headers are synthesised from the connected socket. */
+static struct {
+  FILE* fp;
+  u32 id;
+} g_pcap;
+
+static u16 wt_csum16(const unsigned char* p, size_t n) {
+  u32 sum = 0;
+  for (size_t i = 0; i + 1 < n; i += 2) sum += (u32)((p[i] << 8) | p[i + 1]);
+  if (n & 1) sum += (u32)p[n - 1] << 8;
+  while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+  return (u16)~sum;
+}
+
+static void wt_pcap_addr(const struct sockaddr_storage* ss, unsigned char ip[4],
+                         u16* port) {
+  ip[0] = ip[1] = ip[2] = ip[3] = 0;
+  *port = 0;
+  if (!ss || ss->ss_family != AF_INET) return;
+  const struct sockaddr_in* in = (const struct sockaddr_in*)ss;
+  memcpy(ip, &in->sin_addr, 4);
+  *port = ntohs(in->sin_port);
+}
+
+static void wt_pcap_write(int outgoing, const wt_conn* c,
+                          const unsigned char* buf, size_t len) {
+  static unsigned char frame[WT_PKT_LEN + 28];
+  if (!g_pcap.fp || !len || len > 0xffff - 28) return;
+  unsigned char src_ip[4], dst_ip[4];
+  u16 src_port, dst_port;
+  wt_pcap_addr(outgoing ? &c->local : &c->remote, src_ip, &src_port);
+  wt_pcap_addr(outgoing ? &c->remote : &c->local, dst_ip, &dst_port);
+  unsigned char* ip = frame;
+  memset(ip, 0, 20);
+  ip[0] = 0x45;
+  const u16 total = (u16)(28 + len);
+  ip[2] = (unsigned char)(total >> 8);
+  ip[3] = (unsigned char)total;
+  ip[4] = (unsigned char)(g_pcap.id >> 8);
+  ip[5] = (unsigned char)g_pcap.id;
+  ++g_pcap.id;
+  ip[6] = 0x40;
+  ip[8] = 64;
+  ip[9] = 17;
+  memcpy(ip + 12, src_ip, 4);
+  memcpy(ip + 16, dst_ip, 4);
+  const u16 ip_csum = wt_csum16(ip, 20);
+  ip[10] = (unsigned char)(ip_csum >> 8);
+  ip[11] = (unsigned char)ip_csum;
+  unsigned char* udp = frame + 20;
+  udp[0] = (unsigned char)(src_port >> 8);
+  udp[1] = (unsigned char)src_port;
+  udp[2] = (unsigned char)(dst_port >> 8);
+  udp[3] = (unsigned char)dst_port;
+  const u16 udp_len = (u16)(8 + len);
+  udp[4] = (unsigned char)(udp_len >> 8);
+  udp[5] = (unsigned char)udp_len;
+  udp[6] = udp[7] = 0;
+  memcpy(frame + 28, buf, len);
+  const long long us = (long long)wt_now_us();
+  u32 rec[4];
+  rec[0] = (u32)(us / 1000000);
+  rec[1] = (u32)(us % 1000000);
+  rec[2] = (u32)(28 + len);
+  rec[3] = (u32)(28 + len);
+  fwrite(rec, sizeof rec, 1, g_pcap.fp);
+  fwrite(frame, 28 + len, 1, g_pcap.fp);
+}
+
+static void wt_pcap_open(void) {
+  if (g_pcap.fp) return;
+  const char* path = getenv("WC_WT_PCAP");
+  if (!path || !*path) return;
+  FILE* fp = fopen(path, "wb");
+  if (!fp) {
+    fprintf(stderr, "[wt] pcap: cannot open %s\n", path);
+    return;
+  }
+  static const unsigned char global[24] = {
+      0xd4, 0x3c, 0xb2, 0xa1, /* magic (little endian) */
+      0x02, 0x00, 0x04, 0x00, /* version 2.4 */
+      0, 0, 0, 0,             /* thiszone */
+      0, 0, 0, 0,             /* sigfigs */
+      0xff, 0xff, 0, 0,       /* snaplen 65535 */
+      0x65, 0, 0, 0           /* LINKTYPE_RAW (101) */
+  };
+  fwrite(global, sizeof global, 1, fp);
+  setvbuf(fp, NULL, _IONBF, 0);
+  g_pcap.fp = fp;
+  g_pcap.id = 0;
+  fprintf(stderr, "[wt] pcap %s\n", path);
+}
 
 static void wt_signal_connect_error(wt_conn* c, int code) {
   u32 args[2] = {c->id, (u32)code};
@@ -252,9 +369,35 @@ bool wt_pin_matches(u32 connection_id, const char* sha256_hex) {
 /* ------------------------------------------------------------------------- */
 
 #if defined(WEBLOX_HAVE_NGTCP2_TLS)
+/* Log the TLS bytes ngtcp2 hands to the handshaker: a server Initial that
+ * carries no CRYPTO frame (or one this client cannot decrypt) never reaches
+ * this callback, which distinguishes "server ignored us" from "TLS failed". */
+static int wt_recv_crypto_data(ngtcp2_conn* conn, ngtcp2_encryption_level level,
+                               uint64_t offset, const uint8_t* data,
+                               size_t datalen, void* user_data) {
+  wt_conn* c = (wt_conn*)user_data;
+  fprintf(stderr, "[wt] crypto conn=%u level=%d offset=%llu len=%zu\n",
+          c ? c->id : 0, (int)level, (unsigned long long)offset, datalen);
+  return ngtcp2_crypto_recv_crypto_data_cb(conn, level, offset, data, datalen,
+                                           user_data);
+}
+
 static ngtcp2_conn* conn_ref_get(ngtcp2_crypto_conn_ref* ref) {
   wt_conn* c = (wt_conn*)ref->user_data;
   return c ? c->qc : NULL;
+}
+
+/* Log every TLS handshake message the handshaker sends or receives.  This is
+ * what tells "the server answered with an ACK only" apart from "TLS produced
+ * no ClientHello" or "a ServerHello/alert arrived but was dropped". */
+static void wt_tls_msg(int write_p, int version, int content_type,
+                       const void* buf, size_t len, SSL* ssl, void* arg) {
+  (void)version;
+  (void)buf;
+  (void)ssl;
+  (void)arg;
+  fprintf(stderr, "[tls] %s content=%d len=%zu\n", write_p ? "out" : "in",
+          content_type, len);
 }
 
 static int wt_verify_cert(int preverify_ok, X509_STORE_CTX* ctx) {
@@ -305,6 +448,7 @@ static int wt_handshake_completed(ngtcp2_conn* conn, void* user_data) {
   wt_conn* c = (wt_conn*)user_data;
   (void)conn;
   c->handshake_done = 1;
+  fprintf(stderr, "[wt] handshake completed conn=%u\n", c ? c->id : 0);
   /* Wait for the h3 CONNECT response before reporting success. */
   return 0;
 }
@@ -388,6 +532,8 @@ static int wt_h3_recv_data(nghttp3_conn* h3, int64_t stream_id,
                            void* conn_user_data, void* stream_user_data) {
   (void)h3; (void)stream_user_data;
   wt_conn* c = (wt_conn*)conn_user_data;
+  fprintf(stderr, "[h3] data stream=%lld len=%zu\n", (long long)stream_id,
+          datalen);
   ring_put(c, 1 /* stream data */, (u32)(uint64_t)stream_id, data, (u32)datalen);
   return 0;
 }
@@ -400,9 +546,12 @@ static int wt_h3_recv_header(nghttp3_conn* h3, int64_t stream_id,
                              void* conn_user_data, void* stream_user_data) {
   (void)h3; (void)token; (void)flags; (void)stream_user_data;
   wt_conn* c = (wt_conn*)conn_user_data;
-  if (!c || stream_id != c->connect_stream) return 0;
+  if (!c) return 0;
   nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
   nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+  fprintf(stderr, "[h3] hdr stream=%lld %.*s: %.*s\n", (long long)stream_id,
+          (int)n.len, (const char*)n.base, (int)v.len, (const char*)v.base);
+  if (stream_id != c->connect_stream) return 0;
   if (n.len == 7 && memcmp(n.base, ":status", 7) == 0) {
     int status = 0;
     for (size_t i = 0; i < v.len; ++i) {
@@ -426,6 +575,8 @@ static int wt_h3_end_headers(nghttp3_conn* h3, int64_t stream_id, int fin,
                              void* conn_user_data, void* stream_user_data) {
   (void)h3; (void)fin; (void)stream_user_data;
   wt_conn* c = (wt_conn*)conn_user_data;
+  fprintf(stderr, "[h3] end_headers stream=%lld status=%d\n",
+          (long long)stream_id, c ? c->connect_status : -2);
   if (!c || stream_id != c->connect_stream || c->connect_sent) return 0;
   c->connect_sent = 1;
   /* The WebTransport spec requires a 2xx CONNECT response; a 3xx/4xx/5xx means
@@ -512,19 +663,83 @@ static void wt_write_free(wt_conn* c, wt_write* w) {
 }
 
 static void wt_flush_pending(wt_conn* c);
+static FILE* g_keylog_fp;
+static void wt_keylog_cb(const SSL* ssl, const char* line) {
+  (void)ssl;
+  if (!g_keylog_fp) {
+    const char* path = getenv("WC_WT_KEYLOG");
+    if (!path || !*path) return;
+    g_keylog_fp = fopen(path, "w");
+    if (!g_keylog_fp) return;
+  }
+  fprintf(g_keylog_fp, "%s\n", line);
+  fflush(g_keylog_fp);
+}
+static void wt_raw_push(wt_conn* c, int64_t stream_id,
+                        const unsigned char* data, size_t len, int fin);
+static void wt_flush_raw(wt_conn* c);
 
 static int wt_open_h3_connect(wt_conn* c) {
+  fprintf(stderr, "[wt] opening h3 CONNECT on %s%s\n", c->host, c->path);
+  /* A client opens one control stream and two QPACK streams, and nghttp3
+   * must know all three before a request is submitted: submit_request
+   * asserts conn->tx.qenc (measured 2026-12-04: SIGABRT in
+   * nghttp3_conn_submit_request because QPACK was bound after the
+   * request). */
+  int64_t control = -1, qenc = -1, qdec = -1;
+  if (ngtcp2_conn_open_uni_stream(c->qc, &control, NULL) != 0 ||
+      ngtcp2_conn_open_uni_stream(c->qc, &qenc, NULL) != 0 ||
+      ngtcp2_conn_open_uni_stream(c->qc, &qdec, NULL) != 0) {
+    fprintf(stderr, "[wt] cannot open h3 control/QPACK streams\n");
+    return -1;
+  }
+  /* Keep the control stream for the host: draft-02 needs
+   * SETTINGS_ENABLE_WEBTRANSPORT (0x2b603742) and nghttp3 1.19 has no
+   * API for it.  Without it the server answered the whole QUIC/TLS
+   * handshake and kept the connection alive, but never replied to the
+   * CONNECT (measured 2026-12-04).  This is the SETTINGS list the Deno
+   * host sent, and that joined. */
+  static const unsigned char settings[] = {
+      0x00,                                 /* stream type: control */
+      0x04, 0x1c,                           /* SETTINGS frame, 28 bytes */
+      0x08, 0x01,                           /* ENABLE_CONNECT_PROTOCOL */
+      0x33, 0x01,                           /* H3_DATAGRAM */
+      0x80, 0xff, 0xd2, 0x77, 0x01,         /* greased */
+      0xc0, 0x00, 0x00, 0x00, 0xc6, 0x71, 0x70, 0x6a, 0x01, /* greased */
+      0xab, 0x60, 0x37, 0x43, 0x01,         /* WT_MAX_SESSIONS */
+      0xab, 0x60, 0x37, 0x42, 0x01,         /* ENABLE_WEBTRANSPORT */
+  };
+  wt_raw_push(c, control, settings, sizeof settings, 0);
+  /* SETTINGS must reach the peer before the request: flushing on the
+   * next pump let the CONNECT HEADERS go first (measured 2026-12-04). */
+  wt_flush_raw(c);
+
+  int rv = nghttp3_conn_bind_qpack_streams(c->h3, qenc, qdec);
+  if (rv != 0) {
+    fprintf(stderr, "[wt] h3 qpack bind: %s\n", nghttp3_strerror(rv));
+    return -1;
+  }
+
   int64_t sid = -1;
   if (ngtcp2_conn_open_bidi_stream(c->qc, &sid, NULL) != 0) return -1;
   if (sid < 0 || sid >= (int64_t)WT_STREAM_MAX * 4) return -1;
+  /* Stream 0 is the client's first bidi stream, so it is a valid id and
+   * cannot double as "not opened" (measured 2026-12-04: every pump opened
+   * three more control/QPACK streams and the CONNECT was sent repeatedly). */
+  c->connect_opened = 1;
   c->connect_stream = sid;
   for (int i = 0; i < WT_STREAM_MAX; ++i)
     if (!c->streams[i]) { c->streams[i] = sid; break; }
 
+  /* Chrome sends `:authority` as GetHostAndOptionalPort(url_), so a
+   * non-default port is part of it, and the origin carries it too. */
   char authority[WT_HOST_LEN + 16];
-  snprintf(authority, sizeof authority, "%s", c->host);
-  char origin[WT_HOST_LEN + 16];
-  snprintf(origin, sizeof origin, "https://%s", c->host);
+  if (c->port == 443)
+    snprintf(authority, sizeof authority, "%s", c->host);
+  else
+    snprintf(authority, sizeof authority, "%s:%u", c->host, c->port);
+  char origin[WT_HOST_LEN + 24];
+  snprintf(origin, sizeof origin, "https://%s", authority);
   /* Measured against Roblox/qdmux: extended CONNECT on path
    * `/wt?X-Rbx-Capabilities=<caps>` with `:protocol webtransport` and
    * origin/UA is accepted (`:status 200`); `/wt?cap=` is rejected with 400.
@@ -533,32 +748,39 @@ static int wt_open_h3_connect(wt_conn* c) {
    * `sec-webtransport-http3-draft: draft02`.  qdmux does not enforce either:
    * draft-02-only, draft-07-only and no WebTransport SETTINGS all returned
    * 200 in the 2026-12-02 probe.  Use Chrome's shape anyway. */
-  nghttp3_nv nva[] = {
-      wt_nv(":method", "CONNECT"),
-      wt_nv(":scheme", "https"),
-      wt_nv(":authority", authority),
-      wt_nv(":path", c->path),
-      wt_nv(":protocol", "webtransport"),
-      wt_nv("sec-webtransport-http3-draft02", "1"),
-      wt_nv("origin", origin),
-      wt_nv("user-agent", weblox_user_agent()),
-  };
+  nghttp3_nv nva[8];
+  size_t nnva = 0;
+  nva[nnva++] = wt_nv(":method", "CONNECT");
+  nva[nnva++] = wt_nv(":scheme", "https");
+  nva[nnva++] = wt_nv(":authority", authority);
+  nva[nnva++] = wt_nv(":path", c->path);
+  nva[nnva++] = wt_nv(":protocol", "webtransport");
+  nva[nnva++] = wt_nv("sec-webtransport-http3-draft02", "1");
+  /* `WC_WT_ORIGIN` / `WC_WT_UA` override or drop these headers, so the
+   * request shape can be compared against the Deno host's (no origin,
+   * no user-agent) when the server stays silent. */
+  const char* origin_env = getenv("WC_WT_ORIGIN");
+  if (!origin_env)
+    nva[nnva++] = wt_nv("origin", origin);
+  else if (strcmp(origin_env, "none") != 0)
+    nva[nnva++] = wt_nv("origin", origin_env);
+  const char* ua_env = getenv("WC_WT_UA");
+  if (!ua_env)
+    nva[nnva++] = wt_nv("user-agent", weblox_user_agent());
+  else if (strcmp(ua_env, "none") != 0)
+    nva[nnva++] = wt_nv("user-agent", ua_env);
+  for (size_t i = 0; i < nnva; ++i)
+    fprintf(stderr, "[h3] request %.*s: %.*s\n", (int)nva[i].namelen,
+            nva[i].name, (int)nva[i].valuelen, nva[i].value);
   /* A NULL data reader would put FIN on the CONNECT stream; use a reader that
    * reports WOULDBLOCK when no payload is queued so the session stays open. */
   nghttp3_data_reader dr;
   memset(&dr, 0, sizeof dr);
   dr.read_data = wt_h3_read_data;
-  int rv = nghttp3_conn_submit_request(c->h3, sid, nva,
-                                       sizeof nva / sizeof nva[0], &dr, c);
+  rv = nghttp3_conn_submit_request(c->h3, sid, nva, nnva, &dr, c);
   if (rv != 0) {
     fprintf(stderr, "[wt] CONNECT submit: %s\n", nghttp3_strerror(rv));
     return -1;
-  }
-  int64_t enc = -1, dec = -1;
-  if (ngtcp2_conn_open_uni_stream(c->qc, &enc, NULL) == 0 &&
-      ngtcp2_conn_open_uni_stream(c->qc, &dec, NULL) == 0 &&
-      nghttp3_conn_bind_qpack_streams(c->h3, enc, dec) == 0) {
-    /* QPACK streams bound; h3 can now compress response headers. */
   }
   wt_flush_pending(c);
   return 0;
@@ -621,12 +843,21 @@ static int wt_open_socket(wt_conn* c) {
   fprintf(stderr, "[wt] remote %s:%u family=%s\n", c->host, c->port,
           ai->ai_family == AF_INET ? "IPv4" : "IPv6");
   freeaddrinfo(res);
+  /* ngtcp2 checks every received packet's path against the connection's
+   * path.  A NULL local address made ngtcp2_conn_read_pkt dereference a
+   * bogus pointer (measured 2026-12-04: SIGSEGV in ngtcp2_addr_eq, frame 1
+   * ngtcp2_path_eq).  Record the local endpoint from the socket. */
+  memset(&c->local, 0, sizeof c->local);
+  c->local_len = sizeof c->local;
+  if (getsockname(c->sock, (struct sockaddr*)&c->local, &c->local_len) != 0)
+    c->local_len = 0;
   c->sock_connected = 1;
   return 0;
 }
 
 static void wt_send_packet(wt_conn* c, const unsigned char* buf, size_t len) {
   if (!c->sock_connected || !len) return;
+  wt_pcap_write(1, c, buf, len);
   wt_ssize sent = send(c->sock, (const char*)buf, (int)len, 0);
   if (sent < 0)
     fprintf(stderr, "[wt] send %zu: %s\n", len, strerror(wt_last_error()));
@@ -657,6 +888,64 @@ static void wt_conn_reset(wt_conn* c) {
   c->sock = WT_BAD_SOCKET;
 }
 
+static void wt_raw_push(wt_conn* c, int64_t stream_id,
+                        const unsigned char* data, size_t len, int fin) {
+  wt_raw* w = (wt_raw*)calloc(1, sizeof *w);
+  if (!w) return;
+  if (len) {
+    w->data = (unsigned char*)malloc(len);
+    if (!w->data) { free(w); return; }
+    memcpy(w->data, data, len);
+  }
+  w->len = len;
+  w->stream_id = stream_id;
+  w->fin = fin;
+  if (c->raw_tail) c->raw_tail->next = w;
+  else c->raw = w;
+  c->raw_tail = w;
+}
+
+/* Write host-owned stream bytes (the control SETTINGS) as QUIC STREAM
+ * frames.  A full packet leaves the rest queued for the next pump. */
+static void wt_flush_raw(wt_conn* c) {
+#if defined(WEBLOX_HAVE_NGTCP2)
+  for (int pass = 0; c->raw && c->qc && pass < 8; ++pass) {
+    wt_raw* w = c->raw;
+    ngtcp2_vec vec;
+    vec.base = w->data ? w->data + w->off : NULL;
+    vec.len = w->len - w->off;
+    ngtcp2_ssize datalen = 0;
+    ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
+        c->qc, &c->qpath, NULL, c->pkt, sizeof c->pkt, &datalen,
+        w->fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE,
+        w->stream_id, w->len ? &vec : NULL, w->len ? 1 : 0, wt_now_us());
+    if (nwrite < 0) {
+      fprintf(stderr, "[wt] control stream: %s\n", ngtcp2_strerror((int)nwrite));
+      return;
+    }
+    if (nwrite > 0) {
+      fprintf(stderr, "[wt] control stream %lld: %ld B (data %ld)\n",
+              (long long)w->stream_id, (long)nwrite, (long)datalen);
+      wt_send_packet(c, c->pkt, (size_t)nwrite);
+    }
+    if (datalen > 0) w->off += (size_t)datalen;
+    if (w->off >= w->len) {
+      c->raw = w->next;
+      if (!c->raw) c->raw_tail = NULL;
+      free(w->data);
+      free(w);
+      continue;
+    }
+    /* A write can produce an ACK-only packet and leave our bytes queued
+     * (measured 2026-12-04: the SETTINGS reached the peer after the
+     * CONNECT HEADERS).  Retry while packets are still produced. */
+    if (nwrite <= 0) return;
+  }
+#else
+  (void)c;
+#endif
+}
+
 /* Feed h3 data queued by write_stream_js into QUIC frames on this pump. */
 static void wt_flush_pending(wt_conn* c) {
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
@@ -676,6 +965,8 @@ static void wt_flush_pending(wt_conn* c) {
     ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
         c->qc, &c->qpath, NULL, c->pkt, sizeof c->pkt, &datalen,
         NGTCP2_WRITE_STREAM_FLAG_NONE, sid, vec, (size_t)nvec, wt_now_us());
+    fprintf(stderr, "[h3] write stream=%lld bytes=%ld dl=%ld\n",
+            (long long)sid, (long)nwrite, (long)datalen);
     if (nwrite > 0) wt_send_packet(c, c->pkt, (size_t)nwrite);
     if (datalen > 0) nghttp3_conn_add_write_offset(c->h3, sid, (uint64_t)datalen);
     if (c->sending) {
@@ -792,6 +1083,10 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
   }
   SSL_CTX_set_default_verify_paths(conn->ssl_ctx);
   SSL_CTX_set_verify(conn->ssl_ctx, SSL_VERIFY_PEER, wt_verify_cert);
+  SSL_CTX_set_msg_callback(conn->ssl_ctx, wt_tls_msg);
+  /* `WC_WT_KEYLOG=<path>` writes the TLS traffic secrets, so the captured
+   * 1-RTT packets can be decrypted to see what the peer actually receives. */
+  SSL_CTX_set_keylog_callback(conn->ssl_ctx, wt_keylog_cb);
   conn->ssl = SSL_new(conn->ssl_ctx);
   if (!conn->ssl || ngtcp2_crypto_ossl_ctx_new(&conn->ossl_ctx, conn->ssl) != 0) {
     wt_signal_connect_error(conn, -3);
@@ -808,6 +1103,13 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
   conn->conn_ref.user_data = conn;
   SSL_set_app_data(conn->ssl, &conn->conn_ref);
   SSL_set_connect_state(conn->ssl);
+  /* OpenSSL 3.5 offers X25519MLKEM768 first and its ClientHello grows to
+   * 1524 B, so it spans two Initial packets (measured 2026-12-04: 1524 B
+   * ClientHello, CRYPTO 0..1027 in PN 1 and 1027..1524 in PN 2; the server
+   * ACKed only PN 1 and sent no ServerHello).  Offer the classic TLS 1.3
+   * groups so the hello fits one 1200 B Initial, the way Chrome's does for
+   * this endpoint.  Groups are a TLS preference: the server still chooses. */
+  SSL_set1_groups_list(conn->ssl, "X25519:P-256:P-384");
   static const unsigned char alpn[] = {2, 'h', '3'};
   SSL_set_alpn_protos(conn->ssl, alpn, sizeof alpn);
   SSL_set_tlsext_host_name(conn->ssl, conn->host);
@@ -815,7 +1117,7 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
   ngtcp2_callbacks callbacks;
   memset(&callbacks, 0, sizeof callbacks);
   callbacks.client_initial = ngtcp2_crypto_client_initial_cb;
-  callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+  callbacks.recv_crypto_data = wt_recv_crypto_data;
   callbacks.handshake_completed = wt_handshake_completed;
   callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
   callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
@@ -845,6 +1147,8 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
   dcid.datalen = NGTCP2_MIN_INITIAL_DCIDLEN;
   scid.datalen = 8;
   memset(&conn->qpath, 0, sizeof conn->qpath);
+  conn->qpath.local.addr = (struct sockaddr*)&conn->local;
+  conn->qpath.local.addrlen = conn->local_len;
   conn->qpath.remote.addr = (struct sockaddr*)&conn->remote;
   conn->qpath.remote.addrlen = conn->remote_len;
   ngtcp2_settings settings;
@@ -1110,6 +1414,7 @@ bool wt_init(void) {
   if (g_initialized) return true;
   memset(g_conns, 0, sizeof g_conns);
   g_initialized = 1;
+  wt_pcap_open();
 #if defined(_WIN32)
   WSADATA wsa;
   if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) g_sockets_ready = 1;
@@ -1136,15 +1441,21 @@ void wt_shutdown(void) {
 #endif
   g_sockets_ready = 0;
   g_initialized = 0;
+  if (g_pcap.fp) {
+    fclose(g_pcap.fp);
+    g_pcap.fp = NULL;
+  }
 }
 
 void wt_pump(void) {
 #if WT_BACKEND_READY
   if (!g_sockets_ready) return;
-  int64_t now_us = wt_now_us();
   for (int i = 0; i < WT_CONN_MAX; ++i) {
     wt_conn* c = &g_conns[i];
     if (!c->used || !c->qc) continue;
+
+    /* The control stream is host-owned; flush it before h3 streams. */
+    wt_flush_raw(c);
 
     /* Incoming UDP datagrams -> QUIC -> h3 -> engine receive ring. */
     for (int n = 0; n < 16; ++n) {
@@ -1157,10 +1468,20 @@ void wt_pump(void) {
         break;
       wt_ssize nread = recv(c->sock, (char*)c->pkt, sizeof c->pkt, 0);
       if (nread <= 0) break;
+      wt_pcap_write(0, c, c->pkt, (size_t)nread);
       ngtcp2_pkt_info pi;
       memset(&pi, 0, sizeof pi);
+      /* A fresh clock on every call: ngtcp2 asserts a non-decreasing
+       * timestamp, and wt_flush_raw above already advanced it. */
       int rv = ngtcp2_conn_read_pkt(c->qc, &c->qpath, &pi, c->pkt,
-                                    (size_t)nread, (ngtcp2_tstamp)now_us);
+                                    (size_t)nread,
+                                    (ngtcp2_tstamp)wt_now_us());
+      fprintf(stderr,
+              "[wt] read %ld B rv=%d hs=%d closing=%d draining=%d\n",
+              (long)nread, rv,
+              ngtcp2_conn_get_handshake_completed(c->qc) != 0,
+              ngtcp2_conn_in_closing_period(c->qc) != 0,
+              ngtcp2_conn_in_draining_period(c->qc) != 0);
       if (rv != 0 && rv != NGTCP2_ERR_DRAINING) {
         fprintf(stderr, "[wt] read pkt: %s\n", ngtcp2_strerror(rv));
         wt_signal_connect_error(c, rv);
@@ -1170,15 +1491,21 @@ void wt_pump(void) {
     }
     if (!c->used) continue;
 
-    /* Retransmission / keep-alive packets. */
-    if (ngtcp2_conn_get_expiry(c->qc) <= (ngtcp2_tstamp)now_us) {
-      ngtcp2_conn_handle_expiry(c->qc, (ngtcp2_tstamp)now_us);
-      ngtcp2_ssize n = ngtcp2_conn_write_pkt(c->qc, &c->qpath, NULL, c->pkt,
-                                             sizeof c->pkt, (ngtcp2_tstamp)now_us);
-      if (n > 0) wt_send_packet(c, c->pkt, (size_t)n);
-    }
-    if (c->handshake_done && !c->connect_sent && c->h3 &&
-        c->connect_stream == 0)
+    /* Retransmission / keep-alive packets.  `write_pkt` runs on every pump,
+     * not only when a timer expired: a Retry makes the client resend the
+     * Initial with the server's token at once, and `ngtcp2_conn_get_expiry`
+     * did not report that.  Measured 2026-12-04: the server's only reply was
+     * a 113 B Retry from :62090 (pcap: `f0` long header, kind 3, our SCID as
+     * DCID, a 20 B server SCID and a 62 B token) and nothing was sent back
+     * after it. */
+    if (ngtcp2_conn_get_expiry(c->qc) <= (ngtcp2_tstamp)wt_now_us())
+      ngtcp2_conn_handle_expiry(c->qc, (ngtcp2_tstamp)wt_now_us());
+    ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(
+        c->qc, &c->qpath, NULL, c->pkt, sizeof c->pkt,
+        (ngtcp2_tstamp)wt_now_us());
+    if (nwrite > 0) wt_send_packet(c, c->pkt, (size_t)nwrite);
+    if (c->handshake_done && !c->connect_opened && !c->connect_sent &&
+        c->h3)
       wt_open_h3_connect(c);
     wt_flush_pending(c);
   }

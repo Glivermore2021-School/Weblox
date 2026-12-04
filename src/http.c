@@ -472,6 +472,67 @@ static int derive_fqdn(const yyjson_val* join, char* out, size_t cap) {
 
 static char g_last_fqdn[160];
 static int g_last_port;
+/* The per-session WebTransport parameters from `NetStackConfig`, which the
+ * join reply carries as URL-encoded JSON:
+ *   {"pubKey":"…","port":62090,"caps":"1a2ddbc750f3189e",
+ *    "certHashes":["3r4Ls/Ht8Ac+1fnG0m8U/BiBHwblGIU7m2rNMdpwO9I="]}
+ * The capability token is different on every join; a stale one makes qdmux
+ * silently drop the CONNECT (measured 2026-12-04: TLS and a well-formed
+ * request, only keepalives back). */
+static char g_last_caps[64];
+static char g_last_cert_hash[128];
+
+static int hex_val(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
+static int url_decode(const char* in, char* out, size_t cap) {
+  size_t o = 0;
+  for (size_t i = 0; in[i] && o + 1 < cap; ++i) {
+    if (in[i] == '%' && in[i + 1] && in[i + 2]) {
+      const int hi = hex_val(in[i + 1]), lo = hex_val(in[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out[o++] = (char)((hi << 4) | lo);
+        i += 2;
+        continue;
+      }
+    }
+    out[o++] = in[i];
+  }
+  out[o] = 0;
+  return (int)o;
+}
+
+// Pick the WebTransport parameters out of joinScript.NetStackConfig.  Missing
+// fields leave the previous values in place.
+static void read_netstack_config(yyjson_val* join) {
+  const char* cfg = yyjson_get_str(yyjson_obj_get(join, "NetStackConfig"));
+  if (!cfg || !*cfg) return;
+  char text[768];
+  if (url_decode(cfg, text, sizeof text) <= 0) return;
+  yyjson_doc* doc = yyjson_read(text, strlen(text), 0);
+  if (!doc) {
+    fprintf(stderr, "[http] NetStackConfig is not JSON: %.120s\n", text);
+    return;
+  }
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  const char* caps = yyjson_get_str(yyjson_obj_get(root, "caps"));
+  if (caps && *caps) snprintf(g_last_caps, sizeof g_last_caps, "%s", caps);
+  yyjson_val* port = yyjson_obj_get(root, "port");
+  if (yyjson_is_int(port)) g_last_port = (int)yyjson_get_int(port);
+  yyjson_val* hashes = yyjson_obj_get(root, "certHashes");
+  if (yyjson_is_arr(hashes) && yyjson_arr_size(hashes) > 0) {
+    const char* hash = yyjson_get_str(yyjson_arr_get_first(hashes));
+    if (hash && *hash)
+      snprintf(g_last_cert_hash, sizeof g_last_cert_hash, "%s", hash);
+  }
+  fprintf(stderr, "[http] netstack: caps=%s port=%d cert=%s\n", g_last_caps,
+          g_last_port, g_last_cert_hash[0] ? g_last_cert_hash : "(none)");
+  yyjson_doc_free(doc);
+}
 
 // Parse the join response with yyjson and inject gameFqdn into joinScript.
 // Returns a malloc'd minified document, or NULL when no patch was needed.
@@ -482,11 +543,22 @@ static char* patch_join(const char* body, size_t len, size_t* outlen) {
     return NULL;
   }
   yyjson_val* root = yyjson_doc_get_root(doc);
+  const char* dump_path = getenv("WC_JOIN_DUMP");
+  if (dump_path && *dump_path) {
+    /* Dump the raw gamejoin reply so the real connect URL / capability
+     * token can be found (WC_JOIN_DUMP=/tmp/join.json). */
+    FILE* fp = fopen(dump_path, "wb");
+    if (fp) {
+      fwrite(body, 1, len, fp);
+      fclose(fp);
+    }
+  }
   yyjson_val* join = yyjson_obj_get(root, "joinScript");
   if (!yyjson_is_obj(join)) {
     yyjson_doc_free(doc);
     return NULL;
   }
+  read_netstack_config(join);
   /* A server-allocated gameFqdn is a bare qdmux hostname, not a URL.  Keep
    * ANY non-empty value; only derive one when the field is absent/empty. */
   const char* existing = yyjson_get_str(yyjson_obj_get(join, "gameFqdn"));
@@ -608,11 +680,28 @@ int weblox_http_wt_connect(void) {
     return -1;
   }
   const char* caps = getenv("WC_WT_CAPS");
+  if ((!caps || !*caps) && g_last_caps[0]) caps = g_last_caps;
+  if (!caps || !*caps) {
+    fprintf(stderr, "[http] wt connect: no X-Rbx-Capabilities token\n");
+    return -1;
+  }
+  /* The browser's measured URL spells the key `X%2DRbx%2DCapabilities`;
+   * `WC_WT_ENC=1` selects that spelling when comparing request shapes. */
+  const char* key = getenv("WC_WT_ENC") ? "X%2DRbx%2DCapabilities"
+                                        : "X-Rbx-Capabilities";
   char url[384];
-  snprintf(url, sizeof url,
-           "https://%s:%d/wt?X-Rbx-Capabilities=%s&X-Rbx-Close-Reason=utf8-v1",
-           g_last_fqdn, g_last_port > 0 ? g_last_port : 443,
-           (caps && *caps) ? caps : "102dcbc750b3189e");
+  const char* path = getenv("WC_WT_PATH");
+  if (path) {
+    /* Probe hook: a deliberately wrong path must come back 400 (measured
+     * 2026-12-02), which separates "qdmux drops our CONNECT" from
+     * "qdmux never sees it". */
+    snprintf(url, sizeof url, "https://%s:%d%s", g_last_fqdn,
+             g_last_port > 0 ? g_last_port : 443, path);
+  } else {
+    snprintf(url, sizeof url,
+             "https://%s:%d/wt?%s=%s&X-Rbx-Close-Reason=utf8-v1",
+             g_last_fqdn, g_last_port > 0 ? g_last_port : 443, key, caps);
+  }
   fprintf(stderr, "[http] wt connect: %s\n", url);
   return wt_connect(url) ? 0 : -1;
 }
