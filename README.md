@@ -52,10 +52,9 @@ leaves `libwebgpu_dawn` external; `build-host.yml` passes
 at O3 by `build-engine.yml`. The 0.749 O3 archives exist for Linux
 (97,517,327 B, SHA-256 `6053487e…`) and Windows (103,342,482 B, `0ef11079…`)
 and their extracted `WC.h` hashes to `5f58ea91…`, the same module as the
-generated C. The macOS leg of run `47145531396` was cancelled before it
-started, so macOS O3 is not published; CMake stops with an explicit error
-instead of downloading the incompatible 1ef archive. The 0.749 O0 archives
-(Linux 914,990,? B, macOS and Windows) remain for the debug loop. A host
+generated C. macOS O3 is being rebuilt; until it is published, `prebuilt`
+falls back to the next published level (O2, then O1, then O0) instead of
+downloading the incompatible 1ef archive. The O0 archives remain for the debug loop. A host
 built with `build-o3` (`cmake -S . -B build-o3`, default `auto`) boots to
 `SMOKE_OK mem=4294967296`, `startup_ms=552`, `join: initialized dm` and exits
 0.
@@ -305,7 +304,8 @@ pin) and `build-749` extracts `engine-linux-x64-static-o0.tar.zst`
 2026-12-04 runtime rebuild), and their executables measure **375,194,368 B**
 and **984,010,672 B**. The 296,473,616 B executable in `docs/ENGINE.md` is the
 `1ef` O3 one. The macOS leg of run `47145531396` was cancelled before it
-started, so there is no 0.749 O3 archive for macOS. See
+started, so there was no 0.749 O3 archive for macOS; the 2026-12-04 rebuild
+will publish it, and `prebuilt` falls back to O0 until then. See
 [`docs/ENGINE.md`](docs/ENGINE.md#where-the-wasm-comes-from).
 
 ### The SignalR upgrade needs the cookie, and the engine still sends nothing

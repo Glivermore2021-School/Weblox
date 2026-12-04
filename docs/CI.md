@@ -44,10 +44,9 @@ the full Chocolatey `openssl` package pinned as
 `OPENSSL_ROOT_DIR`, which `FindOpenSSL` reads from the environment.
 The macOS leg passes `install-lld: 'true'` because the static link needs
 `ld64.lld`; see [`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for
-why.  It also configures `-DWEBLOX_ENGINE_OPT=O0`: no macOS O3 archive is
-published (the macOS leg of build-engine run 47145531396 was cancelled before
-it started), while the macOS O0 archive is pinned.  Linux and Windows keep the
-default O3.  Measured 2026-12-04: the `macos-15` leg of build-engine run
+why.  All three legs use the default O3; CMake falls back to the next published
+level (O2, O1, then O0) when a platform has no O3 (macOS until its O3 rebuild is
+published), never to an unpinned bundle.  Measured 2026-12-04: the `macos-15` leg of build-engine run
 47435430012 acquired a runner and started its steps (it then skipped because
 the dispatch selected `platforms=linux-x64`), unlike the macOS leg of run
 47145531396, which was cancelled before starting.  Whether the pinned

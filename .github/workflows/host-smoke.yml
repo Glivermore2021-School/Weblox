@@ -48,10 +48,6 @@ jobs:
             install-lld: 'false'
           - os: macos-15
             install-lld: 'true'
-            # No macOS O3 archive is published (the macOS leg of
-            # build-engine run 47145531396 was cancelled); use the pinned O0
-            # archive, as the CMake error recommends.
-            engine-opt: O0
     defaults:
       run:
         shell: bash
@@ -80,8 +76,7 @@ jobs:
           # Every platform consumes the same prebuilt static archive.  Static
           # archives have no export table, so the wasm_rt_* gap that forced a
           # local compile on Windows no longer exists.
-          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DWEBLOX_ENGINE_OPT=${{ matrix.engine-opt || 'O3' }} 2>&1 \
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 \
             | tee ci-logs/configure.log
 
       - name: Build

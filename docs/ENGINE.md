@@ -54,8 +54,8 @@ WebTransport probe imports are implemented. The 0.749 O3 archives exist for
 linux-x64 (**97,517,327 B**, SHA-256 `6053487e…`) and windows-x64
 (**103,342,482 B**, `0ef11079…`); the macOS leg of run `47145531396` was
 cancelled before it started (`The job was not acquired by Runner of type hosted`),
-so macOS O3 is not published and CMake stops there with an explicit error
-instead of downloading the incompatible 1ef archive. Every published 0.749
+so macOS O3 is not published; `prebuilt` falls back to the next published
+level (O2, O1, then O0) instead of downloading the incompatible 1ef archive. Every published 0.749
 archive carries `WC.h` `5f58ea91…`, so any of them pairs with this header.
 
 **Dispatch 0.749 builds with `--ref engine/aef21dbb`.** `host-c` still pins
