@@ -1171,6 +1171,54 @@ implemented in `src/thread.c` / `src/mailbox.c`:
 - `_emscripten_notify_mailbox_postmessage` must create the target's mailbox
   box, so a signal that arrives before the target first waits is not dropped.
 
+### The Deno client joins; ours stops one step earlier (2026-12-04)
+
+`build/deno-old` (out-of-tree Deno host, same `aef21dbbee1e453e` engine)
+joined place 1818 on 2026-12-04. Its sequence, from
+`WC_COOKIE_FILE=$HOME/mizg.txt ./deno-old/deno-old 1818`:
+
+| Time | Line |
+| --- | --- |
+| 2.65 s | `setStage: (stage:Native)` |
+| 4.44 s | `setStage: (stage:UGCGame)` |
+| 4.45 s | `[xhr ] POST https://assetdelivery.roblox.com/v3/assets/prewarm -> 400` |
+| 4.49 s | `submitStartGameTask: scrips are loaded` |
+| 4.49 s | `[LIFECYCLE] joinGameSucceeded` |
+| 4.64 s | `NetworkClient:Create` |
+| 4.68 s | `! Joining game 'ddc45c2d-…' place 1818 at 10.32.38.225` |
+| 4.71 s | `Transport selection: … selectedTransport=RbxTransport, rccPort=61191` |
+| 4.81 s | `[draft02] constructed https://…qdmux.roblox.com:61191/wt?X%2DRbx%2D…` |
+| 5.49 s | `[draft02] CONNECT {":status":"200",…}`, 12× `INCOMING STREAM ACCEPTED` |
+| 5.57 s | `Connection accepted from 128.116.46.33|61191` |
+| 6.49 s | `Time taken to initialize schema = 58.966270 ms` |
+| 6.54 s | `Assigned peer id = 522` |
+
+The engine's HTTP runs in a worker even here: the prewarm POST's
+`[DFLog::HttpTraceError]` line carries thread tag `12`. The host side is
+`page/xhr.ts`, which intercepts the engine's XHR for
+`/v1/join-game*` and rewrites the reply (`patchJoin`); `page/worker.ts`
+runs the stock mirrored `WebClient.js` in a real
+`DedicatedWorkerGlobalScope`, so every `env` import is the JS glue's.
+
+Against our C host on the same engine: `setStage(UGCGame)` is reached
+(15.0 s), then only
+`loading status source=gui-service msg="Waiting for an available server"` —
+no `joinGameSucceeded`, no `NetworkClient:Create`, no
+`emscripten_start_fetch`. So the two hosts agree up to
+`submitStartGameTask`, and the engine's own join task is where ours stops.
+
+**A wrapped import must keep its `sig`.** The page wraps the suspending
+imports with `WebAssembly.Suspending`, using each glue function's `.sig`
+property (`We[k].sig`). Wrapping `We[k]` in a plain function for tracing
+(dropping `.sig`) stalls the engine before `setStage(Native)`: measured
+3 runs, 0 lifecycle events, only heartbeats. Removing the wrapper (or
+keeping the properties with `Object.assign`) joins again on the first
+attempt. Any host that wraps those imports has to preserve `sig`.
+
+The Deno client also flakes in early init (the README records it): 3 of 9
+runs on 2026-12-04 printed no lifecycle line at all, so retry before
+reading a no-join run as a result.
+
 ### The live gamejoin is a real allocation (2026-12-04)
 
 Measured against `https://gamejoin.roblox.com/v1/join-game` with the Chrome

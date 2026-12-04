@@ -1715,6 +1715,23 @@ the page passes `0`, so every worker claimed to be the main runtime thread;
 that is fixed too. Details:
 [`docs/JOIN.md`](docs/JOIN.md#the-joins-http-is-a-worker-realms-and-that-worker-is-never-spawned-2026-12-04).
 
+### The Deno host joins, so the host side is the measurement (2026-12-04)
+
+`build/deno-old` (the out-of-tree Deno client, same `aef21dbbee1e453e`
+engine) joined place 1818 on 2026-12-04: `setStage(UGCGame)` 4.44 s →
+`joinGameSucceeded` 4.49 s → `NetworkClient:Create` 4.64 s → `! Joining
+game` 4.68 s → `[draft02] CONNECT` 200 5.49 s →
+`Time taken to initialize schema = 58.966270 ms` → `Assigned peer id = 522`.
+The engine's HTTP is a worker's there too (thread tag `12` on the prewarm
+POST's `HttpTraceError`), and `page/xhr.ts` does the join POST for the
+engine. Our C host reaches `setStage(UGCGame)` and then only
+`Waiting for an available server`: no `joinGameSucceeded`, no
+`NetworkClient:Create`, no `emscripten_start_fetch`. Wrapping an engine
+import without its JSPI `sig` property stalls the engine before
+`setStage(Native)` (3 runs, 0 lifecycle lines), so any host that wraps
+those imports must preserve it. Details:
+[`docs/JOIN.md`](docs/JOIN.md#the-deno-client-joins-ours-stops-one-step-earlier-2026-12-04).
+
 ## Known constraints
 
 - **Two Windows portability bugs, both caught by the gate.**

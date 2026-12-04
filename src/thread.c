@@ -19,6 +19,11 @@ typedef struct worker {
   u32 pthread_ptr;
   u32 start;
   u32 arg;
+  // The page's `__pthread_create_js` is a suspending import: the caller's
+  // promise resolves only once the new worker has loaded the module and run
+  // its `cmd:2` init.  Ours returns before the thread exists at all, so the
+  // engine can go on to use a thread that has not started yet.
+  SDL_Semaphore* ready;
 } worker;
 
 static u32 read_guest_u32(u32 address) {
@@ -145,6 +150,8 @@ static int SDLCALL worker_main(void* param) {
     weblox_runtime_restore(&saved);
   }
 
+  if (w->ready) SDL_SignalSemaphore(w->ready);
+
   void* root = weblox_run_on_root(&w->inst, worker_entry_fn, w);
   if (!root) {
     fprintf(stderr, "[thread] start root failed ptr=%u start=%u\n",
@@ -175,13 +182,23 @@ u32 w2c_env_0x5F_pthread_create_js(struct w2c_env* env, u32 pthread_ptr,
   w->pthread_ptr = pthread_ptr;
   w->start = start;
   w->arg = arg;
+  w->ready = SDL_CreateSemaphore(0);
   SDL_Thread* thread = SDL_CreateThread(worker_main, "weblox-worker", w);
   if (!thread) {
+    if (w->ready) SDL_DestroySemaphore(w->ready);
     free(w);
     return 11;
   }
+  // Match the page's suspending create: do not return to the engine until the
+  // worker has run its init (`cmd:2`).  Bounded so a broken worker cannot
+  // hang the caller.
+  int started = 0;
+  if (w->ready) started = SDL_WaitSemaphoreTimeout(w->ready, 5000);
+  SDL_DestroySemaphore(w->ready);
+  w->ready = NULL;
   SDL_DetachThread(thread);
-  fprintf(stderr, "[thread] spawn ptr=%u start=%u\n", pthread_ptr, start);
+  fprintf(stderr, "[thread] spawn ptr=%u start=%u started=%d\n", pthread_ptr,
+          start, started);
   return 0;
 }
 
