@@ -355,21 +355,12 @@ int weblox_prepare(w2c_WebClient* inst) {
   }
 #endif
 
-  /* On a game page WasmPlayer always passes a launch JSON, not only for a
-   * deep link: the URL carries `placeId`, so `Ce` returns
-   * `{userId, launchJson}` with `{"userId":"…","placeId":"…"}` (both
-   * strings), and `pt` calls set_launch_params before
-   * set_authenticated_user_id.  WC_LAUNCH_PARAMS=off skips it for A/B
-   * runs. */
-  const char* launch_off = getenv("WC_LAUNCH_PARAMS");
-  if ((!launch_off || strcmp(launch_off, "off") != 0) &&
-      launch_json == NULL && auth_user_id > 0) {
-    char json[256];
-    int n = snprintf(json, sizeof json,
-                     "{\"userId\":\"%lld\",\"placeId\":\"%lld\"}",
-                     (long long)auth_user_id, (long long)place);
-    if (n > 0 && (size_t)n < sizeof json) launch_json = dup_text(json);
-  }
+  /* Do NOT synthesise launch params for a normal place join.  Measured
+   * 2026-12-04: passing {"userId":"<me>","placeId":"1818"} puts the engine
+   * on `POST gamejoin.roblox.com/v1/play-with-user`, which answers 403
+   * "Not authorized to join this experience".  With no launch JSON the same
+   * build posts `/v1/join-game` and reaches joinGameSucceeded.  A deep link
+   * still sets `launch_json` above; nothing else should. */
   {
     char* based = add_application_base_url(settings);
     if (based) {

@@ -87,6 +87,10 @@ int weblox_fiber_has_suspended_root(void);
 // weblox_deferred_pump() to drive parked roots.
 void* weblox_run_on_root(w2c_WebClient* inst, void (*fn)(void*), void* arg);
 int weblox_root_done(void* handle);
+
+// Set on a thread whose wasm called `emscripten_exit_with_live_runtime`.  The
+// root may be done after the unwind, but the runtime must stay alive.
+int weblox_fiber_live_runtime(void);
 void weblox_root_free(void* handle);
 
 // Park the calling fibre and hand control to the host event loop.  The return

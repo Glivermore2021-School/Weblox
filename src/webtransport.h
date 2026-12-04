@@ -32,6 +32,6 @@ void wt_set_signal(wt_signal_fn fn);
 u32 wt_active_connections(void);
 
 // Compare a peer certificate SHA-256 (lowercase hex) with pins from joinScript.
-bool wt_pin_matches(u32 connection_id, const char* sha256_hex);
+bool wt_pin_matches(u32 connection_id, const unsigned char* digest, size_t len);
 
 #endif

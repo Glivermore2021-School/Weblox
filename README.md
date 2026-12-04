@@ -126,9 +126,12 @@ archive (`914990cc…`) with the `aef` base URL and the `data/meta.json` built
 from the `aef` fsindex, and it boots: the InExperience patch loads and its Lua
 runs, `join: initialized dm` appears, the GL renderer comes up
 (GL ES 3.2, 1,827 shaders loaded, 786 compiled, `SceneManager` resized to
-1366x699), and a 200-turn run exits 0 (`RUN_TURNS=200`). The window is still
-black: the engine makes **no** join request and `rbx_wasm_rna_connect_js` is
-never called, and four `DefaultUnifiedPlasticVS…` material shaders are missing
+1366x699), and a 200-turn run exits 0 (`RUN_TURNS=200`). **Corrected
+2026-12-04:** the engine now does make the join request and does call
+`rbx_wasm_rna_connect_js` (worker dispatch and launch params were fixed; see the
+join bullet in Findings). At the time of this 2026-12-02 measurement neither
+happened. The window is still black, now because no DataModel arrives. Four
+`DefaultUnifiedPlasticVS…` material shaders are missing
 from `shaders_glsles3_web.pack` (`draws=3`). `WC_PREJOIN=off` logs the same
 `join: initialized dm` with zero `[http]` requests, so the injected join keys
 are not what starts the join. The pinned 0.749 player is `43,618 B`
@@ -1557,7 +1560,11 @@ The frame is **still black**. The engine logs
 `SurfaceController ... replaceDataModel: (stage:0, window = 0x0)`, then
 `RenderView created[1]` and `SurfaceController::start dataModel(0x…)`, so the
 null window does not stop the render view from being created; the render job
-still reports `No DM yet`. No `[wt]` connect occurs. Draws were 315–14,294 across runs
+still reports `No DM yet`. **Corrected 2026-12-04:** a `[wt]` connect now does
+occur — h3 `CONNECT` returns 200 and the engine receives
+`on_connect_success` — but no DataModel stream follows (see
+[JOIN.md](docs/JOIN.md#webtransport-connects-but-no-datamodel-measured-2026-12-04)).
+Draws were 315–14,294 across runs
 (14,294 draws / 7,302 clears / 3,274 turns in the best manual run), with
 `draw_fbo=0`, so the GL path is live but the data model is not attached. The
 31 embind bindings load with 0 failures and the pinned header generates 0
@@ -1784,8 +1791,9 @@ oracle's failure mode without changing the join.
   task could ever reach it. Parked roots now keep the instance and service the
   worker mailbox (`weblox_worker_pump_mailbox`) until the root is done;
   measured in a 30 s run, `start root parked … servicing mail` is followed by
-  the worker staying alive to process exit. This does not yet produce the
-  join by itself.
+  the worker staying alive to process exit. This was the worker-dispatch
+  blocker: with parked roots alive, the engine issues its own join requests
+  (see the join bullet below) without any main→worker replay.
 - **A silent WebSocket still joins in the oracle (control).** With
   `WC_FAKE_WS=1 WC_FAKE_WS_SILENT=1` (the fake socket creates and registers
   callbacks but never fires open, error, message or close), the oracle still
@@ -1793,19 +1801,18 @@ oracle's failure mode without changing the join.
   and logs `join: initialized dm` at **5.0 s**, `joinGameSucceeded` shortly
   after. The WebSocket is therefore not on the join path; earlier attempts to
   wake the host by replaying the oracle's socket events cannot work.
-- **The first request is started by a worker→worker mailbox post.** In the
-  oracle the first `client-status` call runs inside `check_mailbox` on thread
-  `65708112` after that thread receives `{cmd:4}` from worker `30968896`:
-  `[mbx~] _emscripten_notify_mailbox_postmessage 65708112,30968896`, then
-  `[mbx2~] worker->main` and `[mbx2~] main->worker`, then
-  `dispatchWorkerMessage → nr → check_mailbox → emscripten_start_fetch`. The
-  host never makes a post whose target is a worker TCB; its mailbox log only
-  ever shows `target=15950528` (main), so the request-building worker is never
-  woken. That is the current blocker, not the socket and not WasmRna. With a
-  60 s budget the host does reach `join: initialized dm` at 14.6 s and
-  `setStage: (stage:UGCGame)` at 15.0 s (2,734 turns), then stops at
-  `Waiting for an available server` with no engine `gamejoin` request. See
-  [docs/JOIN.md](docs/JOIN.md#a-workerworker-mailbox-wake-starts-the-first-request-2026-12-04).
+- **Join works: `/v1/join-game` then `joinGameSucceeded` (measured 2026-12-04).**
+  A default run (`WC_PLACE=1818`, no launch JSON) posts
+  `https://gamejoin.roblox.com/v1/join-game` at ~14 s, logs
+  `[LIFECYCLE] joinGameSucceeded`, `placeid:1818`, and exits 0 — 3/3
+  consecutive runs. Two separate blockers were fixed:
+  (a) `src/thread.c` freed a worker's instance at root park, so the HTTP worker
+  (`start=153932`) was created and then never serviced; parked roots now keep
+  the instance and pump that worker's mailbox (`start root done … servicing
+  mail`); (b) `set_launch_params({"userId","placeId"})` put the engine on
+  `POST gamejoin.roblox.com/v1/play-with-user`, returned **403**; the synthetic
+  launch params were removed, so the default path is `/v1/join-game`. See
+  [docs/JOIN.md](docs/JOIN.md#join-succeeds-measured-2026-12-04).
 - **The `experience-signals-ingest` abort is normal.** The oracle logs the same
   `HttpResponse(#1 …) time:1000.2ms (net:0.0ms) error:9 HttpError: Aborted` for
   `apis.roblox.com/experience-signals-ingest/public/v1/events/single`, so the
@@ -1828,14 +1835,48 @@ oracle's failure mode without changing the join.
   self-posts are now marked on that worker and drained at its next safe point
   (`weblox_deferred_mailbox_local`). The mailbox `self` argument matches the
   caller's `pthread_self()` on every measured post (`WC_TLS_LOG=1`).
-- **Worker TLS was not the join bug (corrected 2026-12-04).** The `main=1` on
-  the `[futex]` line is the main thread's own parked-root wait; every worker's
-  guest `pthread_self()` equals its TCB and its mailbox `self` matches. The
-  first worker (`start=153721`) still blocks in `memory.atomic.wait32` and
-  re-waits every ~1 s (`want=1,2,3,…`), never reaching the post +
-  `exit_with_live_runtime` that the oracle's same-`start` worker performs at
-  3.8 s. See
-  [docs/JOIN.md](docs/JOIN.md#worker-tls-is-correct-the-first-worker-never-dispatches-corrected-2026-12-04).
+- **Worker TLS was not the join bug; the worker was being freed (corrected
+  2026-12-04).** The `main=1` on the `[futex]` line is the main thread's own
+  parked-root wait; every worker's guest `pthread_self()` equals its TCB and its
+  mailbox `self` matches. The dispatch gap had a different cause: `src/thread.c`
+  destroyed a worker when its root parked. The WasmRna/HTTP workers park right
+  after their start routine, so the HTTP worker existed for one instant and
+  never serviced the mailbox the engine posted to. Parked roots now stay alive
+  and drain their own mailbox; the first engine HTTP requests follow within
+  ~1 s of the first park. See
+  [docs/JOIN.md](docs/JOIN.md#worker-dispatch-the-parked-root-was-freed-corrected-2026-12-04).
+- **The WebTransport certificate pin is base64, not hex (2026-12-04).**
+  `WebClient.js` decodes each pin with `atob`, while the host compared only the
+  hex digest. `wt_pin_matches()` now compares both encodings; the certificate
+  pin mismatch disappeared and QUIC/TLS plus an HTTP/3 `CONNECT` complete with
+  `:status: 200`. See
+  [docs/JOIN.md](docs/JOIN.md#webtransport-connects-but-no-datamodel-2026-12-04).
+- **`rbx_wasm_rna_on_connect_success` takes `(id, maxDatagramSize)` and is
+  delivered through embind (2026-12-04).** The host signalled one argument, and
+  `wt_set_signal` was never wired, so every `[wt] signal` was a log line and the
+  engine never learned that the transport connected. The signal path now calls
+  the engine's embind binding with both arguments on the connecting worker's
+  instance; the run logs
+  `[embind] call rbx_wasm_rna_on_connect_success(2) -> ok` at ~15 s.
+- **`Content-Encoding: gzip` is requested again (2026-12-04).** libcurl used to
+  send no `Accept-Encoding`, but CDN assets came back gzip anyway; the host then
+  failed to decode them. `CURLOPT_ACCEPT_ENCODING ""` is set on
+  `weblox_http_get` and the generic request path, and the image decode errors
+  are gone.
+- **Texture uploads from a PBO are byte offsets (2026-12-04).** With
+  `GL_PIXEL_UNPACK_BUFFER` bound, `glTexImage2D`/`glTexSubImage2D` take an
+  offset into the buffer, not a client pointer. `tex_upload_data()` translates
+  the guest pointer to that offset; eight texture entry points use it.
+- **The frame is still black because no DataModel arrives (measured
+  2026-12-04).** Join and transport are up, but the game session sends no
+  application streams: after `CONNECT` 200 the host reads only 42–68 B QUIC
+  ACK/keepalive datagrams, no `rbx_wasm_rna_on_stream_accepted`, no
+  `streamAccepted`, and the render side logs `No DM yet` (`draws=0` in that
+  run, 116 in an earlier one). In-context `glReadPixels` at 1366×699 is 100 %
+  `(0,0,0)`; the same path returns 100 % red under `WC_CLEAR_RED=1`, so the
+  readback itself is trustworthy. The next layer is the engine's WasmRna
+  stream plumbing, not GL. Diagnostic captures:
+  `WC_SCREENSHOT=<path.ppm> WC_SCREENSHOT_FRAME=<n>`.
 
 ## Known constraints
 

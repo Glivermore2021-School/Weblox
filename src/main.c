@@ -317,6 +317,15 @@ int main(void) {
   extern void weblox_import_trace_dump(void);
   weblox_import_trace_dump();
 #endif
+  // A kept worker still pumps its mailbox against the shared memory.  Freeing
+  // it under that pump aborts (measured SIGABRT at 20 s); the OS reclaims the
+  // host heap at exit, so only do the leak-checking free when no worker runs.
+  if (weblox_threads_live() > 0) {
+    fprintf(stderr, "[exit] %d worker thread(s) live; exit without free\n",
+            weblox_threads_live());
+    fflush(stderr);
+    _Exit(0);
+  }
   fprintf(stderr, "[exit] freeing instance\n");
   wasm2c_WebClient_free(&inst);
   fprintf(stderr, "[exit] freeing memory\n");

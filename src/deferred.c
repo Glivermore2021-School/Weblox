@@ -337,7 +337,7 @@ void weblox_mailbox_probe(w2c_WebClient* inst, const char* when) {
               fn);
     }
   }
-  static u32 last_mb, last_head, last_tail;
+  static _Thread_local u32 last_mb, last_head, last_tail;
   if (mb != last_mb) {
     fprintf(stderr, "[mbx] %s tcb=%u mb=%u cap=%u head=%u tail=%u table=%llu\n",
             when, inst->w2c_g3, mb, cap, head, tail,

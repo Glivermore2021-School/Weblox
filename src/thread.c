@@ -36,6 +36,14 @@ static u32 read_guest_u32(u32 address) {
 static u32 g_pending_main_ptr;
 static int g_pending_main_init;
 
+// Worker threads still running.  A returned start routine does not let the
+// engine forget the thread: it may still post a mailbox turn to that TCB
+// (measured on the HTTP worker), so the instance must stay alive.  Main uses
+// this count to skip freeing the shared memory under a live pump.
+static SDL_AtomicInt g_workers_live;
+
+int weblox_threads_live(void) { return SDL_GetAtomicInt(&g_workers_live); }
+
 static void guarded_call(w2c_WebClient* inst, void (*fn)(w2c_WebClient*)) {
   weblox_runtime_state saved;
   weblox_runtime_capture(&saved);
@@ -79,6 +87,8 @@ static void worker_entry_fn(void* arg) {
             (ptrdiff_t)((uintptr_t)entry->func -
                         (uintptr_t)&w2c_env_emscripten_asm_const_int));
     ((void (*)(void*, u32))entry->func)(entry->module_instance, w->arg);
+    fprintf(stderr, "[thread] start routine returned ptr=%u start=%u\n",
+            w->pthread_ptr, w->start);
   } else {
     fprintf(stderr, "[thread] bad start index %u\n", w->start);
   }
@@ -86,6 +96,7 @@ static void worker_entry_fn(void* arg) {
 
 static int SDLCALL worker_main(void* param) {
   worker* w = (worker*)param;
+  SDL_AtomicIncRef(&g_workers_live);
   weblox_fiber_init_worker(&w->inst);
   wasm_rt_init_thread();
   wasm2c_WebClient_instantiate(&w->inst, &g_env, &g_wasi);
@@ -160,13 +171,32 @@ static int SDLCALL worker_main(void* param) {
   }
 
   if (w->ready) SDL_SignalSemaphore(w->ready);
+  // WC_MBX_LOG: the engine dispatches to a thread id; compare that id with
+  // this worker's TCB and its TCB+104 mailbox pointer.
+  if (getenv("WC_MBX_LOG")) weblox_mailbox_probe(&w->inst, "worker-start");
 
   void* root = weblox_run_on_root(&w->inst, worker_entry_fn, w);
+  fprintf(stderr, "[thread] root finished ptr=%u start=%u done=%d live=%d\n",
+          w->pthread_ptr, w->start, root ? weblox_root_done(root) : -1,
+          weblox_fiber_live_runtime());
   if (!root) {
     fprintf(stderr, "[thread] start root failed ptr=%u start=%u\n",
             w->pthread_ptr, w->start);
   } else if (weblox_root_done(root)) {
     weblox_root_free(root);
+    // In the page a worker whose start routine returns ends its JS thread.
+    // This host has no such thread to end: the engine still holds the TCB and
+    // later posts mailbox turns to it (measured on start=153932, which drives
+    // every gamejoin/asset fetch).  Keep the instance and service the mailbox.
+    fprintf(stderr,
+            "[thread] start root done ptr=%u start=%u live=%d, servicing "
+            "mail\n",
+            w->pthread_ptr, w->start, weblox_fiber_live_runtime());
+    for (;;) {
+      weblox_worker_pump_mailbox();
+      if (getenv("WC_MBX_LOG")) weblox_mailbox_probe(&w->inst, "serving");
+      SDL_Delay(1);
+    }
   } else {
     // The page's worker stays alive after `await mo(start_routine,arg)`
     // suspends: its event loop keeps delivering `cmd:4` mailbox turns.  This
@@ -178,6 +208,7 @@ static int SDLCALL worker_main(void* param) {
             w->pthread_ptr, w->start);
     while (!weblox_root_done(root)) {
       weblox_worker_pump_mailbox();
+      if (getenv("WC_MBX_LOG")) weblox_mailbox_probe(&w->inst, "parked");
       SDL_Delay(1);
     }
     weblox_root_free(root);
@@ -185,6 +216,7 @@ static int SDLCALL worker_main(void* param) {
 
   wasm2c_WebClient_free(&w->inst);
   wasm_rt_free_thread();
+  SDL_AtomicDecRef(&g_workers_live);
   free(w);
   return 0;
 }

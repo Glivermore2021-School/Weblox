@@ -998,6 +998,10 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out,
   }
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_USERAGENT, weblox_user_agent());
+  // The browser fetch() hands the engine decoded bytes; without this libcurl
+  // returned the raw gzip stream and image decoders failed with
+  // `Failed to resolve texture format | 1f 8b 08 ...` (measured 2026-12-04).
+  curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
@@ -1161,6 +1165,7 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
   buf_t body = {NULL, 0, 0, MAX_BODY, 0};
   buf_t headers = {NULL, 0, 0, MAX_BODY, 0};
   curl_easy_setopt(curl, CURLOPT_URL, url);
+  curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);

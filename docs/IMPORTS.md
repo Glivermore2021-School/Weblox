@@ -266,6 +266,15 @@ The first wrapper set forwarded the raw `u32` for the five `glGenBuffers`,
 mislabelled it as `Call stack exhausted`. They now use
 `guest_ptr(a2, n * 4)`.
 
+Texture uploads had a second pointer bug. When `GL_PIXEL_UNPACK_BUFFER` is
+bound, `glTexImage2D`/`glTexSubImage2D` interpret their last argument as a
+**byte offset into the PBO**, not a client pointer. The engine uploads at least
+some textures that way. `tex_upload_data()` translates the guest pointer to the
+PBO offset (and still handles unbound uploads directly); eight texture entry
+points use it as of 2026-12-04. Whether the textures themselves are correct is
+not yet observable, because the game DataModel never arrives (see
+[JOIN.md](JOIN.md#webtransport-connects-but-no-datamodel-measured-2026-12-04)).
+
 `glGetString`/`glGetIntegerv` are served from a host cache built once in
 `gl_init` (main thread): 16,384 for `GL_MAX_TEXTURE_SIZE`, two ints for
 `GL_MAX_VIEWPORT_DIMS`, the space-separated `glGetStringi` list for

@@ -49,4 +49,9 @@ void weblox_mailbox_cleanup(u32 id);
 // the instance (the import itself runs during instantiate, when it doesn't).
 void weblox_thread_maybe_init_main(w2c_WebClient* inst);
 
+// Worker threads that have been created and not yet returned.  Main must not
+// free the shared memory while this is nonzero (a live worker's mailbox pump
+// still reads it).
+int weblox_threads_live(void);
+
 #endif

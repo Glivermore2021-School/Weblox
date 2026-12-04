@@ -1361,38 +1361,66 @@ post is made from the posting worker's start routine immediately before
 `page/env.ts` around the engine `Worker` shim; it saw exactly one such post in
 a 15 s run.
 
-The host never logs a post whose target is a worker TCB: all of them are
-`target=15950528` (main). Consequently no worker ever runs the
-request-building fiber and `emscripten_start_fetch` is never imported by the
-engine (the only `[http]` line is the host's own `users.roblox.com` probe).
+The host originally logged no post whose target was a worker TCB: all of them
+were `target=15950528` (main), and the only `[http]` line was the host's own
+`users.roblox.com` probe. That changed on 2026-12-04 once parked workers stopped
+being destroyed; see below.
 
-### The parked-worker free bug (fixed)
+### Worker dispatch: the parked root was freed (corrected 2026-12-04)
 
-`src/thread.c` used to free a worker's instance and wasm thread when its root
-parked. The WasmRna worker (`start=138141`) parks at ~1.6 s right after
-`Initialized WasmRna`; it was destroyed at that moment. Parked roots now keep
-the instance and run a service loop over that worker's mailbox. A 30 s run
-shows `start root parked … servicing mail` and the thread surviving to process
-exit. This is necessary but not sufficient for the join.
+An earlier revision of this file concluded that the first worker never
+dispatches and that the TLS/fibre bookkeeping was suspect. Both conclusions
+were wrong. The `[futex] … main=1` line is the **main** thread's own
+`memory.atomic.wait32` for its parked root, and `main=1` is correct for it.
+Measured with `WC_TLS_LOG=1`: every worker's guest `pthread_self()` equals the
+TCB passed to `_emscripten_thread_init`, and
+`_emscripten_notify_mailbox_postmessage`'s `self` equals `pthread_self()` on
+every call.
 
-### Worker TLS is correct; the first worker never dispatches (corrected 2026-12-04)
+The real gap was in `src/thread.c`: when a worker's root parked, the host freed
+that worker's instance and wasm thread. The WasmRna worker (`start=138141`)
+parks at ~1.6 s right after `Initialized WasmRna`, and the HTTP worker
+(`start=153932`) parks after its start routine; both were destroyed at that
+moment, so later mailbox posts had no thread to run on. Parked roots now keep
+their instance and run a service loop over their own mailbox (`start root done …
+servicing mail`), unconditionally (no `WC_KEEP_WORKERS` switch). After this
+change the engine makes its own HTTP requests and reaches the join path; no
+main→worker replay is needed.
 
-The earlier note in this file read the `[futex] … main=1` line as a worker wait
-and suspected the fibre/TLS bookkeeping. That was wrong. The line is the **main**
-thread's own `memory.atomic.wait32` (the parked root's fibre), and `main=1` is
-the correct answer for it. Measured with `WC_TLS_LOG=1` on a 20 s run: every
-worker's guest `pthread_self()` equals the TCB passed to
-`_emscripten_thread_init`, and `_emscripten_notify_mailbox_postmessage`'s `self`
-equals `pthread_self()` on every call.
+### Join succeeds (measured 2026-12-04)
 
-What is still measured is the dispatch gap. The host's first worker
-(`start=153721`, TCB `30999168`) never leaves its start routine: it blocks in
-`memory.atomic.wait32` on guest address `19757388` (that run's layout) with a
-~1 s timeout and re-waits with `want=1`, `want=2`, `want=3`, … on every retry
-(4,481 `want=3` retries logged 18 s into a 20 s run). It never calls `_emscripten_notify_mailbox_postmessage` and never
-reaches `emscripten_exit_with_live_runtime`. The oracle's same-`start` worker
-(`30968896`) posts `_s(65708112, 30968896)` at 3.8 s and exits with the live
-runtime. The host's only posts are `_s(main, main)` (the engine's local mailbox
-turn) and worker→main; there is no main→worker post, so the HTTP worker
-(`start=153932`) is created and then never given the request. The `start=153932`
-root also never parks or finishes in a 60 s run.
+A default run (`WC_PLACE=1818`, settings `WC_SETTINGS=/tmp/wcsettings-live-webgl.json`,
+`WEBLOX_RUN_MS=36000`) now posts
+`https://gamejoin.roblox.com/v1/join-game` and logs
+`[LIFECYCLE] joinGameSucceeded` about 15 s into the run, then exits 0. This was
+reproduced 3/3 times. The join API path also explains the earlier 403: a
+synthetic launch JSON (`{"userId",…,"placeId":…}`) via `set_launch_params`
+made the engine take the `POST gamejoin.roblox.com/v1/play-with-user` path,
+which returned 403. The synthetic launch params were removed from
+`src/prepare.c`; only an explicit deep-link launch JSON still calls
+`set_launch_params`.
+
+### WebTransport connects but no DataModel (measured 2026-12-04)
+
+Once join returned, the engine opened a WebTransport session. Three host bugs
+were fixed to get as far as a live HTTP/3 session:
+
+- the certificate pin digest is **base64** in `WebClient.js` (`atob`), not hex;
+  `wt_pin_matches()` now compares both encodings. The
+  `certificate pin mismatch` and `ERR_CRYPTO` reads are gone.
+- `rbx_wasm_rna_on_connect_success` takes **two** arguments
+  (`id, maxDatagramSize`); the host passed one. It now passes 1200, matching
+  `max_datagram_frame_size`.
+- `wt_set_signal` was never wired, so `[wt] signal …` was only a log line. The
+  signal path now invokes the engine's embind binding on the connecting
+  worker's instance: `[embind] call rbx_wasm_rna_on_connect_success(2) -> ok`.
+
+Measured result: `[wt] opening h3 CONNECT`, `:status: 200` with
+`x-rbx-capabilities: 1a2ddbc750f3189e`, then the embind callback succeeds. The
+world still does not load: no `rbx_wasm_rna_open_stream_js`, no
+`rbx_wasm_rna_on_stream_accepted`, and the only traffic afterwards is 42–68 B
+QUIC ACK/keepalive datagrams. The render side logs `No DM yet` at ~15 s; a
+60 s run reaches `draws=0` (116 in an earlier run) and an in-context
+`glReadPixels` capture is 100 % black. `WC_CLEAR_RED=1` makes the same capture
+100 % red, so the readback and the clear path are sound and the missing piece
+is the game-session DataModel, not GL.

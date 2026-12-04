@@ -638,7 +638,18 @@ void w2c_env_emscripten_unwind_to_js_event_loop(struct w2c_env* env) {
 // considers finished, which later falls into an `unreachable` trap.  Hand
 // control back to the host event loop instead, exactly like the other unwind
 // import.
+// `emscripten_exit_with_live_runtime` on a worker leaves the Web Worker's
+// event loop alive: the wasm stack unwinds, but the runtime (instance, heap,
+// mailbox) keeps running `cmd:4` turns.  The host's worker_main must not free
+// the instance and return when that unwind reaches the root, or the thread the
+// engine later posts to no longer exists.  Thread-local: it is a property of
+// the unwinding worker, not of the process.
+static _Thread_local int g_exit_with_live_runtime;
+
+int weblox_fiber_live_runtime(void) { return g_exit_with_live_runtime; }
+
 void w2c_env_emscripten_exit_with_live_runtime(struct w2c_env* env) {
   fprintf(stderr, "[fib] exit_with_live_runtime\n");
+  g_exit_with_live_runtime = 1;
   w2c_env_emscripten_unwind_to_js_event_loop(env);
 }

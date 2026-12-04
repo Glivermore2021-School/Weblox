@@ -26,6 +26,8 @@
 
 #include "host.h"
 #include "guest.h"
+#include "embind.h"
+#include "fibers.h"
 #include "webtransport.h"
 #include "ua.h"
 
@@ -184,6 +186,7 @@ typedef struct {
 
 static wt_conn g_conns[WT_CONN_MAX];
 static wt_signal_fn g_signal;
+static w2c_WebClient* g_wt_signal_inst;
 static int g_initialized;
 static int g_sockets_ready;
 
@@ -205,14 +208,49 @@ static void wt_log_once(const char* what) {
   fprintf(stderr, "[wt] %s not implemented\n", what);
 }
 
+// The engine exposes these callbacks through its embind registry
+// (`rbx_wasm_rna_on_*`); WebClient.js reaches them as `Module[name]`.  Call
+// them synchronously with the engine's i32 arguments.  Without this the host
+// logged every event and never told the guest, so a connected WebTransport
+// stayed idle and the DataModel never arrived.
+static void wt_signal_embind(const char* name, const u32* args, u32 argc) {
+  // These events belong to the WasmRna worker that called connect, not to
+  // main.  Its embind invokers and TLS live in that worker's instance.
+  w2c_WebClient* inst = g_wt_signal_inst ? g_wt_signal_inst : weblox_instance;
+  if (!inst) return;
+  switch (argc) {
+    case 1:
+      weblox_embind_call(inst, name, weblox_arg_i32((int32_t)args[0]),
+                         WEBLOX_ARG_END);
+      break;
+    case 2:
+      weblox_embind_call(inst, name, weblox_arg_i32((int32_t)args[0]),
+                         weblox_arg_i32((int32_t)args[1]), WEBLOX_ARG_END);
+      break;
+    case 3:
+      weblox_embind_call(inst, name, weblox_arg_i32((int32_t)args[0]),
+                         weblox_arg_i32((int32_t)args[1]),
+                         weblox_arg_i32((int32_t)args[2]), WEBLOX_ARG_END);
+      break;
+    case 5:
+      weblox_embind_call(inst, name, weblox_arg_i32((int32_t)args[0]),
+                         weblox_arg_i32((int32_t)args[1]),
+                         weblox_arg_i32((int32_t)args[2]),
+                         weblox_arg_i32((int32_t)args[3]),
+                         weblox_arg_i32((int32_t)args[4]), WEBLOX_ARG_END);
+      break;
+    default:
+      fprintf(stderr, "[wt] no embind marshalling for %s argc=%u\n", name, argc);
+      break;
+  }
+}
+
 static void wt_signal(const char* name, const u32* args, u32 argc) {
   if (g_signal) {
     g_signal(name, args, argc);
-  } else {
-    fprintf(stderr, "[wt] signal %s", name);
-    for (u32 i = 0; i < argc; ++i) fprintf(stderr, "%s%u", i ? "," : "(", args[i]);
-    fprintf(stderr, ")\n");
+    return;
   }
+  wt_signal_embind(name, args, argc);
 }
 
 static int64_t wt_now_ns(void) {
@@ -332,8 +370,10 @@ static void wt_signal_connect_error(wt_conn* c, int code) {
 }
 
 static void wt_signal_connect_success(wt_conn* c) {
-  u32 args[1] = {c->id};
-  wt_signal("rbx_wasm_rna_on_connect_success", args, 1);
+  // WebClient.js calls `rbx_wasm_rna_on_connect_success(id, maxDatagramSize)`.
+  // The second argument was missing, so the engine saw an undefined MTU.
+  u32 args[2] = {c->id, 1200};
+  wt_signal("rbx_wasm_rna_on_connect_success", args, 2);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -368,13 +408,44 @@ static void ring_put(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf, u3
 /* Certificate pins from joinScript                                          */
 /* ------------------------------------------------------------------------- */
 
-bool wt_pin_matches(u32 connection_id, const char* sha256_hex) {
+// WebClient.js hands the pins to `new WebTransport` as
+// `Uint8Array.from(atob(pin))`, i.e. each pin is *base64* of the 32-byte
+// SHA-256 digest.  This host used to compare the digest's hex string, so every
+// pinned join failed with ERR_CRYPTO before a single stream opened (measured
+// 2026-12-04, the game DataModel never arrived).  Accept base64 (the browser
+// form) and hex (handy for debugging) — both are public certificate hashes.
+static void wt_base64(const unsigned char* in, size_t n, char* out) {
+  static const char table[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 3) {
+    const unsigned v = (unsigned)in[i] << 16 |
+                       (i + 1 < n ? (unsigned)in[i + 1] << 8 : 0u) |
+                       (i + 2 < n ? (unsigned)in[i + 2] : 0u);
+    out[o++] = table[(v >> 18) & 63];
+    out[o++] = table[(v >> 12) & 63];
+    out[o++] = i + 1 < n ? table[(v >> 6) & 63] : '=';
+    out[o++] = i + 2 < n ? table[v & 63] : '=';
+  }
+  out[o] = '\0';
+}
+
+bool wt_pin_matches(u32 connection_id, const unsigned char* md, size_t len) {
   wt_conn* c = conn_get(connection_id);
-  if (!c || !sha256_hex || !*sha256_hex) return false;
+  if (!c || !md || len != 32) return false;
   /* No pins were supplied: the browser path accepts the platform trust store. */
   if (!c->npins) return true;
+  char hex[65];
+  static const char digits[] = "0123456789abcdef";
+  for (size_t i = 0; i < len; ++i) {
+    hex[i * 2] = digits[md[i] >> 4];
+    hex[i * 2 + 1] = digits[md[i] & 15];
+  }
+  hex[len * 2] = '\0';
+  char b64[64];
+  wt_base64(md, len, b64);
   for (u32 i = 0; i < c->npins; ++i)
-    if (!wt_strcasecmp(c->pins[i], sha256_hex)) return true;
+    if (!wt_strcasecmp(c->pins[i], hex) || !strcmp(c->pins[i], b64)) return true;
   fprintf(stderr, "[wt] certificate pin mismatch on connection %u\n", connection_id);
   return false;
 }
@@ -427,14 +498,7 @@ static int wt_verify_cert(int preverify_ok, X509_STORE_CTX* ctx) {
   unsigned int mdlen = 0;
   if (X509_digest(cert, EVP_sha256(), md, &mdlen) != 1 || mdlen != 32)
     return 0;
-  char hex[65];
-  static const char digits[] = "0123456789abcdef";
-  for (unsigned i = 0; i < 32; ++i) {
-    hex[i * 2] = digits[md[i] >> 4];
-    hex[i * 2 + 1] = digits[md[i] & 15];
-  }
-  hex[64] = '\0';
-  if (!wt_pin_matches(c->id, hex)) return 0;
+  if (!wt_pin_matches(c->id, md, mdlen)) return 0;
   /* joinScript pins are authoritative, like the browser certificate pinning
    * path; a matching pin accepts the peer even without a system trust store. */
   return 1;
@@ -1369,6 +1433,9 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
                                      u32 a, u32 b, u32 c, u32 d,
                                      u32 stats_interval_ms) {
   (void)env; (void)a; (void)b; (void)c; (void)d; (void)stats_interval_ms;
+  // Signals for this connection are delivered back to the worker that owns
+  // it, the way WebClient.js calls `Module.rbx_wasm_rna_on_*` on that thread.
+  g_wt_signal_inst = weblox_fiber_instance();
   wt_conn_start(id, guest_str(url), hashes, nhashes, data, head, tail, slot,
                 nslots);
 }

@@ -683,9 +683,25 @@ void w2c_env_glCompileShader(struct w2c_env* env, u32 a1) {
 }
 
 
+// WebGL's texture upload imports carry a *byte offset* into the bound pixel
+// unpack buffer, not a linear-memory address, when GL_PIXEL_UNPACK_BUFFER is
+// bound.  Converting the offset with guest_ptr() made every PBO upload read
+// the wrong bytes (the UI sampled black).  Query the binding at each upload:
+// the engine changes it, and a cached value would be one more piece of state
+// to keep in sync.  A zero pointer stays NULL (allocate without data).
+static const void* tex_upload_data(u32 ptr, size_t bytes) {
+  if (!ptr) return NULL;
+  int bound = 0;
+  if (p_gl_GetIntegerv)
+    GL_V(GetIntegerv, u32, int*)(0x88EFu /* GL_PIXEL_UNPACK_BUFFER_BINDING */,
+                                &bound);
+  if (bound) return (const void*)(uintptr_t)ptr;
+  return guest_ptr(ptr, bytes);
+}
+
 void w2c_env_glCompressedTexImage2D(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8) {
   (void)env;
-  const void* data = guest_ptr(a8, a7);
+  const void* data = tex_upload_data(a8, a7);
   if (!data) { gl_badptr(); return; }
   if (!p_gl_CompressedTexImage2D) { gl_miss("glCompressedTexImage2D"); return; }
   GL_V(CompressedTexImage2D, u32, u32, u32, u32, u32, u32, u32, const void*)(a1, a2, a3, a4, a5, a6, a7, data);
@@ -693,7 +709,7 @@ void w2c_env_glCompressedTexImage2D(struct w2c_env* env, u32 a1, u32 a2, u32 a3,
 
 void w2c_env_glCompressedTexImage3D(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9) {
   (void)env;
-  const void* data = guest_ptr(a9, a8);
+  const void* data = tex_upload_data(a9, a8);
   if (!data) { gl_badptr(); return; }
   if (!p_gl_CompressedTexImage3D) { gl_miss("glCompressedTexImage3D"); return; }
   GL_V(CompressedTexImage3D, u32, u32, u32, u32, u32, u32, u32, u32, const void*)(a1, a2, a3, a4, a5, a6, a7, a8, data);
@@ -701,7 +717,7 @@ void w2c_env_glCompressedTexImage3D(struct w2c_env* env, u32 a1, u32 a2, u32 a3,
 
 void w2c_env_glCompressedTexSubImage2D(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9) {
   (void)env;
-  const void* data = guest_ptr(a9, a8);
+  const void* data = tex_upload_data(a9, a8);
   if (!data) { gl_badptr(); return; }
   if (!p_gl_CompressedTexSubImage2D) { gl_miss("glCompressedTexSubImage2D"); return; }
   GL_V(CompressedTexSubImage2D, u32, u32, u32, u32, u32, u32, u32, u32, const void*)(a1, a2, a3, a4, a5, a6, a7, a8, data);
@@ -709,7 +725,7 @@ void w2c_env_glCompressedTexSubImage2D(struct w2c_env* env, u32 a1, u32 a2, u32 
 
 void w2c_env_glCompressedTexSubImage3D(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9, u32 a10, u32 a11) {
   (void)env;
-  const void* data = guest_ptr(a11, a10);
+  const void* data = tex_upload_data(a11, a10);
   if (!data) { gl_badptr(); return; }
   if (!p_gl_CompressedTexSubImage3D) { gl_miss("glCompressedTexSubImage3D"); return; }
   GL_V(CompressedTexSubImage3D, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, const void*)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, data);
@@ -1248,16 +1264,16 @@ void w2c_env_glStencilOp(struct w2c_env* env, u32 a1, u32 a2, u32 a3) {
 void w2c_env_glTexImage2D(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9) {
   (void)env;
   if (!p_gl_TexImage2D) { gl_miss("glTexImage2D"); return; }
-  const void* pixels = guest_ptr(a9, (size_t)a4 * a5 * 4u);
-  if (!pixels) { gl_badptr(); return; }
+  const void* pixels = tex_upload_data(a9, (size_t)a4 * a5 * 4u);
+  if (!pixels && a9) { gl_badptr(); return; }
   GL_V(TexImage2D, u32, u32, u32, u32, u32, u32, u32, u32, const void*)(a1, a2, a3, a4, a5, a6, a7, a8, pixels);
 }
 
 void w2c_env_glTexImage3D(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9, u32 a10) {
   (void)env;
   if (!p_gl_TexImage3D) { gl_miss("glTexImage3D"); return; }
-  const void* pixels = guest_ptr(a10, (size_t)a4 * a5 * a6 * 4u);
-  if (!pixels) { gl_badptr(); return; }
+  const void* pixels = tex_upload_data(a10, (size_t)a4 * a5 * a6 * 4u);
+  if (!pixels && a10) { gl_badptr(); return; }
   GL_V(TexImage3D, u32, u32, u32, u32, u32, u32, u32, u32, u32, const void*)(a1, a2, a3, a4, a5, a6, a7, a8, a9, pixels);
 }
 
@@ -1300,16 +1316,16 @@ void w2c_env_glTexStorage3D(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4,
 void w2c_env_glTexSubImage2D(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9) {
   (void)env;
   if (!p_gl_TexSubImage2D) { gl_miss("glTexSubImage2D"); return; }
-  const void* pixels = guest_ptr(a9, (size_t)a4 * a5 * 4u);
-  if (!pixels) { gl_badptr(); return; }
+  const void* pixels = tex_upload_data(a9, (size_t)a4 * a5 * 4u);
+  if (!pixels && a9) { gl_badptr(); return; }
   GL_V(TexSubImage2D, u32, u32, u32, u32, u32, u32, u32, u32, const void*)(a1, a2, a3, a4, a5, a6, a7, a8, pixels);
 }
 
 void w2c_env_glTexSubImage3D(struct w2c_env* env, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9, u32 a10, u32 a11) {
   (void)env;
   if (!p_gl_TexSubImage3D) { gl_miss("glTexSubImage3D"); return; }
-  const void* pixels = guest_ptr(a11, (size_t)a4 * a5 * a6 * 4u);
-  if (!pixels) { gl_badptr(); return; }
+  const void* pixels = tex_upload_data(a11, (size_t)a4 * a5 * a6 * 4u);
+  if (!pixels && a11) { gl_badptr(); return; }
   GL_V(TexSubImage3D, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, const void*)(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, pixels);
 }
 

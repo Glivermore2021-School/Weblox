@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(WEBLOX_HAVE_SDL3)
@@ -670,8 +671,68 @@ bool weblox_window_pump(void) {
   return !g_should_close;
 }
 
+// WC_SCREENSHOT=<path> [WC_SCREENSHOT_FRAME=N]: read the default framebuffer
+// on present N (default 1) and write a binary PPM.  Wayland sessions deny
+// external screenshot tools, so the only reliable capture is inside the GL
+// context.  Diagnostic only; unset means no work.
+static void screenshot_if_requested(void) {
+#if defined(WEBLOX_HAVE_SDL3)
+  static unsigned long frame;
+  static int done;
+  const char* path = getenv("WC_SCREENSHOT");
+  if (!path || !*path || done) {
+    ++frame;
+    return;
+  }
+  const char* want_s = getenv("WC_SCREENSHOT_FRAME");
+  const unsigned long want = want_s ? strtoul(want_s, NULL, 10) : 1;
+  if (++frame < want) return;
+  done = 1;
+  int w = 0, h = 0;
+  SDL_GetWindowSizeInPixels(g_window, &w, &h);
+  if (w <= 0 || h <= 0) return;
+  unsigned char* px = malloc((size_t)w * (size_t)h * 4u);
+  typedef void (*read_pixels_fn)(int, int, int, int, unsigned, unsigned, void*);
+  read_pixels_fn read_pixels =
+      (read_pixels_fn)SDL_GL_GetProcAddress("glReadPixels");
+  if (!px || !read_pixels) {
+    free(px);
+    return;
+  }
+  typedef void (*clear_color_fn)(float, float, float, float);
+  typedef void (*clear_fn)(unsigned);
+  typedef unsigned (*get_error_fn)(void);
+  if (getenv("WC_CLEAR_RED")) {
+    clear_color_fn clear_color =
+        (clear_color_fn)SDL_GL_GetProcAddress("glClearColor");
+    clear_fn clear = (clear_fn)SDL_GL_GetProcAddress("glClear");
+    if (clear_color && clear) {
+      clear_color(1.0f, 0.0f, 0.0f, 1.0f);
+      clear(0x4000u /* GL_COLOR_BUFFER_BIT */);
+    }
+  }
+  read_pixels(0, 0, w, h, 0x1908u /* GL_RGBA */, 0x1401u /* GL_UNSIGNED_BYTE */,
+              px);
+  get_error_fn get_error = (get_error_fn)SDL_GL_GetProcAddress("glGetError");
+  fprintf(stderr, "[gl] readpixels %dx%d err=%u px0=%02x%02x%02x\n", w, h,
+          get_error ? get_error() : 0u, px[0], px[1], px[2]);
+  FILE* f = fopen(path, "wb");
+  if (f) {
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int y = h - 1; y >= 0; --y)
+      for (int x = 0; x < w; ++x)
+        fwrite(px + ((size_t)y * (size_t)w + (size_t)x) * 4u, 1, 3, f);
+    fclose(f);
+    fprintf(stderr, "[gl] screenshot %dx%d frame=%lu -> %s\n", w, h, frame,
+            path);
+  }
+  free(px);
+#endif
+}
+
 void weblox_window_present(void) {
 #if defined(WEBLOX_HAVE_SDL3)
+  screenshot_if_requested();
   if (g_ready && g_window) SDL_GL_SwapWindow(g_window);
 #else
   window_log_once("present (no window)");
