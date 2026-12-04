@@ -663,6 +663,26 @@ O3 comparison (2026-12-04, same probe): `build-o3` also sends 1200 B and gets
 O3 engine is an older build (`joinScript` 4,639 B vs 4,654 B), so only the
 join behaviour is a like-for-like comparison.
 
+### The endpoint is not always qdmux, and it never answers
+
+Two allocations on 2026-12-04 built different URLs from the same reply shape:
+
+| Join reply | Client URL |
+| --- | --- |
+| `joinScript` with `MachineAddress`/`NetStackPort` | `https://<hash>-0a220283-c576.80741f22.qdmux.roblox.com:50550/wt?…` |
+| `joinScript` with `MachineAddress` = `35.174.5.189`, `NetStackPort` = `62090` | `https://ec2-35-174-5-189.compute-1.amazonaws.com:62090/wt?…` |
+
+The host resolves to IPv4 (`AF_UNSPEC` can hand back an IPv6 result that is
+sent to and silently dropped, so the lookup now asks for `AF_INET` first and
+logs `[wt] remote … family=IPv4`). Neither endpoint answered the 1200 B
+Initial: no `[wt] read pkt`, no `CONNECT`, and `send` reports no error. One
+run aborted (exit 134) right after the engine's thread spawn with no error
+text — cause unknown, not attributed to the transport.
+
+Chromium's WebTransport is QUICHE, not ngtcp2, so the two clients are not
+byte-identical; no Chromium checkout was inspected on this machine and the
+transport-parameter difference is still unknown.
+
 That browser join needs a WebGPU device. `WasmPlayer.js` picks WebGPU by default
 (`W = k.renderer !== void 0 ? k.renderer === "webgpu" : Ut()`, `Ut` is
 `WasmPreferWebGPU`) and has no GL fallback: `st()` throws and nothing catches

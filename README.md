@@ -277,6 +277,15 @@ body does: with `WC_COOKIE_JAR=1` the host seeds a curl cookie share with
 is the same self-bootstrap a browser page gets, and it is what the host would
 need if the engine's own two-field join body were ever used.
 
+The endpoint is not always qdmux: one 2026-12-04 allocation built
+`https://<hash>…qdmux.roblox.com:50550/wt?…`, another built
+`https://ec2-35-174-5-189.compute-1.amazonaws.com:62090/wt?…` from
+`MachineAddress` `35.174.5.189` and `NetStackPort` `62090`. Neither answered
+the 1200 B Initial (`send` reported no error, no `[wt] read pkt`); one run
+aborted (exit 134) after the engine's thread spawn with no error text, cause
+unknown. Chromium's client is QUICHE, not ngtcp2, and no Chromium checkout
+was inspected here, so the transport difference is unknown.
+
 ### O0 vs O3, same probe
 
 Measured 2026-12-04, 200 turns, place 1818: both builds send the 1200 B first

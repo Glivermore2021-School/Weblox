@@ -571,12 +571,20 @@ static int wt_open_socket(wt_conn* c) {
   snprintf(port_text, sizeof port_text, "%u", c->port);
   struct addrinfo hints;
   memset(&hints, 0, sizeof hints);
-  hints.ai_family = AF_UNSPEC;
+  /* The qdmux gateway on this network only answers on IPv4.  An AF_UNSPEC
+   * lookup can return an IPv6 address first; `connect` succeeds and the
+   * Initial is sent into a hole with no reply and no error (measured
+   * 2026-12-04: 1200 B first flight, nothing back).  Ask for IPv4, then
+   * fall back to anything. */
+  hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_DGRAM;
   struct addrinfo* res = NULL;
   if (getaddrinfo(c->host, port_text, &hints, &res) != 0 || !res) {
-    fprintf(stderr, "[wt] cannot resolve %s\n", c->host);
-    return -1;
+    hints.ai_family = AF_UNSPEC;
+    if (getaddrinfo(c->host, port_text, &hints, &res) != 0 || !res) {
+      fprintf(stderr, "[wt] cannot resolve %s\n", c->host);
+      return -1;
+    }
   }
   struct addrinfo* ai = res;
   while (ai && ai->ai_family != AF_INET && ai->ai_family != AF_INET6)
@@ -610,6 +618,8 @@ static int wt_open_socket(wt_conn* c) {
     memcpy(&c->remote, ai->ai_addr, ai->ai_addrlen);
     c->remote_len = (socklen_t)ai->ai_addrlen;
   }
+  fprintf(stderr, "[wt] remote %s:%u family=%s\n", c->host, c->port,
+          ai->ai_family == AF_INET ? "IPv4" : "IPv6");
   freeaddrinfo(res);
   c->sock_connected = 1;
   return 0;
