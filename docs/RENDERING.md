@@ -233,6 +233,14 @@ carrier of the WABT runtime - so the archive's unpatched `wasm_rt_trap`
 longjmps and the renderer iteration dies. Source mode links the patched
 runtime.
 
+**Corrected 2026-12-04 (second finding):** the first rebuild still aborted.
+`wasm_rt_trap` was declared `WASM_RT_NO_RETURN`, so the compiler discarded the
+patch's `return`; the object logged `[trap] unaligned atomic ignored` and fell
+through to `abort()`. `deps/wabt/wasm-rt.h` now declares it normally, and a
+direct `wasm_rt_trap(9)` link test at `-O0` and `-O2` returns 0. The archive
+must be rebuilt again to carry this; run 47435430012's 136,885,729 B /
+`26662929...` asset is the ineffective one and is not pinned.
+
 The fix is an archive rebuild, not a host edit: `build-engine` with `opt=O0`,
 `platforms=linux-x64`, `force=true` recompiles `deps/wabt/wasm-rt-*.c` with the
 patch and republishes `engine-linux-x64-static-o0.tar.zst`; then update

@@ -155,8 +155,11 @@ built 2026-12-02 by run 46934440397) carries its own `wasm_rt_trap`;
 `deps/wabt/wasm-rt-impl.c` ignores `WASM_RT_TRAP_UNALIGNED` (patched 2026-12-03
 after a 1,500-turn run), but prebuilt static mode deliberately does not link
 `wc_runtime`, so the archive's unpatched copy longjmps. Source mode links the
-patched runtime. The remaining step is to rebuild the O0 Linux archive with
-`build-engine` and update `ENGINE_LINUX_STATIC_O0_SHA256`.
+patched runtime. The first rebuild (run 47435430012, 136,885,729 B) still
+aborted: `wasm_rt_trap` was declared `WASM_RT_NO_RETURN`, so the compiler
+discarded the patch's `return`. `deps/wabt/wasm-rt.h` no longer does; a direct
+`wasm_rt_trap(9)` call at O0 and O2 returns 0. A second rebuild is in progress;
+the archive is pinned only after its runtime object passes the same test.
 
 In GL mode the same run loads 1,827 shaders, reaches `SceneManager`, and makes
 245 draws, but every captured pixel is zero; the four
