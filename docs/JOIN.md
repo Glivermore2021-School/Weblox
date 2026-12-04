@@ -242,12 +242,20 @@ surface has 0 missing entry points, and all 55 `1ef` asm-const keys (plus the
 the started data model to the render job, plus the server connect — not another
 `w2c_env_*` implementation.
 
-The same `aef` engine in a browser now joins: the user loaded
-`tools/keep-play-extension/` on 2026-12-03 and `play.roblox.com` joined the
-experience with no engine change at all. So the account, the place, the endpoint
+The same `aef` engine in a browser now joins: an MV3 content script (removed
+on 2026-12-03) answered the gate and `play.roblox.com` joined the experience
+with no engine change at all. That join ran the build this
+pin names: 62 of the recorded `setup.rbxcdn.com` URLs in the run name
+`version-aef21dbbee1e453e`, and the page loaded `WebClient.js` from that base
+(171,077 B, `c09b2ddb…`). The JS read as the oracle is `.cache/js-749/`
+(`WasmPlayer.js` 43,618 B, `9bb9474d…`), the same generation; `.cache/js/` is
+an older pair (165,774 B / 38,371 B) of unknown client version. So the account, the place, the endpoint
 and this engine build are all joinable, and the remaining gap is **on the host
 side** — the loader/host inputs or the engine call that starts its own join — not
-the server's answer.
+the server's answer. That join calls `rbx_wasm_rna_connect_js` **0 times** and
+runs neither WebTransport probe, so the import this host treats as the join
+starter is not what a real client uses (measured 2026-12-03, see
+[`IMPORTS.md`](IMPORTS.md#a-joined-browser-client-135-of-330-imports-no-connect_js)).
 
 Matching the browser's loader inputs is not enough by itself: with
 `WC_PREJOIN=off WC_LAUNCH_PARAMS=off` on `build-749` (150 turns, place 189707)
@@ -479,12 +487,87 @@ memory:
 
 So the bounce away from `play.roblox.com` is **client-side, one `fetch` deep,
 before the client boots**. Blocking the `www.roblox.com` navigation alone would
-not help: the page `return`s after the redirect call. `tools/keep-play-extension/`
-answers that one request with `{"hasAccess":true}` from a MAIN-world
-`document_start` content script. The user loaded it on 2026-12-03 and the web
-page **joined the experience**: the access answer is the only gate between the
-browser client and a join. The host's engine join path still never runs, so the
-remaining gap is on the host side, not in the account or the endpoint.
+not help: the page `return`s after the redirect call. `tools/cdp_join.py`
+answers that one request with `Fetch.fulfillRequest`; an MV3 content script
+gave the same answer until it was removed on 2026-12-03. The access answer is
+the only gate between the browser client and a join, and it is the page's gate
+only — `src/` never fetches `guac-v2/v1/playtest-access` (measured
+2026-12-03: `grep -rn` over `src/` for `guac`, `playtest-access` and
+`hasAccess` returns nothing), so the harness's answer is oracle scaffolding,
+never a host dependency. Measured after the relaunch: none of
+`/tmp/cdp-profile`, `/tmp/cdp-profile-verify` or `/tmp/weblox-cdp-profile`
+records an unpacked extension (`"location":4` count 0 in every `Preferences`)
+and `Extensions.loadUnpacked` is refused on a page session, so that join was
+answered by the harness's `Fetch.fulfillRequest`. The host's engine join path
+still never runs, so the remaining gap is on the host side, not in the account
+or the endpoint.
+
+A hand-driven Chrome needs nothing installed either: `--attach` answers the
+gate on the attached page session with `Fetch.fulfillRequest`. Measured
+2026-12-03 on
+`/tmp/weblox-cdp-profile`, whose `Default/Preferences` `extensions.settings`
+locations are `[5,5,6,5,5,10]` (no `4` unpacked): `[cdp] answering gate:
+.../playtest-access/1818`, then `200 GET` on that URL among 54 recorded
+requests, the same `version-aef21dbbee1e453e` base (`WebClient.wasm.br`,
+`Content-Length: 23,893,138`), no navigation away from
+`play.roblox.com/games/start?placeId=1818`, and title "Crossroads". Read from
+the live page after the run: 660 import keys / 270 called (135 names, each
+counted under `env` and `wasi_snapshot_preview1`), 85 of 86 exports, two
+SignalR sockets, no `WebTransport` in the page realm. That run's socket
+dropped with `1011 keepalive ping timeout` at the end, so the harness writes
+`--rbxlog` on every progress tick and connects with `ping_interval=None`; the
+page kept running and gave the record above. That log's 54 requests contain
+no `gamejoin`, because the join is a worker's request and the worker targets
+got only `Runtime.enable` on that run; the extension is gone, so nothing
+answers the gate when no CDP client is attached.
+
+## The join is a worker's POST, then WebTransport (2026-12-03)
+
+Added 2026-12-03. Traced with `tools/cdp_join.py --attach` once the harness
+enabled Network on every attached target; before that the page session logged
+54 requests and none was the join. The run recorded **529** requests, **370**
+from `em-pthread` worker targets and **159** from the page:
+
+| Request | Session | Status | Bytes |
+| --- | --- | --- | --- |
+| `POST https://gamejoin.roblox.com/v1/join-game` | worker `D9DAD65A…` | 200 | 9,914 |
+| `OPTIONS https://gamejoin.roblox.com/v1/join-game` | page | 200 | 0 |
+| `POST https://apis.roblox.com/realtime-replay-api/v1/replay` | worker | 403, then 200 | — |
+
+`Network.webTransportCreated` followed in worker session `4E122F36…` for
+`https://653693a244848573c6432c8dde32e7ff-0a220283-c576.80741f22.qdmux.roblox.com:50550/wt?X%2DRbx%2DCapabilities=102dcbc750b3189e&X-Rbx-Close-Reason=utf8-v1`,
+with `webTransportConnectionEstablished` on that same session. The engine
+logged `Transport selection: … selectedTransport=RbxTransport, rccPort=50550,
+DatacenterId=25960`, `UDMUX Address = 128.116.31.34, Port = 50550`,
+`Connection accepted from 128.116.31.34|50550`, `Replicator created for
+player 1.0.0.0|38418` and `Assigned peer id = 798`.
+
+So the join is the engine's own request, issued from an `em-pthread` worker
+realm, and so is WebTransport; the page only sends the CORS preflight and
+keeps its SignalR `userhub` socket. `src/http.c` already builds that exact
+`qdmux` name (`token-hex - rcc-ip-hex - netstack-port-hex . (udmux last octet
++ 1) . qdmux`): `c576` is port 50550, `0a220283` is `10.34.2.131`, and
+`80741f22` is `128.116.31.33` plus one.
+
+That browser join needs a WebGPU device. `WasmPlayer.js` picks WebGPU by default
+(`W = k.renderer !== void 0 ? k.renderer === "webgpu" : Ut()`, `Ut` is
+`WasmPreferWebGPU`) and has no GL fallback: `st()` throws and nothing catches
+it, so `pt()` never reaches `WebClient.wasm`. Measured 2026-12-03 without
+Vulkan switches, it logged `[WasmPlayer] Selected WebGPU` then
+`[WasmPlayer] startup failed: Error: The browser did not provide a WebGPU
+adapter.` after `WebClient.wasm.br` (HTTP 200, 23,893,138 B) and 25,085 flags,
+and showed "Unable to start Roblox. Check the console and reload." With
+`--enable-unsafe-webgpu --enable-features=Vulkan --disable-vulkan-surface`
+(Chrome 158.0.8127.88, Mesa 25.0.7, Intel UHD 620 plus llvmpipe) the device
+came up with `texture-compression-bc`, `-etc2`, `-astc` and the rest of the
+page's required features; the page logged `[WasmPlayer] Engine channel set to
+"production"`, made `[wasm-cors]`-tagged engine requests, opened
+`wss://realtime-signalr.roblox.com/userhub/?id=`, and place 1818 rendered. "The
+browser joins" above is therefore a WebGPU join, not a GL one. In
+`tools/cdp_join.py` the access answer comes from `Fetch.fulfillRequest`, because
+the CDP profile has no extension (`Extensions.loadUnpacked` returned `-32000
+Method not available` on a page session). See
+[`RENDERING.md`](RENDERING.md#the-page-picks-webgpu-and-throws-without-an-adapter).
 
 ### An archive and an asset list from different clients do not mix
 

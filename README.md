@@ -72,6 +72,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `deps/pins.env` | every download hash, single source of truth |
 | `cmake/FetchAsset.cmake` | hash-verified download and unpack |
 | `tools/gen_stubs.py` | generates no-op imports from `WC.h` |
+| `tools/cdp_join.py` | Chrome DevTools harness: answers the playtest gate, injects the cookie, records the page's wasm imports/exports and every page and worker request, websocket and WebTransport |
 | `tools/make_overlay.py` | old-bundle atomic redirect + trap tracing; the new bundle needs no redirect |
 | `tools/patches/` | pinned wasm2c patches for `1ef` generation |
 | `tools/wasm2c/` | FetchContent project that builds the pinned, patched generator |
@@ -113,7 +114,9 @@ under `docs/`.
 
 ## Findings
 
-Measured against `version-1ef59424f70d4932` unless stated otherwise.
+Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
+findings recorded before 2026-12-03 name `version-1ef59424f70d4932` where they
+used it.
 
 ### A matched 0.749 host boots and renders; the engine never joins
 
@@ -137,6 +140,33 @@ not a join payload. The corrections and the archive/asset mismatch that killed
 the previous build (the `1ef` engine asked for 15,714,082 B of InExperience
 while its CDN serves 15,401,092 B) are in
 [`docs/JOIN.md`](docs/JOIN.md#the-matched-0749-host-2026-12-02).
+
+### The engine pin, the page's JS and the oracle are one 0.749 build
+
+Added 2026-12-03. `deps/pins.env` pins `WASM_VERSION=version-aef21dbbee1e453e`
+(0.749), and that is still the live client: resolved 2026-12-03,
+`GET https://clientsettingscdn.roblox.com/v2/client-version/WebClientApp` returns
+`{"version":"0.749.0.7491426","clientVersionUpload":"version-aef21dbbee1e453e"}`,
+and `HEAD` on that base's `WebClient.js` is HTTP 200 with
+`content-length: 171077`, the size of `.cache/js-749/WebClient.js`. The live
+page requests the same base: 62 of the recorded
+`setup.rbxcdn.com` URLs in `/tmp` name `version-aef21dbbee1e453e` (`Engine Base
+URL is https://setup.rbxcdn.com/webclient/version-aef21dbbee1e453e-RobloxWebClient`)
+against 2,020 names of `version-1ef59424f70d4932` from the earlier runs, so the
+older logs are not evidence about the current page. The JS read as the oracle
+is `.cache/js-749/`: `WebClient.js` **171,077 B**, SHA-256 `c09b2ddb…` (the pin recorded in
+`docs/ENGINE.md`) and `WasmPlayer.js` **43,618 B**,
+`9bb9474d…`. `.cache/js/` is an older pair (`WebClient.js` 165,774 B /
+`b4dc7434…`, `WasmPlayer.js` 38,371 B / `6e4ae863…`) whose client version is
+unknown; both copies contain `rbx_wasm_rna_connect_js` once, so that string
+does not tell them apart. The host builds use the same generation: `build-o3`
+extracts `engine-linux-x64-static-o3.tar.zst` (stamp `6053487e…`, the 0.749 O3
+pin) and `build-749` extracts `engine-linux-x64-static-o0.tar.zst`
+(`914990cc…`, the 0.749 O0 pin), and their executables measure **375,194,368 B**
+and **984,010,672 B**. The 296,473,616 B executable in `docs/ENGINE.md` is the
+`1ef` O3 one. The macOS leg of run `47145531396` was cancelled before it
+started, so there is no 0.749 O3 archive for macOS. See
+[`docs/ENGINE.md`](docs/ENGINE.md#where-the-wasm-comes-from).
 
 ### The SignalR upgrade needs the cookie, and the engine still sends nothing
 
@@ -164,11 +194,82 @@ Added 2026-12-03. Measured with `curl` and by reading the page's own chunk:
 (`credentials: "include"`), and when `hasAccess !== true` it calls
 `window.location.replace("https://www.roblox.com/games/start?<query>&wasmRedirect=1")`
 and returns — the engine is never started. The bounce is client-side and one
-`fetch` deep. `tools/keep-play-extension/` answers that request with
-`{"hasAccess":true}`; the user loaded it on 2026-12-03 and the web page
-**joined the experience**, so this access answer is the only gate between the
-browser client and a join. See
+`fetch` deep. `tools/cdp_join.py` answers that request with
+`Fetch.fulfillRequest` — the same answer an MV3 content script used to give in
+a hand-loaded Chrome; that extension was removed on 2026-12-03 — and the page
+then boots and joins. That gate belongs to the page, not the host: `src/` has
+no reference to `guac-v2`, `playtest-access` or `hasAccess` (measured
+2026-12-03), so the host never asks the question and needs no answer to boot.
+See
 [`docs/JOIN.md`](docs/JOIN.md#the-web-play-page-redirects-itself-before-the-client-boots-2026-12-03).
+
+A hand-driven Chrome needs nothing installed: `python3 tools/cdp_join.py
+--attach --port 9222` answers the gate on the attached page session.
+Measured 2026-12-03 on `/tmp/weblox-cdp-profile`, whose `extensions.settings`
+locations are `[5,5,6,5,5,10]` with no `4` (unpacked): the gate answered,
+the engine loaded the same `version-aef21dbbee1e453e`
+(`WebClient.wasm.br`, 23,893,138 B), the page never left
+`play.roblox.com/games/start?placeId=1818`, and its title became
+"Crossroads" with 660 import keys, 266 called and 85 of 86 exports.
+`Extensions.loadUnpacked` is refused on a page session (`-32000 Method not
+available`), which is why the harness answers the request instead of loading a
+helper.
+
+### The browser client's join is a worker's POST, then WebTransport
+
+Added 2026-12-03. Traced with `tools/cdp_join.py --attach` after the harness
+enabled Network on every attached target. The run recorded **529** requests,
+**370** from `em-pthread` worker targets and **159** from the page, and the
+join is one of the worker's, invisible to the page session:
+
+- `POST https://gamejoin.roblox.com/v1/join-game` → **200, 9,914 B**, worker
+  session `D9DAD65A…`, 4.8 s into the run; the page sent only the `OPTIONS`
+  preflight.
+- `Network.webTransportCreated` in worker session `4E122F36…` for
+  `https://653693a244848573c6432c8dde32e7ff-0a220283-c576.80741f22.qdmux.roblox.com:50550/wt?X%2DRbx%2DCapabilities=102dcbc750b3189e&X-Rbx-Close-Reason=utf8-v1`,
+  then `webTransportConnectionEstablished` on the same session.
+- Engine log: `Transport selection: … selectedTransport=RbxTransport,
+  rccPort=50550, DatacenterId=25960`, `UDMUX Address = 128.116.31.34, Port =
+  50550`, `Connection accepted from 128.116.31.34|50550`, `Replicator created
+  for player 1.0.0.0|38418`, `Assigned peer id = 798`.
+
+That `qdmux` name confirms the formula already in `src/http.c`
+(`token-hex - rcc-ip-hex - netstack-port-hex . (udmux last octet + 1) .
+qdmux`): `c576` is port 50550 and `80741f22` is `128.116.31.33` plus one.
+The page's own `fetch()` count is 66 (`window.__rbxlog.http`), so no join
+appears among it. See
+[`docs/JOIN.md`](docs/JOIN.md#the-join-is-a-workers-post-then-webtransport-2026-12-03).
+
+### The web page needs WebGPU, and Chrome needs Vulkan for it
+
+Added 2026-12-03. The page's `WasmPlayer.js` chooses the renderer and has no
+GL fallback: `W = k.renderer !== void 0 ? k.renderer === "webgpu" : Ut()`
+(`Ut` is `WasmPreferWebGPU`), and it creates a device only on that branch,
+`let A = W ? await st() : void 0`. `st()` throws and nothing catches it, so a
+missing adapter means the engine is never instantiated. Measured on this box
+(Chrome 158.0.8127.88, Mesa 25.0.7, Intel UHD 620 plus llvmpipe): without
+Vulkan switches the page logged `[WasmPlayer] Selected WebGPU` and then
+`[WasmPlayer] startup failed: Error: The browser did not provide a WebGPU
+adapter.` — after `WebClient.wasm.br` (HTTP 200, 23,893,138 B) and 25,085
+preloaded flags — and showed "Unable to start Roblox. Check the console and
+reload."; Chrome's own log warned
+`'--ozone-platform=wayland' is not compatible with Vulkan`. With
+`--enable-unsafe-webgpu --enable-features=Vulkan --disable-vulkan-surface` the
+adapter reported `texture-compression-bc`, `-etc2`, `-astc`,
+`texture-formats-tier1`, `rg11b10ufloat-renderable`, `float32-filterable` and
+`timestamp-query` all true, Chrome's stderr logged
+`Selected adapter: Intel(R) UHD Graphics 620 (KBL GT2), arch=gen-9,
+vendor=intel, backend=Vulkan, adapterType=Integrated GPU`, the device
+initialized, the page logged
+`[WasmPlayer] Engine channel set to "production"` and opened
+`wss://realtime-signalr.roblox.com/userhub/?id=`, and place 1818 rendered in
+the window. `tools/cdp_join.py` passes the three switches. Re-checked
+2026-12-03 18:39 after reopening Chrome with the same switches on
+`/tmp/weblox-cdp-profile`: on an https page `requestAdapter({powerPreference:
+'high-performance'})` returned `{"vendor":"intel","architecture":"gen-9"}` and
+`requestDevice()` succeeded, so the switches are what WebGPU needs, not the
+session. The page also accepts `?renderer=webgl` (read in the bundle, not run). See
+[`docs/RENDERING.md`](docs/RENDERING.md#the-page-picks-webgpu-and-throws-without-an-adapter).
 
 ### One QUIC stack on every platform
 
@@ -480,10 +581,13 @@ was cancelled before starting (`The job was not acquired by Runner of type
 hosted even after multiple attempts`, a capacity incident); retry it with
 `gh run rerun 47145531396 --failed` after the Linux and Windows legs finish.
 
-### The engine never makes an HTTP request of its own
+### The host's engine never makes an HTTP request of its own
 
-On 2026-12-03 a 300-turn trace with `WEBLOX_IMPORT_COVERAGE=1` and the prejoin
-join data recorded **52** engine imports. The engine calls
+The browser's engine does: its join is an `em-pthread` worker's `POST` to
+`https://gamejoin.roblox.com/v1/join-game` (see the join trace above). The
+host's own run makes no such call. On 2026-12-03 a 300-turn trace with
+`WEBLOX_IMPORT_COVERAGE=1` and the prejoin join data recorded **52** engine
+imports. The engine calls
 `emscripten_websocket_new` for
 `wss://realtime-signalr.roblox.com/userhub/?id=` (error 22: the `id` is empty)
 and the UI/audio/GPU/keyboard groups, but never `rbx_wasm_rna_connect_js`,
@@ -495,6 +599,32 @@ only `[http]` line in the run is the host's own `gamejoin` POST. So the engine
 does not fetch `/v1/join-game`, does not run the WebTransport probe, and never
 reaches `GameJoinV2` / `NetworkClient:Create`. See `docs/IMPORTS.md` for the
 full list and `docs/JOIN.md` for what is still missing.
+
+### A joined browser client calls 135 imports, and not `connect_js`
+
+Added 2026-12-03. The live page's engine on a successful join (place 1818,
+Chrome 158, WebGPU device, `Engine channel set to "production"`, title
+"Crossroads") recorded **330 unique import names, 135 called**; the loader
+passes one object as both `env` and `wasi_snapshot_preview1`, so the harness
+counts each twice (660 entries). Tops: `clock_time_get` 2,201,536,
+`emscripten_get_now` 1,956,688, `wgpuRenderPassEncoderSetBindGroup`
+1,157,748, `emscripten_sample_gamepad_data` 1,084,932,
+`wgpuRenderPassEncoderDrawIndexed` 565,984, `wgpuRenderPassEncoderDraw`
+51,434, and 46,490 each for `wgpuCommandEncoderBeginRenderPass` and
+`wgpuRenderPassEncoderEnd`; the page fetched `shaders/shaders_webgpu.pack`.
+`rbx_wasm_rna_connect_js`, `js_web_client_start_webtransport_probe`,
+`js_web_client_take_webtransport_probe_result` and `emscripten_start_fetch`
+are each called **0** times, while `emscripten_websocket_new` is called 4
+times and the page realm opened two
+`wss://realtime-signalr.roblox.com/userhub/?id=` sockets **with an empty
+`id`** and no `WebTransport` (in that realm: WebTransport is a worker's, see
+the join trace). So the empty id is not fatal, and the import
+this host treats as the join starter is not the one a real client uses. The
+engine's own HTTP is issued from an `em-pthread` worker realm, so it is not
+among the page's `fetch()` calls (47 in this run, 66 in the traced one; the
+join is a worker's `POST`, see the join trace above); export counts
+are unmeasured because all 85 exports are non-configurable. See
+[`docs/IMPORTS.md`](docs/IMPORTS.md#a-joined-browser-client-135-of-330-imports-no-connect_js).
 
 ### The engine is given the page's launch parameters and still does not join
 
@@ -805,7 +935,8 @@ are not.** The 1ef `-o0` assets carry `include/WC.h` 233,354 B / 4,366 lines /
 288,369 B / `d44188d6…`. The 0.749 O0 set was built on 2026-12-02 (run
 `46934440397`) and its header is 290,078 B / `5f58ea91…`, exactly
 `WC_H_SHA256`, so it is the same module as the pinned generated C. An O0-vs-O3
-timing on 0.749 still needs a 0.749 O3 archive; until then the fair A/B is
+timing on 0.749 uses the published 0.749 O3 archive on linux-x64 or windows-x64.
+macOS has no 0.749 O3 archive, so that platform's fair A/B is still
 `prebuilt -DWEBLOX_ENGINE_OPT=O0` against `source -DWEBLOX_ENGINE_OPT=O0` on
 the same host objects.
 
@@ -1015,8 +1146,10 @@ the build input.
 - generated C: 32 files, ~2.3 GB on disk, 154,550 functions
 - `engine-linux-x64.so`: 312,664,848 bytes, 169,886 `w2c_WebClient_f*`,
   31 `wasm_rt_*`, 7 `wasm2c_WebClient_*` exports
-- linux-x64 O3 static executable: **296,473,616 bytes** (O0 was 962 MB), no
-  engine dependency, smoke passes
+- linux-x64 O3 static executable: **296,473,616 bytes** on the `1ef` archive
+  (O0 was 962 MB), no engine dependency, smoke passes; on the 0.749 archives
+  the same host measures **375,194,368 B** (O3, `build-o3`) and
+  **984,010,672 B** (O0, `build-749`)
 - **Windows cannot export all of them.** PE caps exports at 65,535 and
   `lld-link` enforces it (`too many exported symbols`). Windows needs a curated
   list — `WC.h` API + `wasm_rt_*` + the hooks the host actually calls.

@@ -49,9 +49,13 @@ the same `WC.h`; they are pinned in `deps/pins.env`. The import audit leaves
 `rbx_opfs_delete_old_cache`, `clear_crash_attribute`,
 `emscripten_get_visibility_status` and
 `emscripten_set_visibilitychange_callback_on_thread`) are implemented. The two
-WebTransport probe imports are implemented. The 0.749 O3 archives do
-not exist yet, so `prebuilt` O3 still selects the 1ef set and must not be paired
-with this header.
+WebTransport probe imports are implemented. The 0.749 O3 archives exist for
+linux-x64 (**97,517,327 B**, SHA-256 `6053487e…`) and windows-x64
+(**103,342,482 B**, `0ef11079…`); the macOS leg of run `47145531396` was
+cancelled before it started (`The job was not acquired by Runner of type hosted`),
+so macOS O3 is not published and CMake stops there with an explicit error
+instead of downloading the incompatible 1ef archive. Every published 0.749
+archive carries `WC.h` `5f58ea91…`, so any of them pairs with this header.
 
 **Dispatch 0.749 builds with `--ref engine/aef21dbb`.** `host-c` still pins
 `version-1ef59424f70d4932`, so a `workflow_dispatch` without `--ref` checks out
@@ -126,9 +130,13 @@ there is no import library or DLL search path to get wrong. See
 [`ENGINE-ARTIFACTS.md`](ENGINE-ARTIFACTS.md).
 
 Measured: a linux-x64 static link has **no** engine dependency, bakes in
-170,846 `w2c_WebClient_*` symbols, and passes the smoke test. The pinned O3
-executable is **296,473,616 bytes**; the O0 development build was 962 MB,
+170,846 `w2c_WebClient_*` symbols, and passes the smoke test. The `1ef` O3
+executable was **296,473,616 bytes** and its O0 development build 962 MB,
 because unoptimised generated C plus whole-archive is ~1.1 GB of object code.
+On the 0.749 archives the same host measures **375,194,368 B** (O3, `build-o3`,
+`engine-linux-x64-static-o3.tar.zst`) and **984,010,672 B** (O0, `build-749`,
+`engine-linux-x64-static-o0.tar.zst`); both link without an engine dependency
+and pass the smoke test.
 
 ## How it is built
 
@@ -465,9 +473,9 @@ with **0** GPU names, the 13-argument `rbx_wasm_rna_connect_js`, no
 `46934440397`) carry `include/WC.h` 290,078 B / `5f58ea91…`, which is exactly
 the 0.749 pin, so they are a valid half of an A/B on that generation.
 
-A 0.749 A/B still needs a 0.749 O3 archive. Until it exists the fair comparison
-is two prebuilt-O0/source-O0 host objects on the same machine, or the 1ef
-prebuilt-O3 against `source -DWEBLOX_ENGINE_OPT=O0` with the 1ef pins.
+A 0.749 A/B uses the published 0.749 O3 archive on linux-x64 or windows-x64.
+macOS has no 0.749 O3 archive, so that platform's fair comparison is
+prebuilt-O0 against `source -DWEBLOX_ENGINE_OPT=O0` on the same host objects.
 
 ```
 cmake -S . -B build-o3 -DCMAKE_BUILD_TYPE=Release
@@ -526,13 +534,16 @@ cmake -S . -B build-prebuilt-o0 -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-prebuilt-o0 -j
 ```
 
-The 0.749 O3 archives do not exist yet, so this debug build is the current
-0.749 test path; a bare prebuilt configure on this branch still selects 1ef O3
-and fails the `WC.h` check against the 0.749 pin.
+A bare `prebuilt` configure on this branch pins 0.749
+(`version-aef21dbbee1e453e`) and selects the 0.749 O3 archive, so it passes the
+`WC.h` check; the 0.749 O0 build above is the debugging path, not the only one.
+macOS is the exception: no 0.749 O3 archive is published, so a bare configure
+there stops with an explicit error.
 
 Do not ship a `source` build: the O0 development executable was **962 MB**
 because unoptimised generated C plus whole-archive is ~1.1 GB of object code;
-the pinned O3 executable is **296,473,616 B**. The O0 whole-bundle compile
+the `1ef` O3 executable was **296,473,616 B** and the 0.749 O3 one measures
+**375,194,368 B**. The O0 whole-bundle compile
 measured **17 m 05 s** on a 4-vCPU Linux runner. On this 8-core dev box the
 measured peak for `WC_0.c` alone is **4.28 GB**, and total RAM is 7.6 GB, so
 cap `-j` (2 is safe here) rather than starting eight clangs.

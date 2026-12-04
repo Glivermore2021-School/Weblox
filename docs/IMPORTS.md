@@ -51,10 +51,14 @@ recursively.
 
 Symbol coverage is not semantic coverage. The WebGPU group now has the
 loader's object table, wasm32 struct decoding, render/compute pipeline
-construction and buffer mapping, but a live WebGPU frame is still unmeasured
-(the engine reports `WebGPU browser device was not initialized`), so the
-renderer preference stays `FFlagWasmPreferWebGPU=False` (GL path). Do not read
-"0 stubs" as "WebGPU works".
+construction and buffer mapping, but a live WebGPU frame on **this host** is
+still unmeasured (the engine reports `WebGPU browser device was not
+initialized`), so the renderer preference stays
+`FFlagWasmPreferWebGPU=False` (GL path). The browser client is a separate
+path and does draw with WebGPU (see
+[the joined client](#a-joined-browser-client-135-of-330-imports-no-connect_js));
+that measurement does not cover `src/webgpu.c`. Do not read "0 stubs" as
+"WebGPU works".
 
 ### The 0.749 import implementations live in `WebClient.js`
 
@@ -388,9 +392,67 @@ imports. It never called:
 
 It did call `emscripten_websocket_new` plus its callback setters and
 send/close, the `js_keyboard_layout_*` group, and the UI/audio/GPU imports.
-So the engine's only network attempt is the SignalR websocket, which fails
-with error 22 because the `userhub` URL is built with an empty id.
+On this host the engine's only network attempt is the SignalR websocket, which
+fails with error 22 because the `userhub` URL is built with an empty id. That
+empty id is **not fatal by itself**: a joined browser client opened the same
+URL with an empty `id` too (see
+[the joined client](#a-joined-browser-client-135-of-330-imports-no-connect_js)).
 
 Re-run with `WEBLOX_IMPORT_COVERAGE=1` after any import change: the list is
 the cheapest way to see which host functions a real client build actually
 needs.
+
+## A joined browser client: 135 of 330 imports, no `connect_js`
+
+Added 2026-12-03, measured with `tools/cdp_join.py` against the live page on a
+successful join (place 1818, Chrome 158.0.8127.88, WebGPU device,
+`[WasmPlayer] Engine channel set to "production"`, title "Crossroads"). The
+page ran `version-aef21dbbee1e453e` (0.749), the pin in `deps/pins.env`, and
+loaded `WebClient.js` from that base (171,077 B, `c09b2ddb…`). The JS read as
+the oracle for these names is the same generation, `.cache/js-749/`
+(`WasmPlayer.js` 43,618 B, `9bb9474d…`); `.cache/js/` is an older pair
+(165,774 B / 38,371 B) of unknown client version.
+`WebAssembly.instantiate` started at 2,607 ms of page time. The loader passes
+one object as both namespaces (`{env: We, wasi_snapshot_preview1: We}`), so the
+harness wraps each name twice: **330 unique names / 660 entries, 135 called**.
+
+| Import | Calls |
+| --- | --- |
+| `clock_time_get` | 2,201,536 |
+| `emscripten_get_now` | 1,956,688 |
+| `wgpuRenderPassEncoderSetBindGroup` | 1,157,748 |
+| `emscripten_sample_gamepad_data` | 1,084,932 |
+| `wgpuRenderPassEncoderDrawIndexed` | 565,984 |
+| `wgpuRenderPassEncoderSetStencilReference` | 321,256 |
+| `wgpuRenderPassEncoderSetVertexBuffer` | 249,554 |
+| `wgpuRenderPassEncoderSetPipeline` | 233,364 |
+| `wgpuQueueWriteBuffer` | 155,324 |
+| `wgpuBufferGetSize` | 132,444 |
+| `wgpuRenderPassEncoderDraw` | 51,434 |
+| `wgpuCommandEncoderBeginRenderPass`, `wgpuRenderPassEncoderEnd` | 46,490 each |
+
+The page fetched `shaders/shaders_webgpu.pack` at 60,242 ms, so this is the
+WebGPU shader path, not `shaders_glsles3_web.pack`.
+
+**After the join, `rbx_wasm_rna_connect_js` is called 0 times**, as are
+`js_web_client_start_webtransport_probe` and
+`js_web_client_take_webtransport_probe_result`; `emscripten_start_fetch` is 0.
+`emscripten_websocket_new` is called **4** times, and the page realm created
+two `wss://realtime-signalr.roblox.com/userhub/?id=` sockets (5,740 ms and
+61,385 ms), **both with an empty `id`**, and no `WebTransport` at all
+(`wt: []` in the page realm). So the empty id and the unused `connect_js` are
+both compatible with a successful join in the real client: neither is the join
+starter.
+
+What this does **not** measure: the 47 `fetch()` calls are page-realm only
+(`guac-v2/v1/bundles/cookie-policy`, `WebClient.fsindex.txt`,
+`InExperiencePatchConfig`, `InExperience.rbxm`, fonts,
+`shaders/shaders_webgpu.pack`); none is `gamejoin`, because the engine's own
+HTTP is issued from an `em-pthread` worker realm — the Network domain on that
+worker session records `POST https://gamejoin.roblox.com/v1/join-game` (200,
+9,914 B) — and the `stub.js` worker is a separate realm whose record was not
+dumped. Export call counts are unmeasured: all 85 exports are
+non-configurable (`Cannot redefine property: __wasm_call_ctors`, `malloc`,
+`free`, `main_loop_iteration`, …), and those refusals are the run's whole
+`errors` list, not engine faults. The traced 2026-12-03 run has 66 page
+`fetch()` calls and 660 import keys / 266 called.

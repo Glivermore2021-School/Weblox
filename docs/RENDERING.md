@@ -66,6 +66,51 @@ latest engine (`version-aef21dbbee1e453e`, 0.749). Its
 lookalike that keeps the engine from seeing a missing API; it proves nothing
 about real GL.
 
+## The page picks WebGPU and throws without an adapter
+
+Measured 2026-12-03 on Chrome 158.0.8127.88 and Mesa 25.0.7 (Intel UHD 620 and
+llvmpipe). `WasmPlayer.js` chooses the renderer with
+`W = k.renderer !== void 0 ? k.renderer === "webgpu" : Ut()` (`Ut` is
+`WasmPreferWebGPU`) and creates a device only on that branch,
+`let A = W ? await st() : void 0`. `st()` throws on every failure — no
+`navigator.gpu`, `requestAdapter()` null, or no `texture-compression-bc`/`-etc2`
+— and nothing catches it, so `pt()` never reaches `WebClient.wasm`.
+
+Without Vulkan switches the page logged `[WasmPlayer] Selected WebGPU`,
+`[WebGPU] Requesting high-performance adapter` and then
+`[WasmPlayer] startup failed: Error: The browser did not provide a WebGPU
+adapter.` after `WebClient.wasm.br` (HTTP 200, 23,893,138 B) and 25,085
+preloaded flags, and showed "Unable to start Roblox. Check the console and
+reload." Chrome's own log warned
+`'--ozone-platform=wayland' is not compatible with Vulkan. Consider switching
+to '--ozone-platform=x11' or disabling Vulkan`.
+
+With `--enable-unsafe-webgpu --enable-features=Vulkan --disable-vulkan-surface`
+the adapter reported `texture-compression-bc`, `-bc-sliced-3d`, `-etc2`, `-astc`,
+`texture-formats-tier1`, `rg11b10ufloat-renderable`, `float32-filterable` and
+`timestamp-query` all true, and Chrome's own stderr logged
+`Selected adapter: Intel(R) UHD Graphics 620 (KBL GT2), arch=gen-9,
+vendor=intel, backend=Vulkan, adapterType=Integrated GPU`. The device
+initialized with
+`core-features-and-limits`, `texture-compression-bc`, `-bc-sliced-3d`, `-etc2`,
+`-astc`, `-unaligned`, `texture-formats-tier1`, `rg11b10ufloat-renderable`,
+`float32-filterable` and `timestamp-query`. The page then logged
+`[WasmPlayer] Engine channel set to "production"`, engine `[wasm-cors]` and
+`[DFLog]` lines, opened `wss://realtime-signalr.roblox.com/userhub/?id=`, and
+place 1818 rendered in the window. `tools/cdp_join.py` passes the three
+switches.
+
+Re-checked 2026-12-03 18:39 after reopening Chrome with the same switches on
+`/tmp/weblox-cdp-profile`: a probe on `about:blank` returned
+`no navigator.gpu`, and the same probe on an https page returned
+`{"vendor":"intel","architecture":"gen-9"}` with `requestDevice()`
+succeeding. Probe WebGPU on an https page, not `about:blank`, and leave
+`--ozone-platform=x11` out only if the Wayland warning above is acceptable:
+it is logged and the page still renders.
+
+The page also accepts `?renderer=webgl` (`at()` parses it): read in the
+bundle, not run. It is the page's own escape hatch, not a host decision.
+
 ## Decision
 
 1. **WebGPU is the primary renderer.** Finish the join and the first visible
@@ -146,8 +191,10 @@ frame would have two possible owners.
   yes. A 1,500-turn run logged `ctx=1` for all 8,497 draws on the GL-owner
   thread, the last draw targeted `FBO 0`, and five `glReadPixels` captures were
   100% `(0,0,0)`. The context is not the cause; the engine draws black.
-- **Does any target machine lack a WebGPU adapter?** Unmeasured. Needed for
-  gate 2 above.
+- **Does any target machine lack a WebGPU adapter?** On this box the
+  *browser's* adapter needs Chrome's Vulkan switches (see above), while the
+  host's pinned Dawn prebuilt created a surface and a device without them.
+  Other machines are unmeasured; gate 2 still needs one.
 - **Does the engine still render through GL at all in 0.749?** Unmeasured. The
   `draws=0` on the `True` run is the WebGPU branch and says nothing about the
   GL branch.
