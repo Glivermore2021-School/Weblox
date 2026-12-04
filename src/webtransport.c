@@ -132,6 +132,21 @@ typedef struct {
   u32 dropped;
   int64_t streams[WT_STREAM_MAX]; /* bidi stream ids, 0 means free */
   int paused[WT_STREAM_MAX];
+  /* Engine-opened WebTransport streams: guest stream id -> QUIC uni
+   * stream id.  Chrome opens one uni stream per engine stream, and every
+   * one starts with the draft-02 header `40 54 00` (type 0x54, session 0;
+   * measured 2026-12-04 from Chrome's own WebTransport). */
+  int64_t guest_sid[WT_STREAM_MAX];
+  int64_t quic_sid[WT_STREAM_MAX];
+  int nstreams;
+  /* Server-initiated uni streams: the WebTransport header is stripped from
+   * the bytes the engine sees, and the QUIC stream id becomes its stream
+   * id.  state 0 buffers the header, 2 is a WebTransport stream, 3 is an
+   * HTTP/3 stream that nghttp3 owns. */
+  int64_t in_sids[WT_STREAM_MAX];
+  unsigned char in_state[WT_STREAM_MAX];
+  int in_len[WT_STREAM_MAX];
+  unsigned char in_buf[WT_STREAM_MAX][16];
 
   wt_socket sock;
   int sock_connected;
@@ -297,7 +312,7 @@ static void wt_pcap_open(void) {
     return;
   }
   static const unsigned char global[24] = {
-      0xd4, 0x3c, 0xb2, 0xa1, /* magic (little endian) */
+      0xd4, 0xc3, 0xb2, 0xa1, /* magic (little endian) */
       0x02, 0x00, 0x04, 0x00, /* version 2.4 */
       0, 0, 0, 0,             /* thiszone */
       0, 0, 0, 0,             /* sigfigs */
@@ -453,6 +468,109 @@ static int wt_handshake_completed(ngtcp2_conn* conn, void* user_data) {
   return 0;
 }
 
+#if defined(WEBLOX_HAVE_NGHTTP3)
+/* QUIC varint, as RFC 9000 section 16 defines it.  Returns 0 when the
+ * buffer holds only part of the value. */
+static int wt_parse_varint(const unsigned char* b, size_t len, size_t* pos,
+                           u64* out) {
+  if (*pos >= len) return 0;
+  size_t n = (size_t)1 << (b[*pos] >> 6);
+  if (*pos + n > len) return 0;
+  u64 v = 0;
+  for (size_t i = 0; i < n; ++i) v = (v << 8) | b[*pos + i];
+  if (n > 1) v &= (1ULL << (8 * n - 2)) - 1;
+  *out = v;
+  *pos += n;
+  return 1;
+}
+
+static void wt_h3_feed(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
+                       const uint8_t* data, size_t len, int fin) {
+  nghttp3_ssize consumed = nghttp3_conn_read_stream2(c->h3, sid, data, len,
+                                                     fin, wt_now_ns());
+  if (consumed < 0) {
+    fprintf(stderr, "[wt] h3 read: %s\n", nghttp3_strerror((int)consumed));
+    return;
+  }
+  ngtcp2_conn_extend_max_stream_offset(conn, sid, (uint64_t)consumed);
+  ngtcp2_conn_extend_max_offset(conn, (uint64_t)consumed);
+}
+
+/* Route a server-initiated unidirectional stream.  draft-02 section 4.3:
+ * a WebTransport stream starts with the stream type 0x54 and the session
+ * id, and the engine must see only the bytes after that header.  Returns 1
+ * when this function owns (and delivered) the data. */
+static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
+                           const uint8_t* data, size_t len, int fin) {
+  if ((sid & 3) != 2) return 0; /* server-initiated uni streams only */
+  int slot = -1;
+  for (int i = 0; i < WT_STREAM_MAX; ++i)
+    if (c->in_sids[i] == sid) { slot = i; break; }
+  if (slot < 0) {
+    for (int i = 0; i < WT_STREAM_MAX; ++i)
+      if (!c->in_sids[i]) { slot = i; break; }
+    if (slot < 0) return 0;
+    c->in_sids[slot] = sid;
+    c->in_state[slot] = 0;
+    c->in_len[slot] = 0;
+  }
+  if (c->in_state[slot] == 2) {
+    if (len) ring_put(c, 1, (u32)(uint64_t)sid, data, (u32)len);
+    return 1;
+  }
+  if (c->in_state[slot] == 3) {
+    wt_h3_feed(c, conn, sid, data, len, fin);
+    return 1;
+  }
+  size_t pos = 0;
+  u64 type = 0, session = 0;
+  if (c->in_len[slot] == 0) {
+    if (!wt_parse_varint(data, len, &pos, &type) ||
+        !wt_parse_varint(data, len, &pos, &session)) {
+      if (len > sizeof c->in_buf[slot]) return 0;
+      memcpy(c->in_buf[slot], data, len);
+      c->in_len[slot] = (int)len;
+      return 1;
+    }
+    if (type == 0x54) {
+      c->in_state[slot] = 2;
+      if (len > pos)
+        ring_put(c, 1, (u32)(uint64_t)sid, data + pos, (u32)(len - pos));
+    } else {
+      c->in_state[slot] = 3;
+      wt_h3_feed(c, conn, sid, data, len, fin);
+    }
+    return 1;
+  }
+  size_t n = (size_t)c->in_len[slot];
+  if (n + len > sizeof c->in_buf[slot]) {
+    c->in_state[slot] = 3;
+    wt_h3_feed(c, conn, sid, c->in_buf[slot], n, 0);
+    wt_h3_feed(c, conn, sid, data, len, fin);
+    c->in_len[slot] = 0;
+    return 1;
+  }
+  memcpy(c->in_buf[slot] + n, data, len);
+  n += len;
+  c->in_len[slot] = (int)n;
+  pos = 0;
+  if (!wt_parse_varint(c->in_buf[slot], n, &pos, &type) ||
+      !wt_parse_varint(c->in_buf[slot], n, &pos, &session))
+    return 1;
+  if (type == 0x54) {
+    c->in_state[slot] = 2;
+    if (n > pos)
+      ring_put(c, 1, (u32)(uint64_t)sid, c->in_buf[slot] + pos,
+               (u32)(n - pos));
+  } else {
+    c->in_state[slot] = 3;
+    wt_h3_feed(c, conn, sid, c->in_buf[slot], n, fin);
+  }
+  c->in_len[slot] = 0;
+  return 1;
+}
+#endif /* WEBLOX_HAVE_NGHTTP3 */
+
 static int wt_recv_stream_data(ngtcp2_conn* conn, uint32_t flags,
                                int64_t stream_id, uint64_t offset,
                                const uint8_t* data, size_t datalen,
@@ -461,6 +579,9 @@ static int wt_recv_stream_data(ngtcp2_conn* conn, uint32_t flags,
   wt_conn* c = (wt_conn*)user_data;
 #if defined(WEBLOX_HAVE_NGHTTP3)
   if (c->h3) {
+    if (wt_stream_route(c, conn, stream_id, data, datalen,
+                        (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0))
+      return 0;
     nghttp3_ssize consumed = nghttp3_conn_read_stream2(
         c->h3, stream_id, data, datalen,
         (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0, wt_now_ns());
@@ -482,6 +603,7 @@ static int wt_recv_datagram(ngtcp2_conn* conn, uint32_t flags,
                             void* user_data) {
   (void)conn; (void)flags;
   wt_conn* c = (wt_conn*)user_data;
+  fprintf(stderr, "[wt] datagram in %zu B\n", datalen);
   if (datalen > 0) ring_put(c, 2 /* datagram */, 0, data, (u32)datalen);
   return 0;
 }
@@ -759,15 +881,17 @@ static int wt_open_h3_connect(wt_conn* c) {
   /* `WC_WT_ORIGIN` / `WC_WT_UA` override or drop these headers, so the
    * request shape can be compared against the Deno host's (no origin,
    * no user-agent) when the server stays silent. */
+  /* The browser's CONNECT (measured 2026-12-04 from Chrome's own
+   * WebTransport) carries `origin: https://play.roblox.com`, the page's
+   * origin, not the game server's.  `WC_WT_ORIGIN` still overrides it. */
   const char* origin_env = getenv("WC_WT_ORIGIN");
-  if (!origin_env)
-    nva[nnva++] = wt_nv("origin", origin);
-  else if (strcmp(origin_env, "none") != 0)
-    nva[nnva++] = wt_nv("origin", origin_env);
+  const char* origin_value = origin_env ? origin_env : "https://play.roblox.com";
+  if (strcmp(origin_value, "none") != 0)
+    nva[nnva++] = wt_nv("origin", origin_value);
+  /* Chrome's WebTransport CONNECT sends no user-agent (measured
+   * 2026-12-04); `WC_WT_UA=<value>` adds one when comparing shapes. */
   const char* ua_env = getenv("WC_WT_UA");
-  if (!ua_env)
-    nva[nnva++] = wt_nv("user-agent", weblox_user_agent());
-  else if (strcmp(ua_env, "none") != 0)
+  if (ua_env && *ua_env && strcmp(ua_env, "none") != 0)
     nva[nnva++] = wt_nv("user-agent", ua_env);
   for (size_t i = 0; i < nnva; ++i)
     fprintf(stderr, "[h3] request %.*s: %.*s\n", (int)nva[i].namelen,
@@ -956,6 +1080,12 @@ static void wt_flush_pending(wt_conn* c) {
     int fin = 0;
     nghttp3_ssize nvec = nghttp3_conn_writev_stream(c->h3, &sid, &fin, hvec, 4);
     if (nvec <= 0 || sid < 0) return;
+    {
+      size_t queued = 0;
+      for (nghttp3_ssize k = 0; k < nvec; ++k) queued += hvec[k].len;
+      fprintf(stderr, "[h3] queued stream=%lld vecs=%d bytes=%zu\n",
+              (long long)sid, (int)nvec, queued);
+    }
     ngtcp2_vec vec[4];
     for (nghttp3_ssize i = 0; i < nvec; ++i) {
       vec[i].base = hvec[i].base;
@@ -1156,8 +1286,17 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
   ngtcp2_settings_default(&settings);
   ngtcp2_transport_params_default(&params);
   settings.initial_ts = wt_now_us();
+  /* ngtcp2_transport_params_default zeroes every stream limit, so leaving
+   * these unset advertises zero credit for the server's streams.  The server
+   * then cannot send its own control/QPACK streams, never completes its side
+   * of h3, and never answers the CONNECT (measured 2026-12-04: Chrome's
+   * WebTransport CONNECT got a reply, the host's identical request did
+   * not).  Grant the same credit Chrome does. */
+  params.initial_max_streams_bidi = 100;
   params.initial_max_streams_uni = 3;
   params.initial_max_stream_data_bidi_local = 128 * 1024;
+  params.initial_max_stream_data_bidi_remote = 128 * 1024;
+  params.initial_max_stream_data_uni = 128 * 1024;
   params.initial_max_data = 1024 * 1024;
   params.max_datagram_frame_size = 1200;
   int rv = ngtcp2_conn_client_new(&conn->qc, &dcid, &scid, &conn->qpath,
@@ -1247,19 +1386,37 @@ void w2c_env_rbx_wasm_rna_open_stream_js(struct w2c_env* env, u32 id, u32 sid) {
   (void)env;
   wt_conn* conn = conn_get(id);
   if (!conn) return;
+#if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
+  if (conn->qc && conn->handshake_done && conn->nstreams < WT_STREAM_MAX) {
+    /* draft-02 section 4.3: a WebTransport stream is a QUIC unidirectional
+     * stream that starts with the stream type 0x54 and the session id
+     * (0), both varints.  Chrome's own streams begin `40 54 00`
+     * (measured 2026-12-04). */
+    int64_t qsid = -1;
+    int rv = ngtcp2_conn_open_uni_stream(conn->qc, &qsid, NULL);
+    if (rv != 0) {
+      fprintf(stderr, "[wt] open_stream: %s\n", ngtcp2_strerror(rv));
+      return;
+    }
+    static const unsigned char header[3] = {0x40, 0x54, 0x00};
+    wt_raw_push(conn, qsid, header, sizeof header, 0);
+    wt_flush_raw(conn);
+    int i = conn->nstreams;
+    conn->guest_sid[i] = sid ? (int64_t)sid : (int64_t)(i + 1);
+    conn->quic_sid[i] = qsid;
+    ++conn->nstreams;
+    fprintf(stderr, "[wt] open_stream guest=%u quic=%lld\n", sid,
+            (long long)qsid);
+    wt_flush_raw(conn);
+    return;
+  }
+#endif
   for (int i = 0; i < WT_STREAM_MAX; ++i)
     if (!conn->streams[i]) {
       conn->streams[i] = sid ? (int64_t)sid : 1;
       break;
     }
-#if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
-  /* The engine supplies an opaque stream id; WebTransport streams are opened
-   * by QUIC.  WT_TODO: map guest sid -> ngtcp2 stream via a bidi open when the
-   * engine requests an unsolicited stream rather than reusing the CONNECT one. */
-  if (conn->qc && conn->handshake_done) wt_flush_pending(conn);
-#else
-  wt_log_once("open_stream_js (nghttp3 stream open)");
-#endif
+  wt_log_once("open_stream_js (no QUIC backend)");
 }
 
 void w2c_env_rbx_wasm_rna_write_stream_js(struct w2c_env* env, u32 id, u32 sid,
@@ -1272,6 +1429,14 @@ void w2c_env_rbx_wasm_rna_write_stream_js(struct w2c_env* env, u32 id, u32 sid,
     return;
   }
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
+  /* Engine streams are the QUIC uni streams open_stream_js created; the
+   * CONNECT stream is the only nghttp3 stream in this session. */
+  for (int i = 0; i < conn->nstreams; ++i)
+    if (conn->guest_sid[i] == (int64_t)sid) {
+      if (len) wt_raw_push(conn, conn->quic_sid[i], bytes, len, 0);
+      wt_flush_raw(conn);
+      return;
+    }
   if (!conn->h3 || !len) return;
   wt_write* w = (wt_write*)calloc(1, sizeof *w);
   if (!w) return;
@@ -1312,6 +1477,7 @@ void w2c_env_rbx_wasm_rna_send_datagram_js(struct w2c_env* env, u32 id, u32 ptr,
         wt_now_us());
     if (nwrite > 0) {
       wt_send_packet(conn, conn->pkt, (size_t)nwrite);
+      fprintf(stderr, "[wt] datagram out %u B\n", len);
       /* Not an ack: the ack_datagram/lost_datagram callbacks report the
        * frame's fate once the peer acknowledges or the packet is declared
        * lost.  Only report loss here if the frame did not fit this packet. */
@@ -1349,6 +1515,14 @@ void w2c_env_rbx_wasm_rna_shutdown_stream_write_js(struct w2c_env* env, u32 id, 
   (void)env;
   wt_conn* conn = conn_get(id);
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
+  if (conn) {
+    for (int i = 0; i < conn->nstreams; ++i)
+      if (conn->guest_sid[i] == (int64_t)sid) {
+        wt_raw_push(conn, conn->quic_sid[i], NULL, 0, 1);
+        wt_flush_raw(conn);
+        return;
+      }
+  }
   if (conn && conn->h3) {
     int64_t stream = sid ? (int64_t)sid : conn->connect_stream;
     for (wt_write* w = conn->pending; w; w = w->next)

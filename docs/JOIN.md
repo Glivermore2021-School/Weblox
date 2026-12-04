@@ -1057,3 +1057,63 @@ join unchanged — no `GameJoinUtil`, no `NetworkClient`, still
 `Waiting for an available server`. A real `browserTrackerId` (32 hex chars, as
 `RBXEventTrackerV2`'s `browserid` would supply) was also tested and changed
 nothing.
+
+## The engine never starts its client network (2026-12-04)
+
+Added 2026-12-04. Four gdb breakpoints on the network-start imports —
+`w2c_env_emscripten_start_fetch`, `w2c_env_emscripten_websocket_new`,
+`w2c_env_rbx_wasm_rna_is_supported_js` and
+`w2c_env_rbx_wasm_rna_connect_js` — were set on a 20 s run with
+`WC_PREJOIN=1`, `WC_COOKIE_FILE`, place 1818 and the Chrome UA. **None of
+them was hit** (gdb printed the four breakpoint addresses at load and no
+stop). The run reached
+
+```
+[http] gamejoin status=2 http=200 joinScript=4629 jobId=…
+[prep] gamejoin injected: …
+UgcExperienceController: join: initialized dm …
+ugcGameLuaWillStart
+UgcExperienceController: submitStartGameTask: scrips are loaded
+[asm] loading status source=gui-service msg="Waiting for an available server"
+```
+
+so the join data reaches the engine but the engine's own join task never
+starts. That matches the joined browser client, where the network imports
+are a worker realm's and not the page realm's (see
+[the worker realm](#the-engines-network-thread-is-a-worker-realm-2026-12-03)),
+and the page realm there calls `emscripten_websocket_new` 4 times.
+
+### The live gamejoin is a real allocation (2026-12-04)
+
+Measured against `https://gamejoin.roblox.com/v1/join-game` with the Chrome
+158 UA and the session cookie:
+
+| Body | `rbx-user-agent` | HTTP | Bytes | `status` | `jobId` | `gameFqdn` | token |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| six fields | `Roblox/Web` | 200 | 14,064 | 2 | 36-char GUID | present | 32 |
+| six fields | `Roblox/Darwin` | 200 | 13,863 | 2 | 36-char GUID | **null** | 24 |
+| two fields | `Roblox/Web` | 200 | 14,076 | 2 | 36-char GUID | present | 32 |
+
+`/v1/join-game-instance` answers **HTTP 200, 222 B, `status=5`** with no
+`jobId` and no `gameFqdn`, with both user agents. The reply's keys are
+`authenticationTicket` (0 B), `authenticationUrl` (0 B), `jobId`,
+`joinScript` (70 keys), `joinScriptUrl` (1,489 B), `joinTicket`
+(`{EncryptedServerFields, SerializedClientFields}`), `message` (null),
+`queuePosition` 0, `status` and `statusData` (null); the inline
+`joinScript` carries `gameFqdn` (72 B), `NetStackConfig` (214 B),
+`NetStackPort` 64693 and `NetStackTokenValue` (32 B).
+
+With that fqdn the host's qdmux CONNECT probe (`WC_WT_CONNECT=1`,
+`https://<gameFqdn>:<port>/wt?X%2DRbx%2DCapabilities=<caps>`) still gets
+`:status 200` and `x-rbx-capabilities` back, so the route is accepted
+before the engine starts.
+
+### Worker constructors are not the trigger (2026-12-04)
+
+Tested with `WC_WORKER_CTORS=1`: running `__wasm_call_ctors` in each worker
+re-enters `emscripten_init_main_thread_js` five times and the run never
+reaches `launchUGCGame` (`draws=0`, no `join:` line). The block was
+removed; workers still get only `_emscripten_thread_init`/`_tls_init`, as
+before. A live snapshot at 12 s shows each `weblox-worker` parked in
+`wait_for_value` (futex) inside `w2c_WebClient_f401`, so the engine's own
+threads are waiting, not blocked in the host.

@@ -1681,6 +1681,21 @@ That measurement does not reproduce the no-extension capture above: which of
 the gate answer path, the profile or the endpoint's state separates the two is
 unmeasured.
 
+### The engine never starts its client network (2026-12-04)
+
+Added 2026-12-04 with the Chrome UA and the prejoin join data. gdb
+breakpoints on `emscripten_start_fetch`, `emscripten_websocket_new`,
+`rbx_wasm_rna_is_supported_js` and `rbx_wasm_rna_connect_js` are **never
+hit** in a 20 s run (four breakpoints set, no stop): the engine still ends
+at `submitStartGameTask: scrips are loaded` and
+`Waiting for an available server`, so its client network never starts. A live
+`gamejoin` that day returned a real allocation (HTTP 200, 14,064 B, `status
+2`, 36-character `jobId`, 32-character `NetStackTokenValue`, server
+`gameFqdn`), and the host's CONNECT probe against that `gameFqdn` is still
+answered with `:status 200` and `x-rbx-capabilities`, so the join inputs and
+the route are not what is missing. Details:
+[`docs/JOIN.md`](docs/JOIN.md#the-engine-never-starts-its-client-network-2026-12-04).
+
 ## Known constraints
 
 - **Two Windows portability bugs, both caught by the gate.**

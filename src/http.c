@@ -685,10 +685,12 @@ int weblox_http_wt_connect(void) {
     fprintf(stderr, "[http] wt connect: no X-Rbx-Capabilities token\n");
     return -1;
   }
-  /* The browser's measured URL spells the key `X%2DRbx%2DCapabilities`;
-   * `WC_WT_ENC=1` selects that spelling when comparing request shapes. */
-  const char* key = getenv("WC_WT_ENC") ? "X%2DRbx%2DCapabilities"
-                                        : "X-Rbx-Capabilities";
+  /* The browser's measured URL spells the key percent-encoded:
+   * `/wt?X%2DRbx%2DCapabilities=<caps>` (measured 2026-12-04 from Chrome's
+   * own CONNECT); `WC_WT_PLAIN_KEY=1` selects the plain spelling when
+   * comparing request shapes. */
+  const char* key = getenv("WC_WT_PLAIN_KEY") ? "X-Rbx-Capabilities"
+                                              : "X%2DRbx%2DCapabilities";
   char url[384];
   const char* path = getenv("WC_WT_PATH");
   if (path) {
