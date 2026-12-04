@@ -1595,6 +1595,35 @@ turns) against the direct allocation
   secrets, and `WC_WT_CAPS`, `WC_WT_ORIGIN`, `WC_WT_UA`, `WC_WT_PATH`,
   `WC_WT_ENC` switch the request shape for A/B probes.
 
+### Chrome's own join fails on the direct allocation too (2026-12-04)
+
+Captured with `dumpcap -i any -P -f udp -w /tmp/chrome-join.pcap` while
+`tools/cdp_join.py --place-id 1818` drove Chrome 158.0.8127.88 through the
+gate: `[LIFECYCLE] joinGameSucceeded` at 12.8 s, then
+`Network.webTransportCreated https://ec2-…:62090/wt?X%2DRbx%2DCapabilities=…`,
+then `17.0s [WASM-RNA] JS WebTransport closed … WebTransportError: Opening
+handshake failed` — the page's error 279.
+
+The capture's 35.174.5.189:62090 5-tuple has **15 packets**:
+
+| # | direction | packet |
+| --- | --- | --- |
+| 0–1 | client → server | 1,250 B Initials (CRYPTO from offset 40, SCID length 0, DCID `0124dff9627ab55f`) |
+| 2–3 | server → client | **two 105 B Retries** (20 B SCIDs `2ec3…`/`7e1e…`, 78 B tokens) |
+| 4–5 | client → server | 1,250 B Initials with the Retry token (DCID `2ec3…`) |
+| 6 | server → client | **57 B Initial, ACK only** (`ACK(largest=3)`, no CRYPTO, no ServerHello) |
+| 7–13 | client → server | 1,250 B Initials retransmitting CRYPTO at offsets 67/70/143/145/248 |
+| 14 | client → server | `CONNECTION_CLOSE`: `"25: No recent network activity after 4000522us. Timeout:4s num_undecryptable_packets: 0 {}"` |
+
+So Chrome **never gets a ServerHello** on this allocation and times out after
+4 s; the host's own client gets further (ServerHello + 631 B Handshake) and
+only the h3 CONNECT stays unanswered. Both fail on the same endpoint, so
+admission cannot be tested until the endpoint answers Chrome again.
+
+`SSLKEYLOGFILE` held 50 TLS-over-TCP sessions (all 32-byte CIDs) and no QUIC
+secrets, so the 1-RTT frames were not decryptable; the frames above are the
+Initials, decrypted with the Initial keys from the capture's own DCID.
+
 Details: [`docs/JOIN.md`](docs/JOIN.md).
 
 ## Known constraints

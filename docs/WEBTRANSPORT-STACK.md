@@ -67,6 +67,21 @@ This decision is not yet measured on Windows: no run has linked
 record its result here and in the README instead of assuming the stack is
 live.
 
+## Update 2026-12-04: the library is not the remaining gap
+
+Chrome 158's own join on the direct allocation
+(`ec2-35-174-5-189.compute-1.amazonaws.com:62090`) now fails the same way:
+the server answers the Initial with two Retries and then a 57 B Initial that
+carries only an ACK — no ServerHello — and Chrome closes with
+`No recent network activity after 4000522us. Timeout:4s` (the page's error
+279). The host's own client gets further (ServerHello + 631 B Handshake) and
+stops at the unanswered h3 CONNECT. Five WebTransport implementations
+already failed identically at the session layer on 2026-11-25
+(`build/deno-old/INVESTIGATION.md`), and that was traced to the gamejoin
+identity, not the transport. So no C library, and no copy of Chromium's
+client, can fix the current block: the server is not completing the
+handshake. Re-evaluate `libwtf` only after Chrome's join works again.
+
 ## What "hand it to the wasm" does and does not mean
 
 The 0.749 engine does **not** call `gamejoin` and does not open the WebTransport

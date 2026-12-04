@@ -100,6 +100,37 @@ for it; the raw `gameFqdn` (the ec2 host) is the only endpoint.
 `WC_WT_CAPS`, `WC_WT_ORIGIN`, `WC_WT_UA`, `WC_WT_PATH` and `WC_WT_ENC` change
 the request shape for A/B probes.
 
+## Chrome fails on the same endpoint (2026-12-04)
+
+`dumpcap -i any -P -f udp -w /tmp/chrome-join.pcap` with
+`tools/cdp_join.py --place-id 1818` driving Chrome 158.0.8127.88 recorded
+`joinGameSucceeded`, then
+`Network.webTransportCreated https://ec2-…:62090/wt?X%2DRbx%2DCapabilities=102dcbc750b3189e`,
+then `WebTransportError: Opening handshake failed` and the page's error 279.
+
+The 5-tuple has 15 packets: a 1,250 B client Initial (SCID length 0, DCID
+`0124dff9627ab55f`), **two 105 B Retries** from the server, the retried
+Initial with the token, then a **57 B server Initial that carries only
+`ACK(largest=3)` — no CRYPTO and no ServerHello**, seven 1,250 B
+retransmissions, and the client's `CONNECTION_CLOSE`:
+
+```
+25: No recent network activity after 4000522us. Timeout:4s num_undecryptable_packets: 0 {}
+```
+
+Chrome therefore times out after 4 s without a ServerHello. The host's own
+client reaches a ServerHello and a 631 B Handshake flight, so it is *ahead* of
+Chrome on this endpoint; both stop at the same place — the endpoint answers
+nothing after the Retry/ACK. Admission cannot be measured until the endpoint
+answers Chrome again.
+
+Note on the token: Chrome's URL carries `X%2DRbx%2DCapabilities=102dcbc750b3189e`
+on this join while the gamejoin reply's `NetStackConfig.caps` is
+`1a2ddbc750f3189e` — the two differ, so `caps` is not the URL token; which
+field the engine uses for the URL token is unknown.
+
+`SSLKEYLOGFILE` held 50 TLS-over-TCP sessions and no QUIC secrets.
+
 ## What the engine does not do
 
 The `1ef` engine does **not** call `gamejoin`. The host injects the join keys
