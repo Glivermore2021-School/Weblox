@@ -22,7 +22,9 @@ ctest --test-dir build --output-on-failure
 
 CMake reads `deps/pins.env`, downloads the pinned engine bundle and `WC.h` from
 the Release named by `WASM_VERSION`, verifies SHA-256, and generates the import
-stubs from `WC.h`. It also downloads the pinned `native-dawn` v0.1.6 prebuilt,
+stubs from `WC.h`.  `host-smoke`'s macOS leg configures
+`-DWEBLOX_ENGINE_OPT=O0` because no macOS O3 archive is published; Linux and
+Windows use O3.  See [`docs/CI.md`](docs/CI.md#host-smokeyml). It also downloads the pinned `native-dawn` v0.1.6 prebuilt,
 verifies its SHA-256, and links it; `-DWEBLOX_DAWN_PREBUILT=OFF` builds without
 WebGPU. A passing smoke test prints `SMOKE_OK`.
 

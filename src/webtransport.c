@@ -489,10 +489,12 @@ static FILE* g_qlog_fp;
 static void wt_qlog_write(void* user_data, uint32_t flags, const void* data,
                           size_t datalen) {
   (void)user_data;
+  /* NGTCP2_QLOG_WRITE_FLAG_FIN is newer than the pinned ngtcp2; the debug
+   * qlog only needs the bytes flushed, and the file is closed at exit. */
+  (void)flags;
   if (!g_qlog_fp) return;
   if (datalen) fwrite(data, 1, datalen, g_qlog_fp);
-  if (flags & NGTCP2_QLOG_WRITE_FLAG_FIN) fclose(g_qlog_fp), g_qlog_fp = NULL;
-  else fflush(g_qlog_fp);
+  fflush(g_qlog_fp);
 }
 static void wt_qlog_open(void) {
   if (g_qlog_fp) return;
@@ -1304,6 +1306,7 @@ static void wt_write_free(wt_conn* c, wt_write* w) {
 }
 
 static void wt_flush_pending(wt_conn* c);
+#if defined(WEBLOX_HAVE_NGTCP2_TLS)
 static FILE* g_keylog_fp;
 static void wt_keylog_cb(const SSL* ssl, const char* line) {
   (void)ssl;
@@ -1316,6 +1319,7 @@ static void wt_keylog_cb(const SSL* ssl, const char* line) {
   fprintf(g_keylog_fp, "%s\n", line);
   fflush(g_keylog_fp);
 }
+#endif /* WEBLOX_HAVE_NGTCP2_TLS */
 static void wt_raw_push(wt_conn* c, int64_t stream_id,
                         const unsigned char* data, size_t len, int fin);
 static void wt_flush_raw(wt_conn* c);
@@ -1959,9 +1963,8 @@ bool wt_connect(const char* url) {
 static void wt_open_stream_impl(struct w2c_env* env, u32 id, u32 sid) {
   (void)env;
   wt_conn* conn = conn_get(id);
-  fprintf(stderr, "[wt] open_stream_js id=%u sid=%u conn=%s hs=%d qc=%d\n", id, sid,
-          conn ? "yes" : "no", conn ? conn->handshake_done : -1,
-          conn && conn->qc ? 1 : 0);
+  fprintf(stderr, "[wt] open_stream_js id=%u sid=%u conn=%s hs=%d\n", id, sid,
+          conn ? "yes" : "no", conn ? conn->handshake_done : -1);
   if (!conn) return;
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
   if (conn->qc && conn->handshake_done && conn->nstreams < WT_STREAM_MAX) {

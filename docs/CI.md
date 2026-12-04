@@ -44,7 +44,14 @@ the full Chocolatey `openssl` package pinned as
 `OPENSSL_ROOT_DIR`, which `FindOpenSSL` reads from the environment.
 The macOS leg passes `install-lld: 'true'` because the static link needs
 `ld64.lld`; see [`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for
-why. Apart from that Windows toolchain install, no distro packages are
+why.  It also configures `-DWEBLOX_ENGINE_OPT=O0`: no macOS O3 archive is
+published (the macOS leg of build-engine run 47145531396 was cancelled before
+it started), while the macOS O0 archive is pinned.  Linux and Windows keep the
+default O3.  Measured 2026-12-04: the `macos-15` leg of build-engine run
+47435430012 acquired a runner and started its steps (it then skipped because
+the dispatch selected `platforms=linux-x64`), unlike the macOS leg of run
+47145531396, which was cancelled before starting.  Whether the pinned
+`macos-15` image, rather than `macos-latest`, is the reason is not proven. Apart from that Windows toolchain install, no distro packages are
 installed for libraries: `cmake/Dependencies.cmake` builds pinned curl and
 SDL3 source tarballs when system packages are unavailable. Each step tees its output into
 `ci-logs/`; the logs are uploaded as an artifact on failure. Before configuring,
@@ -286,9 +293,12 @@ provider, on all three platforms: with development files present,
 `libngtcp2_crypto_ossl` supplies the QUIC handshake. Hosted Windows images
 have shipped only the light runtime, so `verify-toolchain` installs the full
 package as above. Without OpenSSL the original no-op logging path remains and
-the smoke test still passes; the stack stays optional for consumers but is
-present on every CI leg, so Windows exercises the same code as Linux and
-macOS.
+the smoke test still passes; the stack stays optional for consumers.
+**Corrected 2026-12-04:** it is not present on every leg.  Host-smoke run
+47435423468 compiled the Linux leg with the QUIC backend absent (`wt_conn.qc`
+and `NGTCP2_QLOG_WRITE_FLAG_FIN` were undeclared), while the Windows leg
+compiled the QUIC code without OpenSSL and failed only at the unguarded keylog
+callback.  The host must compile with any subset; the guards now do.
 
 ### Dawn prebuilt
 
