@@ -630,7 +630,14 @@ static void chunk_push(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
   c->chunk_bytes += len;
 }
 
-static int wt_in_slot(wt_conn* c, u32 guest);
+/* Guest stream id -> in_* slot.  This only reads wt_conn and is used by the
+ * always-compiled pause/resume/ring imports, so it must not live inside an
+ * optional-backend guard. */
+static int wt_in_slot(wt_conn* c, u32 guest) {
+  for (int i = 0; i < WT_STREAM_MAX; ++i)
+    if (c->in_guest[i] == guest) return i;
+  return -1;
+}
 
 /* Put at most one ring slot for a stream, and only when the engine has an
  * active read callback: not paused, and no earlier slot still unconsumed.
@@ -944,12 +951,6 @@ static u32 wt_in_guest(wt_conn* c, int slot) {
     c->in_next_guest += 4;
   }
   return c->in_guest[slot];
-}
-
-static int wt_in_slot(wt_conn* c, u32 guest) {
-  for (int i = 0; i < WT_STREAM_MAX; ++i)
-    if (c->in_guest[i] == guest) return i;
-  return -1;
 }
 
 static void wt_stream_accept(wt_conn* c, int slot, int fin) {
