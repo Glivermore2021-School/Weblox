@@ -1126,6 +1126,26 @@ still ends at `submitStartGameTask` / `Waiting for an available server`.
 The engine does not call `emscripten_create_worker` (0 call sites in the
 generated C), so the worker it wants is a pthread, not a JS worker.
 
+#### The extra page realms are spare JS workers (2026-12-04)
+
+`WebClient.js`'s `PThread.initMainThread` runs
+`for (var e = 8; e--;) U.allocateUnusedWorker()` and then
+`U.loadWasmModuleToAllWorkers()`, so **8 of the page's 13 `em-pthread`
+realms are pre-created spares that load the wasm module**, not engine
+threads. The engine's own `[pthread] thread #N` reaches 13 in the page and
+our run creates 10 engine threads; that difference is therefore not a
+missing engine thread by itself, and this file's earlier "three short"
+reading is withdrawn. `_emscripten_num_logical_cores` is
+`navigator.hardwareConcurrency` on both sides (8).
+
+#### No JSPI fibre import is called in the host (2026-12-04)
+
+`__asyncjs__create_suspended_fiber_js`, `__asyncjs__fiber_transfer_js` and
+`__asyncjs__rbxFutexWaitMainJspi` are implemented in `src/fibers.c` and
+`src/futex.c`, and the engine calls **none of them** in a 30 s host run
+(0 calls each). The host therefore takes the synchronous path for every
+suspending import; there is no host-side fibre resume to fix.
+
 #### `isRuntime` was 1 in every worker (2026-12-04)
 
 The page's `cmd:2` handler calls

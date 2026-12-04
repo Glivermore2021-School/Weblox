@@ -1699,10 +1699,14 @@ the route are not what is missing. Details:
 A joined page's HTTP is a worker realm's: there it calls
 `emscripten_runtime_keepalive_push` once at 117 ms and then
 `emscripten_start_fetch` **309×** at 121 ms, and its `join-game` POST (two
-fields, HTTP 200, 9,921 B) comes from that realm at 7,382 ms. That realm is
-13 `em-pthread` realms beside the page's; our run creates **10** threads, and
-the engine's HTTP entry `w2c_WebClient_f152990` (wasm2c table index 166,492)
-is never spawned. Our workers do reach `keepalive_push` from a worker thread
+fields, HTTP 200, 9,921 B) comes from that realm at 7,382 ms. The page's
+13 `em-pthread` realms are not 13 engine threads: `PThread.initMainThread`
+pre-creates **8 spare JS workers** (`for (var e=8; e--;)
+allocateUnusedWorker()`) and loads the wasm module into each, so those 8
+realms are spares. Our run creates **10** engine threads (10 roots, 0
+failed), and the engine's HTTP entry `w2c_WebClient_f152990` (wasm2c table
+index 166,492) is never spawned — the thread-count difference was never
+the gap. Our workers do reach `keepalive_push` from a worker thread
 (`main=0`), so the worker glue now matches the page's `cmd:2` handler
 (`_embind_initialize_bindings` before the start routine, an *armed* non-blocking
 `_emscripten_thread_mailbox_await`, and a mailbox box created on the first
