@@ -45,4 +45,9 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
                               char** join_ticket, char** job_id,
                               char** join_url);
 
+// WC_WT_CONNECT=1 probe: connect the host's own WebTransport client to the
+// join the host prefetched, using the real client's URL shape.  Returns 0 when
+// the connection was started, -1 when there is no gameFqdn or no backend.
+int weblox_http_wt_connect(void);
+
 #endif

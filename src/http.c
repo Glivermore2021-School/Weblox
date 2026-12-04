@@ -8,6 +8,7 @@
 #include "guest.h"
 #include "fs.h"
 #include "ua.h"
+#include "webtransport.h"
 
 #include <curl/curl.h>
 #include <yyjson.h>
@@ -470,6 +471,7 @@ static int derive_fqdn(const yyjson_val* join, char* out, size_t cap) {
 }
 
 static char g_last_fqdn[160];
+static int g_last_port;
 
 // Parse the join response with yyjson and inject gameFqdn into joinScript.
 // Returns a malloc'd minified document, or NULL when no patch was needed.
@@ -497,6 +499,7 @@ static char* patch_join(const char* body, size_t len, size_t* outlen) {
       copy[len] = '\0';
       *outlen = len;
       snprintf(g_last_fqdn, sizeof g_last_fqdn, "%s", existing);
+      g_last_port = netstack_port(join);
     }
     yyjson_doc_free(doc);
     return copy;
@@ -518,6 +521,7 @@ static char* patch_join(const char* body, size_t len, size_t* outlen) {
   }
   yyjson_mut_obj_put(mjoin, yyjson_mut_strcpy(mdoc, "gameFqdn"),
                      yyjson_mut_strcpy(mdoc, fqdn));
+  g_last_port = netstack_port(join);
   size_t written = 0;
   char* out = yyjson_mut_write(mdoc, 0, &written);
   yyjson_mut_doc_free(mdoc);
@@ -525,6 +529,28 @@ static char* patch_join(const char* body, size_t len, size_t* outlen) {
   snprintf(g_last_fqdn, sizeof g_last_fqdn, "%s", fqdn);
   *outlen = written;
   return out;
+}
+
+// Host-side WebTransport connect for WC_WT_CONNECT=1: the same client the
+// engine's `rbx_wasm_rna_connect_js` import starts, driven from the host.  The
+// URL is the one a real client builds (measured 2026-12-03):
+//   https://<gameFqdn>:<netstack port>/wt?X-Rbx-Capabilities=<caps>
+//   &X-Rbx-Close-Reason=utf8-v1
+// e.g. `...-c576.80741f22.qdmux.roblox.com:50550/wt?X-Rbx-Capabilities=
+// 102dcbc750b3189e&X-Rbx-Close-Reason=utf8-v1`.
+int weblox_http_wt_connect(void) {
+  if (!g_last_fqdn[0]) {
+    fprintf(stderr, "[http] wt connect: no gameFqdn yet\n");
+    return -1;
+  }
+  const char* caps = getenv("WC_WT_CAPS");
+  char url[384];
+  snprintf(url, sizeof url,
+           "https://%s:%d/wt?X-Rbx-Capabilities=%s&X-Rbx-Close-Reason=utf8-v1",
+           g_last_fqdn, g_last_port > 0 ? g_last_port : 443,
+           (caps && *caps) ? caps : "102dcbc750b3189e");
+  fprintf(stderr, "[http] wt connect: %s\n", url);
+  return wt_connect(url) ? 0 : -1;
 }
 
 // --------------------------------------------------------- gamejoin pre-join --

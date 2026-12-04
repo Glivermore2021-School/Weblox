@@ -708,24 +708,9 @@ u32 w2c_env_rbx_wasm_rna_is_supported_js(struct w2c_env* env) {
 #endif
 }
 
-/* Argument order, read from WebClient.js `ja(...)` (1ef, 165,774 B):
- *   id, url, certHashes[], count, receiveDataPtr, receiveHeadPtr,
- *   receiveTailPtr, receiveSlotSize, receiveSlotCount,
- *   then four flags and a stats-poll interval.
- *
- * 1ef added that 14th argument at the end; f807 passed 13.  The JS hands it
- * straight to `setInterval(statsPoll, ms)`, so it is a stats poll period, and a
- * native transport with no timer ignores it.  The four flags are: tenth,
- * stream-error reporting; eleventh, fixConnOwnership; twelfth, a datagram
- * writable-compat mode; thirteenth, handshake reporting.  Only the first nine
- * arguments are used here. */
-void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
-                                     u32 hashes, u32 nhashes, u32 data,
-                                     u32 head, u32 tail, u32 slot, u32 nslots,
-                                     u32 a, u32 b, u32 c, u32 d,
-                                     u32 stats_interval_ms) {
-  (void)env; (void)a; (void)b; (void)c; (void)d; (void)stats_interval_ms;
-  const char* url_text = guest_str(url);
+static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
+                          u32 nhashes, u32 data, u32 head, u32 tail,
+                          u32 slot, u32 nslots) {
   fprintf(stderr, "[wt] connect id=%u url=%.160s\n", id, url_text);
 
   wt_conn* conn = NULL;
@@ -897,6 +882,36 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
   wt_log_once("connect_js handshake (ngtcp2 + nghttp3 + TLS required)");
   wt_signal_connect_error(conn, -1200);
 #endif
+}
+
+/* Argument order, read from WebClient.js `ja(...)` (1ef, 165,774 B):
+ *   id, url, certHashes[], count, receiveDataPtr, receiveHeadPtr,
+ *   receiveTailPtr, receiveSlotSize, receiveSlotCount,
+ *   then four flags and a stats-poll interval.
+ *
+ * 1ef added that 14th argument at the end; f807 passed 13.  The JS hands it
+ * straight to `setInterval(statsPoll, ms)`, so it is a stats poll period, and a
+ * native transport with no timer ignores it.  The four flags are: tenth,
+ * stream-error reporting; eleventh, fixConnOwnership; twelfth, a datagram
+ * writable-compat mode; thirteenth, handshake reporting.  Only the first nine
+ * arguments are used here. */
+void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
+                                     u32 hashes, u32 nhashes, u32 data,
+                                     u32 head, u32 tail, u32 slot, u32 nslots,
+                                     u32 a, u32 b, u32 c, u32 d,
+                                     u32 stats_interval_ms) {
+  (void)env; (void)a; (void)b; (void)c; (void)d; (void)stats_interval_ms;
+  wt_conn_start(id, guest_str(url), hashes, nhashes, data, head, tail, slot,
+                nslots);
+}
+
+bool wt_connect(const char* url) {
+  if (!url || !*url) return false;
+  if (!wt_init()) return false;
+  /* No engine rings and no pins: the host cannot hand the engine buffers it
+   * does not own, and certificate pinning is checked only when pins exist. */
+  wt_conn_start(0, url, 0, 0, 0, 0, 0, 0, 0);
+  return true;
 }
 
 void w2c_env_rbx_wasm_rna_open_stream_js(struct w2c_env* env, u32 id, u32 sid) {

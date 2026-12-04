@@ -19,6 +19,13 @@ void wt_shutdown(void);
 // Drive QUIC/h3 I/O and feed received data into the engine's receive ring.
 void wt_pump(void);
 
+// Start a connection from host code, the same client the engine's
+// `rbx_wasm_rna_connect_js` import starts.  The engine's network thread is
+// the only caller in a real client (measured 2026-12-03), so this is the way
+// to exercise the gated join without that thread.  Returns false when no
+// backend or no free slot.  Events go through wt_set_signal().
+bool wt_connect(const char* url);
+
 // Install the host-to-engine callback sink (usually embind deferred calls).
 void wt_set_signal(wt_signal_fn fn);
 

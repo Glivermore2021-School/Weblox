@@ -215,6 +215,14 @@ int main(void) {
     const long long t_ctors = now_ns();
     weblox_thread_maybe_init_main(&inst);
     if (weblox_prepare(&inst) != 0) fprintf(stderr, "prepare failed\n");
+#ifdef WEBLOX_USE_HTTP
+    // WC_WT_CONNECT=1 drives the host's own WebTransport client against the
+    // join the host just prefetched.  The real client starts that connection
+    // from the engine's network thread instead (measured 2026-12-03), so this
+    // is the probe that tells the host's transport apart from its trigger.
+    if (getenv("WC_WT_CONNECT") && weblox_http_wt_connect() != 0)
+      fprintf(stderr, "[http] wt connect failed\n");
+#endif
     const long long t_prepare = now_ns();
     void* root = weblox_run_on_root(&inst, main_turn, &inst);
     const long long t_root = now_ns();

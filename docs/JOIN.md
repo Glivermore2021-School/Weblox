@@ -584,6 +584,61 @@ So the page's cookie jar, not the body, is what allocates on the engine's
 route. The trigger to port is the engine's own worker call, not another
 settings key.
 
+### The cookie jar, the inline join script and the host's own client
+
+Measured 2026-12-03 with the browser's jar read over CDP (`Network.getAllCookies`,
+9 `.roblox.com` cookies: `.ROBLOSECURITY`, `RBXSessionTracker`,
+`RBXEventTrackerV2`, `RBXSource`, `RBXcb`, `RBXcp`, `RBXRoute_sp`,
+`GuestData`, `rbx-ip2`; values never printed):
+
+| Body | Jar | HTTP | Bytes | `status` | `gameFqdn` |
+| --- | --- | --- | --- | --- | --- |
+| two fields | browser jar | 200 | 14,234 | 2 | absent |
+| two fields | `.ROBLOSECURITY` only | 200 | 208 | 12 | absent |
+| host six fields | browser jar | 200 | 14,163 | 2 | absent |
+
+So the jar is what allocates, and the modern reply has **no `gameFqdn`** at
+all. Its keys are `authenticationTicket`, `authenticationUrl`, `jobId`,
+`joinScript`, `joinScriptUrl`, `joinTicket`, `message`, `queuePosition`,
+`status`, `statusData`, and the inline `joinScript` object (70 keys) carries
+`MachineAddress`, `NetStackPort`, `NetStackTokenValue` (32), `UdmuxEndpoints`
+(1) and `ClientPort` — exactly what `src/http.c`'s `derive_fqdn` reads. A
+`GET` on `joinScriptUrl` (`assetgame.roblox.com`, 1,523 chars) returned
+**0 B**, so the inline object is the join data, and `joinTicket` is 2 chars
+while `authenticationTicket` is empty.
+
+### The draft is not the gate
+
+Measured 2026-12-02 against qdmux: draft-02 SETTINGS, draft-07 SETTINGS and
+no WebTransport SETTINGS each got `:status 200`, and the draft header is
+answered or ignored — qdmux enforces neither. Chrome 158 offers only
+`kDraft02`, so the beta's client and this host both use draft-02; the IETF
+latest (draft-17) is not shipped in Chrome. A new draft cannot explain a
+failed connect.
+
+### The host's own WebTransport client (`WC_WT_CONNECT=1`)
+
+Added 2026-12-03. `src/webtransport.c` exposed `wt_connect(url)` (the same
+start the `rbx_wasm_rna_connect_js` import uses, with no engine rings), and
+`weblox_http_wt_connect()` in `src/http.c` builds the real client's URL:
+
+```
+https://<gameFqdn>:<netstack port>/wt?X-Rbx-Capabilities=<caps>&X-Rbx-Close-Reason=utf8-v1
+```
+
+Built and run on `build-749` (200 turns, place 1818, `WC_PREJOIN=1`, exit 0):
+
+```
+[http] wt connect: https://dffcc33d…-0a220283-c576.80741f22.qdmux.roblox.com:50550/wt?X-Rbx-Capabilities=102dcbc750b3189e&X-Rbx-Close-Reason=utf8-v1
+[wt] connect id=0 url=https://dffcc33d…:50550/wt?…
+[wt] QUIC/h3 client created for dffcc33d…:50550
+```
+
+No `[wt] CONNECT` line followed in those 200 turns, so the client is created
+but the first flight is not sent yet: the pump has to write it. The engine's
+run was unchanged by the probe (`submitStartGameTask: scrips are loaded`,
+`Waiting for an available server err=-1`, `draws=36`).
+
 That browser join needs a WebGPU device. `WasmPlayer.js` picks WebGPU by default
 (`W = k.renderer !== void 0 ? k.renderer === "webgpu" : Ut()`, `Ut` is
 `WasmPreferWebGPU`) and has no GL fallback: `st()` throws and nothing catches

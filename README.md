@@ -252,8 +252,19 @@ and only `.ROBLOSECURITY` returns HTTP 200 **`status:12`**, 208 B, no
 `gameFqdn`, while the host's body (`playSessionId`, `browserTrackerId`,
 `isTeleport`, `joinAttemptOrigin`) still returns `status:2` with a real
 `gameFqdn` — so the page's cookie jar, not the body, allocates on that
-route. See
+route. The draft is not the gate: qdmux accepted draft-02, draft-07 and no
+WebTransport SETTINGS alike (`:status 200`, measured 2026-12-02), and Chrome
+158 ships only draft-02, which is what the beta exercises. See
 [`docs/JOIN.md`](docs/JOIN.md#the-join-is-a-workers-post-then-webtransport-2026-12-03).
+
+The host now has the same client the import starts: `wt_connect(url)` in
+`src/webtransport.c` and `WC_WT_CONNECT=1` via `weblox_http_wt_connect()` in
+`src/http.c`. Built and run on `build-749` (200 turns, place 1818,
+`WC_PREJOIN=1`): it printed `[http] wt connect:
+https://<gameFqdn>:50550/wt?X-Rbx-Capabilities=…` for the host's own join and
+`[wt] QUIC/h3 client created`, and the run exited 0 — but no `[wt] CONNECT`
+line, so the first flight was not sent in those 200 turns and the connection is
+unproven past client creation.
 
 ### The web page needs WebGPU, and Chrome needs Vulkan for it
 
