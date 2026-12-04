@@ -13,6 +13,7 @@
 #include "atomics.h"
 #include "fibers.h"
 #include "guest.h"
+#include "webtransport.h"
 
 #include <SDL3/SDL.h>
 
@@ -32,6 +33,26 @@ typedef struct deferred_item {
 
 static deferred_item g_queue[DEFERRED_LIMIT];
 static unsigned g_head, g_tail;
+
+// A worker's `emscripten_async_call` belongs to that worker's event loop, the
+// way `setTimeout` does in a Web Worker.  Filing it in the main ring made the
+// engine's connect kickoff (fn=138142, measured 2026-12-04, called by worker
+// 61484496) run on main, so its WasmRna connection was created on the wrong
+// thread and the callbacks never reached the worker.
+#define WORKER_ASYNC_LIMIT 64
+static _Thread_local deferred_item g_worker_async[WORKER_ASYNC_LIMIT];
+static _Thread_local unsigned g_wa_head, g_wa_tail;
+
+static void worker_async_push(u32 fn, u32 arg) {
+  unsigned next = (g_wa_tail + 1) % WORKER_ASYNC_LIMIT;
+  if (next == g_wa_head) {
+    fprintf(stderr, "[def] worker queue full, dropping fn=%u\n", fn);
+    return;
+  }
+  g_worker_async[g_wa_tail].fn = fn;
+  g_worker_async[g_wa_tail].arg = arg;
+  g_wa_tail = next;
+}
 static SDL_Mutex* g_lock;
 // Browsers call rAF every frame regardless of schedule_main_loop.  Keep the
 // flag set so the guest always gets a turn.
@@ -70,8 +91,24 @@ void weblox_deferred_fill_funcrefs(w2c_WebClient* inst) {
   wasm_rt_funcref_table_t* table = &inst->w2c_0x5F_indirect_function_table;
   if (!table->data || table->size <= 1 || !table->data[1].func) return;
   const wasm_rt_funcref_t fill = table->data[1];
-  for (u64 i = 0; i < table->size; ++i)
-    if (!table->data[i].func) table->data[i] = fill;
+  u64 holes = 0;
+  /* Index 0 is the wasm null funcref.  Filling it turns a null callback into
+   * a wrong-signature call: the engine's `call_indirect` then reaches
+   * func_types_eq_slowpath with expected type t0 and traps.  Leave it null
+   * so a genuine null call still traps as a null call, not as a type error. */
+  for (u64 i = 1; i < table->size; ++i) {
+    if (!table->data[i].func) {
+      if (holes < 8 && getenv("WC_FUNCREF_LOG"))
+        fprintf(stderr, "[def] funcref hole %llu (filled with type %p)\n",
+                (unsigned long long)i, (void*)fill.func_type);
+      table->data[i] = fill;
+      ++holes;
+    }
+  }
+  if (holes && getenv("WC_FUNCREF_LOG"))
+    fprintf(stderr, "[def] funcref holes=%llu size=%llu\n",
+            (unsigned long long)holes, (unsigned long long)table->size);
+  (void)holes;
 }
 
 int weblox_deferred_init(void) {
@@ -110,9 +147,16 @@ void w2c_env_emscripten_async_call(struct w2c_env* env, u32 fn, u32 arg,
       "w2c_env_emscripten_async_call", (u64)(uintptr_t)env, (u64)fn, (u64)arg, (u64)timeout_ms);
   (void)env;
   (void)timeout_ms;
-  fprintf(stderr, "[def] async_call fn=%u arg=%u timeout=%u\n", fn, arg,
-          timeout_ms);
-  queue_push(fn, arg);
+  {
+    w2c_WebClient* inst = weblox_fiber_instance();
+    fprintf(stderr, "[def] async_call fn=%u arg=%u timeout=%u main=%d ptr=%u\n",
+            fn, arg, timeout_ms, weblox_fiber_on_main_thread(),
+            inst ? w2c_WebClient_pthread_self(inst) : 0);
+  }
+  if (weblox_fiber_on_main_thread())
+    queue_push(fn, arg);
+  else
+    worker_async_push(fn, arg);
 }
 
 void w2c_env_schedule_main_loop(struct w2c_env* env) {
@@ -137,21 +181,43 @@ void weblox_deferred_mailbox_local(void) {
   g_local_mailbox_pending = 1;
 }
 
+void weblox_worker_service(w2c_WebClient* inst) {
+  if (!inst) inst = weblox_fiber_instance();
+  if (!inst || weblox_fiber_on_main_thread()) return;
+  static _Thread_local int in_service;
+  if (in_service) return;
+  in_service = 1;
+  g_local_mailbox_pending = 0;
+  weblox_runtime_state saved;
+  weblox_runtime_capture(&saved);
+  wasm_rt_trap_t trap = wasm_rt_impl_try();
+  if (trap == WASM_RT_TRAP_NONE) {
+    w2c_WebClient_0x5Femscripten_check_mailbox(inst);
+    weblox_wt_dispatch_pending();
+    wasm_rt_funcref_table_t* table = &inst->w2c_0x5F_indirect_function_table;
+    for (int i = 0; i < 8 && g_wa_head != g_wa_tail; ++i) {
+      deferred_item item = g_worker_async[g_wa_head];
+      g_wa_head = (g_wa_head + 1) % WORKER_ASYNC_LIMIT;
+      if (item.fn < table->size && table->data[item.fn].func) {
+        wasm_rt_funcref_t* ref = &table->data[item.fn];
+        if (getenv("WC_DEF_LOG"))
+          fprintf(stderr, "[def] worker run fn=%u ptr=%u\n", item.fn,
+                  w2c_WebClient_pthread_self(inst));
+        ((void (*)(void*, u32))ref->func)(ref->module_instance, item.arg);
+      }
+    }
+  }
+  weblox_runtime_restore(&saved);
+  in_service = 0;
+}
+
 void weblox_worker_pump_mailbox(void) {
   // Main-thread work is driven by the host loop; only workers need this.
   if (weblox_fiber_on_main_thread()) return;
   static __thread int in_pump;
   if (in_pump) return;
-  w2c_WebClient* inst = weblox_fiber_instance();
-  if (!inst) return;
   in_pump = 1;
-  weblox_runtime_state saved;
-  weblox_runtime_capture(&saved);
-  wasm_rt_trap_t caught = wasm_rt_impl_try();
-  if (caught == WASM_RT_TRAP_NONE)
-    w2c_WebClient_0x5Femscripten_check_mailbox(inst);
-  weblox_runtime_restore(&saved);
-  g_local_mailbox_pending = 0;
+  weblox_worker_service(weblox_fiber_instance());
   in_pump = 0;
 }
 

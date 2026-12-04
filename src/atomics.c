@@ -172,15 +172,19 @@ static u32 wait_for_value(wasm_rt_shared_memory_t* memory, u32 address,
     }
     if (service_callbacks) {
       SDL_UnlockMutex(g_lock);
-      SDL_PumpEvents();
-      interrupted = SDL_HasEvent(SDL_EVENT_QUIT) ||
-                    SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED);
-      if (!interrupted) {
-        w2c_WebClient* inst = weblox_fiber_instance();
-        for (int i = 0; i < 64; ++i) {
-          if (!weblox_deferred_service(inst, &callback_trap)) break;
-          if (callback_trap != WASM_RT_TRAP_NONE) break;
+      if (weblox_fiber_on_main_thread()) {
+        SDL_PumpEvents();
+        interrupted = SDL_HasEvent(SDL_EVENT_QUIT) ||
+                      SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED);
+        if (!interrupted) {
+          w2c_WebClient* inst = weblox_fiber_instance();
+          for (int i = 0; i < 64; ++i) {
+            if (!weblox_deferred_service(inst, &callback_trap)) break;
+            if (callback_trap != WASM_RT_TRAP_NONE) break;
+          }
         }
+      } else {
+        weblox_worker_service(weblox_fiber_instance());
       }
       SDL_LockMutex(g_lock);
       if (interrupted || wait.signaled ||
@@ -225,12 +229,14 @@ static u32 wait_for_value(wasm_rt_shared_memory_t* memory, u32 address,
 
 u32 weblox_atomic_wait32(wasm_rt_shared_memory_t* memory, u32 address,
                          u32 expected, u64 timeout) {
-  return wait_for_value(memory, address, expected, (s64)timeout, 4, 0);
+  // Service this thread while blocked: a worker's async callbacks and mailbox
+  // turns have to keep running, exactly like the worker's JS event loop.
+  return wait_for_value(memory, address, expected, (s64)timeout, 4, 1);
 }
 
 u32 weblox_atomic_wait64(wasm_rt_shared_memory_t* memory, u32 address,
                          u64 expected, u64 timeout) {
-  return wait_for_value(memory, address, expected, (s64)timeout, 8, 0);
+  return wait_for_value(memory, address, expected, (s64)timeout, 8, 1);
 }
 
 // wasm2c runtime hooks.  The generated C passes the shared-memory pointer and
@@ -277,7 +283,7 @@ u32 weblox_atomic_wait_js(wasm_rt_shared_memory_t* memory, u32 address,
   if (weblox_fiber_on_main_thread() && weblox_fiber_on_host_stack())
     return wait_for_value(memory, address, expected, timeout_ns, 4, 1);
   if (!weblox_fiber_on_main_thread())
-    return wait_for_value(memory, address, expected, timeout_ns, 4, 0);
+    return wait_for_value(memory, address, expected, timeout_ns, 4, 1);
 
   js_waiter wait;
   memset(&wait, 0, sizeof wait);

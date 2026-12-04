@@ -12,6 +12,10 @@ bool webgpu_init(void);
 bool webgpu_ready(void);
 void webgpu_shutdown(void);
 
+// The browser's event loop calls wgpuInstanceProcessEvents continuously; the
+// host loop must do the same or Dawn callbacks never fire.
+void webgpu_pump(void);
+
 // Opaque WGPUInstance, for future surface/swap-chain integration.
 void* webgpu_instance_handle(void);
 

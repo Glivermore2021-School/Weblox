@@ -20,7 +20,7 @@
 #define WEBLOX_EMBIND_MAX 512
 #define WEBLOX_EMBIND_NAME 96
 #define WEBLOX_EMBIND_SIG 32
-#define WEBLOX_EMBIND_ARGS 8
+#define WEBLOX_EMBIND_ARGS 20
 
 struct weblox_binding {
   char name[WEBLOX_EMBIND_NAME];
@@ -329,7 +329,7 @@ int weblox_embind_call(w2c_WebClient* inst, const char* name, ...) {
   unsigned code = 0;
   for (int k = 0; k < argc; ++k) {
     unsigned c = sig_code(b->sig_len > (u32)(k + 2) ? b->sig[k + 2] : 0);
-    code |= c << (2 * k);
+    if (k < 16) code |= c << (2 * k);
     switch (args[k].kind) {
       case WEBLOX_KIND_STRING:
         allocated[nalloc] = put_string(inst, args[k].as.str);
@@ -395,8 +395,42 @@ int weblox_embind_call(w2c_WebClient* inst, const char* name, ...) {
       // exports (float args are not representable through integer registers).
       switch (argc) {
         case 4:
-          ((void (*)(void*, u32, u64, u64, u64, u64))fn)(
-              module, id, raw[0], raw[1], raw[2], raw[3]);
+          // rbx_wasm_rna_on_connection_closed: sig `vpiiii`.
+          ((void (*)(void*, u32, u32, u32, u32, u32))fn)(
+              module, id, as_0(raw[0]), as_0(raw[1]), as_0(raw[2]),
+              as_0(raw[3]));
+          break;
+        case 5:
+          // rbx_wasm_rna_on_receive_ring_slot: sig `vpiiiii`
+          // -> id, receiveKind, streamId, slotIndex, dataLen.  Without this
+          // the engine never consumes replication bytes (measured
+          // 2026-12-04: every slot callback logged "unsupported signature").
+          ((void (*)(void*, u32, u32, u32, u32, u32, u32))fn)(
+              module, id, as_0(raw[0]), as_0(raw[1]), as_0(raw[2]),
+              as_0(raw[3]), as_0(raw[4]));
+          break;
+        case 17: {
+          // rbx_wasm_rna_on_connection_stats: sig `vpidddddddddddddddd`
+          // -> id followed by sixteen f64 values.
+          f64 v[16];
+          for (int i = 0; i < 16; ++i) memcpy(&v[i], &raw[i + 1], 8);
+          ((void (*)(void*, u32, f64, f64, f64, f64, f64, f64, f64, f64,
+                    f64, f64, f64, f64, f64, f64, f64, f64))fn)(
+              module, id, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+              v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+          break;
+        }
+        case 7:
+          // rbx_wasm_rna_on_handshake: sig `vpiiippdd` after the receiver
+          // -> i, i, i, p, p, d, d.  The two d arguments are the stream error
+          // code and close code (-1 when the handshake succeeded).
+          if (code == ((3u << (2 * 5)) | (3u << (2 * 6)))) {
+            ((void (*)(void*, u32, u32, u32, u32, u32, u32, f64, f64))fn)(
+                module, id, as_0(raw[0]), as_0(raw[1]), as_0(raw[2]),
+                as_0(raw[3]), as_0(raw[4]), as_3(raw[5]), as_3(raw[6]));
+          } else {
+            ok = 0;
+          }
           break;
         default:
           ok = 0;

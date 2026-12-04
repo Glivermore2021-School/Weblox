@@ -37,6 +37,13 @@ void weblox_deferred_mailbox_local(void);
 // worker never reaches the host loop, so posted messages must be checked here.
 void weblox_worker_pump_mailbox(void);
 
+// Service a worker's own event loop: mailbox turn, transport callbacks posted
+// from the main pump, then `emscripten_async_call` callbacks filed by this
+// worker.  Called from a worker's futex wait (every few ms) and from the
+// worker harness loop, so a browser-style setTimeout can run on the worker
+// that scheduled it instead of on main.
+void weblox_worker_service(w2c_WebClient* inst);
+
 
 // Mailbox registry (implemented in mailbox.c, declared here because there is
 // no separate public mailbox header).

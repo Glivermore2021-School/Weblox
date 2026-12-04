@@ -61,6 +61,16 @@ archive instead of recompiling 2.3 GB of C. Shipped bundles are built at O3 by
 `SMOKE_OK`. No leg sets `continue-on-error`: a green run means Linux and
 Windows passed.
 
+`SMOKE_OK` only proves that the engine instantiates; it never joins. The
+joined-client check is `tools/dm_smoke.py` (join, schema, DataModel, non-black
+frame). It is deliberately **not** a CI leg: it needs a real session cookie,
+which is never committed, and the browser client cannot be authenticated from a
+hosted runner. Run it locally before a release or after a transport change:
+
+```
+WC_COOKIE_FILE=$HOME/mizg.txt python3 tools/dm_smoke.py
+```
+
 ### macOS runner acquisition
 
 The macOS leg is in the same matrix. Between 2026-11-02 and 2026-11-05 GitHub

@@ -73,7 +73,16 @@ browser normally provides. Here it is emulated:
 - `thread.c` — `pthread_create` for the engine's worker threads, each with its
   own instance, memory view and mailbox.
 - `mailbox.c` / `deferred.c` — the postMessage pump and the deferred-callback
-  queue that the engine's event loop drains.
+  queue that the engine's event loop drains. `emscripten_async_call` is
+  **per-thread**: a worker's callbacks are filed in a thread-local ring and run
+  on that worker (a browser's `setTimeout` runs in the calling realm), while
+  main keeps its own ring. Workers service their ring and mailbox from their
+  wait loop and harness loop.
+- `webtransport.c` — the QUIC pump runs on main, but every host-to-engine
+  transport callback belongs to the thread that called
+  `rbx_wasm_rna_connect_js` (the WasmRna worker). Signals and received bytes are
+  queued to that owner, which writes the guest receive ring and calls the
+  embind bindings; the ring's head/tail are never touched from two threads.
 
 `WASM_RT_MAX_CALL_STACK_DEPTH` defaults to 4096. The engine's own recursion is
 deep; lowering this traps in ordinary gameplay.

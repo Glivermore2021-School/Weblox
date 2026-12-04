@@ -251,13 +251,142 @@ const char* gl_renderer_string(void) {
   return text ? text : "llvmpipe";
 }
 
+/* WebGL2 extension list, measured from Chrome's own WebGL2 context on this
+ * machine (2026-12-04, headless Chrome, SwiftShader): 30 names.  Emscripten's
+ * glGetString(GL_EXTENSIONS) is a shim over the page's getSupportedExtensions(),
+ * so a browser build of the engine only ever sees these names.  A desktop GLES
+ * context reports GL_EXT_shader_framebuffer_fetch, GL_MESA_* and GL_NV_* too;
+ * the engine then selects shader permutations that do not exist in the web
+ * shader pack (measured: DefaultUnifiedPlasticVS81100001 is not available, and
+ * every part renders black).  Expose the browser set and nothing else. */
+static const char* const k_webgl2_extensions[] = {
+    "EXT_clip_control",
+    "EXT_color_buffer_float",
+    "EXT_color_buffer_half_float",
+    "EXT_conservative_depth",
+    "EXT_depth_clamp",
+    "EXT_float_blend",
+    "EXT_polygon_offset_clamp",
+    "EXT_texture_compression_bptc",
+    "EXT_texture_compression_rgtc",
+    "EXT_texture_filter_anisotropic",
+    "EXT_texture_mirror_clamp_to_edge",
+    "NV_shader_noperspective_interpolation",
+    "OES_draw_buffers_indexed",
+    "OES_sample_variables",
+    "OES_shader_multisample_interpolation",
+    "OES_texture_float_linear",
+    "OVR_multiview2",
+    "WEBGL_clip_cull_distance",
+    "WEBGL_compressed_texture_astc",
+    "WEBGL_compressed_texture_etc",
+    "WEBGL_compressed_texture_etc1",
+    "WEBGL_compressed_texture_s3tc",
+    "WEBGL_compressed_texture_s3tc_srgb",
+    "WEBGL_debug_renderer_info",
+    "WEBGL_debug_shaders",
+    "WEBGL_lose_context",
+    "WEBGL_multi_draw",
+    "WEBGL_polygon_mode",
+    "WEBGL_shader_pixel_local_storage",
+    "WEBGL_stencil_texturing",
+};
+
+/* The WEBGL_* names a page sees have no native GL spelling (or a different
+ * one); the rest are shared with desktop GL. */
+static const struct {
+  const char* web;
+  const char* native;
+} k_webgl2_aliases[] = {
+    {"WEBGL_clip_cull_distance", "GL_EXT_clip_cull_distance"},
+    {"WEBGL_compressed_texture_astc", "GL_KHR_texture_compression_astc_ldr"},
+    {"WEBGL_compressed_texture_etc", "GL_ARB_ES3_compatibility"},
+    {"WEBGL_compressed_texture_etc1", "GL_OES_compressed_ETC1_RGB8_texture"},
+    {"WEBGL_compressed_texture_s3tc", "GL_EXT_texture_compression_s3tc"},
+    {"WEBGL_compressed_texture_s3tc_srgb",
+     "GL_EXT_texture_compression_srgb"},
+    {"WEBGL_multi_draw", "GL_EXT_multi_draw_arrays"},
+    {"WEBGL_polygon_mode", "GL_ANGLE_polygon_mode"},
+    {"WEBGL_shader_pixel_local_storage", "GL_EXT_shader_pixel_local_storage"},
+    {"WEBGL_stencil_texturing", "GL_EXT_stencil_texturing"},
+};
+
+/* Names a page always sees: they are implemented by the browser's WebGL
+ * layer, not by the GPU driver. */
+static int gl_webgl_only_extension(const char* e) {
+  static const char* const names[] = {
+      "WEBGL_debug_renderer_info",
+      "WEBGL_debug_shaders",
+      "WEBGL_lose_context",
+  };
+  for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i)
+    if (!strcmp(e, names[i])) return 1;
+  return 0;
+}
+
+static int gl_native_has_extension(const char* name) {
+  const char* list = gl_host_string_get(0x1F03u /* GL_EXTENSIONS */);
+  if (!list) return 0;
+  size_t len = strlen(name);
+  for (const char* at = list; *at;) {
+    const char* end = strchr(at, ' ');
+    size_t have = end ? (size_t)(end - at) : strlen(at);
+    if (have == len && !memcmp(at, name, len)) return 1;
+    if (!end) break;
+    at = end + 1;
+  }
+  return 0;
+}
+
+/* Filter the driver's desktop extension list down to what a browser would
+ * report.  Returns 1 when a caller's already-cached list is replaced. */
+static int gl_filter_extensions_webgl2(void) {
+  const char* native = gl_host_string_get(0x1F03u /* GL_EXTENSIONS */);
+  if (!native) return 0;
+  char* list = (char*)malloc(1 + strlen(native) + 1);
+  if (!list) return 0;
+  list[0] = 0;
+  unsigned kept = 0;
+  for (unsigned i = 0; i < sizeof k_webgl2_extensions /
+                                  sizeof k_webgl2_extensions[0];
+       ++i) {
+    const char* web = k_webgl2_extensions[i];
+    int ok = gl_webgl_only_extension(web) || gl_native_has_extension(web);
+    if (!ok) {
+      for (unsigned a = 0; a < sizeof k_webgl2_aliases / sizeof k_webgl2_aliases[0];
+           ++a) {
+        if (!strcmp(web, k_webgl2_aliases[a].web)) {
+          ok = gl_native_has_extension(k_webgl2_aliases[a].native);
+          break;
+        }
+      }
+    }
+    if (!ok) continue;
+    if (list[0]) strcat(list, " ");
+    strcat(list, web);
+    ++kept;
+  }
+  unsigned native_count = 1;
+  for (const char* at = native; *at; ++at)
+    if (*at == ' ') ++native_count;
+  /* `native` points at the cached string that set() replaces, so count first. */
+  gl_host_string_set(0x1F03u /* GL_EXTENSIONS */, list);
+  fprintf(stderr, "[gl] extensions webgl2=%u native=%u\n", kept, native_count);
+  free(list);
+  return 1;
+}
+
 static void gl_cache_host_strings(void) {
   if (!p_gl_GetString) return;
+  /* VERSION and SHADING_LANGUAGE_VERSION are not cached: the native driver
+   * reports ES 3.2, and the engine then asks for shader variants
+   * (DefaultUnifiedPlasticVS81000002 / VS40000002) that the glsles3 pack does
+   * not contain.  The pack targets ES 3.0, so report that instead.  The
+   * "OpenGL ES" prefix matters: a WebGL-style string makes the renderer skip
+   * initialization entirely (measured 2026-12-04: draws=0, no terrain). */
   static const u32 names[] = {
       0x1F00u, /* GL_VENDOR */
       0x1F01u, /* GL_RENDERER */
-      0x1F02u, /* GL_VERSION */
-      0x8B8Cu, /* GL_SHADING_LANGUAGE_VERSION */
   };
   for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
     const char* text = (const char*)GL_R(GetString, const char*, u32)(names[i]);
@@ -293,6 +422,7 @@ static void gl_cache_host_strings(void) {
     const char* ext = (const char*)GL_R(GetString, const char*, u32)(0x1F03u);
     gl_host_string_set(0x1F03u, ext);
   }
+  gl_filter_extensions_webgl2();
 }
 
 /* GLsync is an opaque host pointer; the guest only carries a u32 handle. */
@@ -1103,9 +1233,9 @@ static const char* safe_gl_string(u32 name) {
   switch (name) {
     case 7936: return "WebKit";                       // GL_VENDOR
     case 7937: return "WebKit WebGL";                 // GL_RENDERER
-    case 7938: return "OpenGL ES 3.2";                // GL_VERSION
+    case 7938: return "OpenGL ES 3.0";                // GL_VERSION
     case 7939: return "";                            // GL_EXTENSIONS
-    case 35724: return "OpenGL ES GLSL ES 3.20";      // GL_SHADING_LANGUAGE_VERSION
+    case 35724: return "OpenGL ES GLSL ES 3.00";      // GL_SHADING_LANGUAGE_VERSION
     default: return NULL;
   }
 }

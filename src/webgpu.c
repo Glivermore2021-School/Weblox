@@ -708,9 +708,39 @@ bool webgpu_init(void) {
     return false;
   }
   g_device_done = 0;
-#if defined(WGPU_STRLEN)
+  /* The browser requests texture-compression and float32-filterable at
+   * device creation (WasmPlayer.js).  Without them DeviceHasFeature answers
+   * false and the renderer never reaches the shader pack.  Requesting every
+   * adapter feature fails (Dawn status 3), so use the browser's list and only
+   * the ones the adapter reports. */
+  WGPUSupportedFeatures feats;
+  memset(&feats, 0, sizeof feats);
+  wgpuAdapterGetFeatures(g_adapter, &feats);
+  static const WGPUFeatureName kWant[] = {
+      WGPUFeatureName_TextureCompressionBC,
+      WGPUFeatureName_TextureCompressionBCSliced3D,
+      WGPUFeatureName_TextureCompressionETC2,
+      WGPUFeatureName_TextureCompressionASTC,
+      WGPUFeatureName_TextureFormatsTier1,
+      WGPUFeatureName_RG11B10UfloatRenderable,
+      WGPUFeatureName_Float32Filterable,
+      WGPUFeatureName_TimestampQuery,
+      /* Chrome exposes these through core-features-and-limits; the engine
+       * queries them and stops when they read false. */
+      WGPUFeatureName_DepthClipControl,
+      WGPUFeatureName_Depth32FloatStencil8,
+      WGPUFeatureName_BGRA8UnormStorage,
+      WGPUFeatureName_ClipDistances,
+  };
+  WGPUFeatureName chosen[sizeof kWant / sizeof kWant[0]];
+  size_t nchosen = 0;
+  for (size_t i = 0; i < sizeof kWant / sizeof kWant[0]; ++i)
+    if (wgpuAdapterHasFeature(g_adapter, kWant[i])) chosen[nchosen++] = kWant[i];
   WGPUDeviceDescriptor dd;
   memset(&dd, 0, sizeof dd);
+  dd.requiredFeatureCount = nchosen;
+  dd.requiredFeatures = chosen;
+#if defined(WGPU_STRLEN)
   WGPURequestDeviceCallbackInfo di;
   memset(&di, 0, sizeof di);
   di.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -723,8 +753,9 @@ bool webgpu_init(void) {
   di.callback = on_device2;
   wgpuAdapterRequestDevice2(g_adapter, NULL, di);
 #else
-  wgpuAdapterRequestDevice(g_adapter, NULL, on_device, NULL);
+  wgpuAdapterRequestDevice(g_adapter, &dd, on_device, NULL);
 #endif
+  wgpuSupportedFeaturesFreeMembers(feats);
   if (!wait_flag(&g_device_done) ||
       g_device_status != WGPURequestDeviceStatus_Success || !g_device) {
     fprintf(stderr, "[gpu] no device (status=%d)\n", g_device_status);
@@ -743,6 +774,12 @@ bool webgpu_init(void) {
 }
 
 bool webgpu_ready(void) { return g_ready != 0; }
+
+void webgpu_pump(void) {
+#if defined(WEBLOX_HAVE_DAWN)
+  if (g_instance) wgpuInstanceProcessEvents(g_instance);
+#endif
+}
 
 void* webgpu_instance_handle(void) {
 #if defined(WEBLOX_HAVE_DAWN)
@@ -992,7 +1029,12 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   }
   if (!strcmp(n, "DeviceCreateTexture")) {
     if (!dev) { gpu_log_once("DeviceCreateTexture (no device)"); return 0; }
-    return gpu_new_texture(dev, a1, 0);
+    /* emwgpuDeviceCreateTexture(device, desc, WGPUTexture* out) vs
+     * wgpuDeviceCreateTexture(device, desc). */
+    u32 want = (name[0] == 'e') ? a2 : 0;
+    u32 h = gpu_new_texture(dev, a1, want);
+    if (name[0] == 'e' && want) return h ? 1 : 0;
+    return h;
   }
   if (!strcmp(n, "DeviceCreateShaderModule")) {
     if (!dev) { gpu_log_once("DeviceCreateShaderModule (no device)"); return 0; }
@@ -1069,10 +1111,62 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     return wgpuDeviceHasFeature(dev, (WGPUFeatureName)a1) ? 1 : 0;
   }
   if (!strcmp(n, "DeviceGetLimits")) {
-    /* The guest struct is filled field by field by the browser glue; without
-     * that mapping a raw memcpy would corrupt it. */
-    gpu_log_once("DeviceGetLimits (guest limits layout)");
-    return 0;
+    /* WebClient.js fillLimitStruct writes the 32-bit guest layout field by
+     * field: nextInChain at 0 (left alone), u32 limits from 4, and the three
+     * u64 fields at 64/72/96.  A native memcpy would use 64-bit pointers and
+     * shift everything.  The engine stops WebGPU bring-up here when the
+     * limits are not written. */
+    if (!dev || argc < 2) return 1; /* WGPUStatus_Error */
+    unsigned char* g = guest_ptr(a1, 152);
+    if (!g) return 1;
+    WGPULimits lim;
+    memset(&lim, 0, sizeof lim);
+    if (wgpuDeviceGetLimits(dev, &lim) != WGPUStatus_Success) return 1;
+#define GUEST_U32(off, field)                                                    \
+  do {                                                                            \
+    u32 v_ = (u32)lim.field;                                                      \
+    memcpy(g + (off), &v_, sizeof v_);                                            \
+  } while (0)
+#define GUEST_U64(off, field)                                                    \
+  do {                                                                            \
+    u64 v_ = (u64)lim.field;                                                      \
+    memcpy(g + (off), &v_, sizeof v_);                                            \
+  } while (0)
+    GUEST_U32(4, maxTextureDimension1D);
+    GUEST_U32(8, maxTextureDimension2D);
+    GUEST_U32(12, maxTextureDimension3D);
+    GUEST_U32(16, maxTextureArrayLayers);
+    GUEST_U32(20, maxBindGroups);
+    GUEST_U32(24, maxBindGroupsPlusVertexBuffers);
+    GUEST_U32(28, maxBindingsPerBindGroup);
+    GUEST_U32(32, maxDynamicUniformBuffersPerPipelineLayout);
+    GUEST_U32(36, maxDynamicStorageBuffersPerPipelineLayout);
+    GUEST_U32(40, maxSampledTexturesPerShaderStage);
+    GUEST_U32(44, maxSamplersPerShaderStage);
+    GUEST_U32(48, maxStorageBuffersPerShaderStage);
+    GUEST_U32(52, maxStorageTexturesPerShaderStage);
+    GUEST_U32(56, maxUniformBuffersPerShaderStage);
+    GUEST_U64(64, maxUniformBufferBindingSize);
+    GUEST_U64(72, maxStorageBufferBindingSize);
+    GUEST_U32(80, minUniformBufferOffsetAlignment);
+    GUEST_U32(84, minStorageBufferOffsetAlignment);
+    GUEST_U32(88, maxVertexBuffers);
+    GUEST_U64(96, maxBufferSize);
+    GUEST_U32(104, maxVertexAttributes);
+    GUEST_U32(108, maxVertexBufferArrayStride);
+    GUEST_U32(112, maxInterStageShaderVariables);
+    GUEST_U32(116, maxColorAttachments);
+    GUEST_U32(120, maxColorAttachmentBytesPerSample);
+    GUEST_U32(124, maxComputeWorkgroupStorageSize);
+    GUEST_U32(128, maxComputeInvocationsPerWorkgroup);
+    GUEST_U32(132, maxComputeWorkgroupSizeX);
+    GUEST_U32(136, maxComputeWorkgroupSizeY);
+    GUEST_U32(140, maxComputeWorkgroupSizeZ);
+    GUEST_U32(144, maxComputeWorkgroupsPerDimension);
+    GUEST_U32(148, maxImmediateSize);
+#undef GUEST_U32
+#undef GUEST_U64
+    return 0; /* WGPUStatus_Success */
   }
   if (!strcmp(n, "BufferGetSize")) {
     WGPUBuffer b = (WGPUBuffer)gpu_get(a0);

@@ -73,6 +73,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `cmake/FetchAsset.cmake` | hash-verified download and unpack |
 | `tools/gen_stubs.py` | generates no-op imports from `WC.h` |
 | `tools/cdp_join.py` | Chrome DevTools harness: answers the playtest gate, injects the cookie, records the page's wasm imports/exports and every page and worker request, websocket and WebTransport |
+| `tools/dm_smoke.py` | local joined-client check: join, schema, DataModel and a non-black frame (needs a session cookie; not a CI leg) |
 | `tools/make_overlay.py` | old-bundle atomic redirect + trap tracing; the new bundle needs no redirect |
 | `tools/patches/` | pinned wasm2c patches for `1ef` generation |
 | `tools/wasm2c/` | FetchContent project that builds the pinned, patched generator |
@@ -118,6 +119,130 @@ Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 findings recorded before 2026-12-03 name `version-1ef59424f70d4932` where they
 used it.
 
+### WebGPU is selected; the pinned archive's runtime traps before the shader pack (2026-12-04)
+
+The engine's WebGPU branch is reachable now that four host gaps are fixed.
+Measured on `build-749`, place 1818, with
+`FFlagWasmPreferWebGPU=True` in `WC_SETTINGS`:
+
+- **The browser-device probe answered 0.** `src/asm_const.c` returned 0 for page
+  closure `9186433` (`d.preinitializedWebGPUDevice ? 1 : 0` in `WebClient.js`),
+  so the engine logged `Mode 4 failed: WebGPU browser device was not
+  initialized` and never called `emscripten_webgpu_get_device`. It now returns
+  `webgpu_ready()`, and the import is called (`-> 1`).
+- **`wgpuDeviceGetLimits` wrote no guest struct.** The guest layout comes from
+  `WebClient.js`'s `fillLimitStruct`: `nextInChain` at 0, u32 limits from 4,
+  u64 at 64/72/96, `maxImmediateSize` at 148. `src/webgpu.c` fills it from Dawn
+  field by field and returns `WGPUStatus_Success` (0). Before this the engine
+  stopped immediately after the probe.
+- **Device features were never requested.** The device is now created with the
+  browser's set (BC, BC-sliced-3D, ETC2, ASTC, tier-1 formats, RG11B10F
+  renderable, float32-filterable, timestamp query, depth-clip-control,
+  depth32float-stencil8, bgra8unorm-storage, clip-distances), filtered by
+  `wgpuAdapterHasFeature`. Without the depth features the engine's feature
+  queries read false and it stops.
+- **`emwgpuDeviceCreateTexture` ignored its out-handle**, and Dawn callbacks
+  were only pumped during init. The texture path now writes the out pointer,
+  and `main.c` calls `webgpu_pump()` (`wgpuInstanceProcessEvents`) every turn.
+
+After these, the engine logs `RenderView created[1]`, the `[channel] Caps`
+block, and creates its 1×1 dummy texture; then it stops with
+`[def] main_loop_iteration trapped: Unaligned atomic memory access` in
+`i64_atomic_rmw_add_shared_unchecked`. The pinned O0 archive (`914990cc…`,
+built 2026-12-02 by run 46934440397) carries its own `wasm_rt_trap`;
+`deps/wabt/wasm-rt-impl.c` ignores `WASM_RT_TRAP_UNALIGNED` (patched 2026-12-03
+after a 1,500-turn run), but prebuilt static mode deliberately does not link
+`wc_runtime`, so the archive's unpatched copy longjmps. Source mode links the
+patched runtime. The remaining step is to rebuild the O0 Linux archive with
+`build-engine` and update `ENGINE_LINUX_STATIC_O0_SHA256`.
+
+In GL mode the same run loads 1,827 shaders, reaches `SceneManager`, and makes
+245 draws, but every captured pixel is zero; the four
+`DefaultUnifiedPlasticVS*` variants are still absent. The WebGPU trap is the
+nearer blocker because the real 0.749 settings prefer WebGPU.
+
+Details in [`docs/RENDERING.md`](docs/RENDERING.md#webgpu-reaches-renderview-then-the-pinned-archive-traps-2026-12-04).
+
+### The browser's extension list, the task-box trap, and a local DM smoke (2026-12-04)
+
+Four results from `build-749`, place 1818, same machine:
+
+- **`glGetString(GL_EXTENSIONS)` now answers like a browser.** A page sees
+  `getSupportedExtensions()`, not the driver's desktop list: measured 30 names
+  in Chrome's WebGL2 here vs **164** native Mesa names (including
+  `GL_EXT_shader_framebuffer_fetch`, `GL_MESA_*`, `GL_NV_*`). `src/gl.c` keeps
+  only the measured 30 through `WEBGL_*` → native aliases; measured
+  `[gl] extensions webgl2=8 native=164`, and the engine's own dump changed from
+  desktop names to `WEBGL_clip_cull_distance … WEBGL_multi_draw`. The four
+  `DefaultUnifiedPlasticVS*` “not available” errors and the black frame did not
+  change, so this was not the shader trigger; the parity fix stays.
+- **Correction: the trap is not always a null index.** The most frequent trap
+  is `f553 → f4597 → f4569` with a **font-load task box**
+  (`rbxasset://fonts/BuildersSans-Regular.otf` at box+0x38) whose first capture
+  is a string, while the invoker reads `(capture & ~7) + 8` as a funcref index.
+  The earlier “index 0 in `f993`” reading came from a stop where frame 2 was
+  `f4569`, so it was a different local. Both traps are engine-internal task
+  boxes; no implemented import writes them.
+- **The replicated world arrives; the frame is still black in the renderer.**
+  Corrected 2026-12-04: the transport fixes below now deliver
+  `Server RobloxGitHash` (26–31 s), Workspace objects and
+  `Terrain TextureAtlas 4096x2048`. The earlier reading that no replicated
+  content arrived (5 outbound datagrams, 837 inbound) was the state before
+  those fixes. GL makes 245 draws and every captured pixel is zero; WebGPU
+  reaches `RenderView` and stops on the pinned archive's unaligned atomic (see
+  the entry at the top of Findings).
+- **Local gates.** `tools/dm_smoke.py` joins and asserts join, schema, DM and a
+  non-black frame; measured `DM_SMOKE_FAIL: nonblack` (join, schema peer=1024,
+  DM and draws=25 pass; `nonblack=0 of 954834`). Source mode in `build-o0`
+  (`source`/`O0`): `libwebloxhost.a` builds with `WEBLOX_SOURCE_MODE=1`, and one
+  generated TU compiled through the project's own rule in 19 s; the full
+  96-TU source link was not run.
+
+Details in
+[`docs/JOIN.md`](docs/JOIN.md#corrected-2026-12-04-two-traps-and-the-frame-is-black-for-another-reason).
+
+### The join reaches the DataModel; transport callbacks belong to the WasmRna worker
+
+Added 2026-12-04 (`build-749`, place 1818, `WC_WT_STREAM_LOG=1`). Three fixes
+moved a joined WebTransport session from “CONNECT 200 and silence” to a live
+DataModel:
+
+- **`emscripten_async_call` is per-thread.** The engine's connect kickoff
+  (`fn=138142`) is scheduled by the WasmRna worker (`[def] async_call … main=0
+  ptr=61749088`), but the host filed every async call in main's ring, so
+  `rbx_wasm_rna_connect_js` ran on main. A browser runs `setTimeout` in the
+  calling worker; `src/deferred.c` now has a thread-local worker queue that the
+  worker's wait loop and harness loop drain.
+- **Callbacks belong to the connection's owner thread.** `connect_js` records
+  the caller's TCB; `wt_signal_owner()` queues `on_connect_success`,
+  `on_stream_accepted`, ring slots, FIN and datagram fate to that owner and
+  rings its mailbox. The owner's service loop calls the embind binding with its
+  own instance. Main-only delivery had updated the wrong WasmRna object and the
+  engine stayed silent.
+- **The receive-ring protocol was wrong in two places.** `receiveKind` is 0 for
+  stream data and 1 for datagrams (`const qe=0,ln=1` in `WebClient.js`), not
+  1/2; and `rbx_wasm_rna_receive_ring_consumed_js`'s third argument is the
+  **stream id**, not a count. Writing it to the tail produced `head=5 tail=15`
+  and `Invalid WASM receive ring slot` (32 in one run); the engine advances the
+  tail itself. `on_receive_ring_slot` also needed the `vpiiiii` (argc=5) embind
+  invoker; without it every slot logged `unsupported signature`.
+
+Measured after the fixes: 12 `open_stream_js` calls (sid 2…46; the host logs
+only the first five 7-byte writes), one 45 B datagram hello, `CONNECT accepted:
+status=200`, 11 `signal stream_accepted` (sid 23…59, step 4), `Time taken to
+initialize schema = 114.5 ms`, `Assigned peer id = 75`, and 7–173 GL draws per
+35–45 s run. The world is **not yet visible**: right after peer assignment
+`main_loop_iteration` traps on `call_indirect` with table index 0 (a null
+funcref, expected type `t4`); a frame-500 readback afterwards is `err=0` and
+100 % black. **Corrected 2026-12-04:** the trap analysis above is incomplete. The transport
+now delivers the world (`Server RobloxGitHash`, Workspace, terrain), so the
+missing-content reading no longer applies: the frame is still black in the
+renderer (GL: 245 draws, all pixels zero; WebGPU: `RenderView` then the pinned
+archive's `wasm_rt_trap`). The trap is an engine task box with a foreign
+invoker.
+Details in
+[`docs/JOIN.md`](docs/JOIN.md#datamodel-arrives-the-transport-belongs-to-the-wasmrna-worker-2026-12-04).
+
 ### A matched 0.749 host boots and renders; the engine never joins
 
 Added 2026-12-02. `build-749`
@@ -130,7 +255,12 @@ runs, `join: initialized dm` appears, the GL renderer comes up
 2026-12-04:** the engine now does make the join request and does call
 `rbx_wasm_rna_connect_js` (worker dispatch and launch params were fixed; see the
 join bullet in Findings). At the time of this 2026-12-02 measurement neither
-happened. The window is still black, now because no DataModel arrives. Four
+happened. **Corrected
+2026-12-04:** the DataModel does now arrive (schema
+initializes, a peer id is assigned; see the entry above), and the replicated
+world now arrives too (`Server RobloxGitHash`, Workspace, terrain). The window
+is still black in the renderer: GL draws 245 times with every pixel zero, and
+WebGPU stops after `RenderView` on the pinned archive's unaligned atomic. Four
 `DefaultUnifiedPlasticVS…` material shaders are missing
 from `shaders_glsles3_web.pack` (`draws=3`). `WC_PREJOIN=off` logs the same
 `join: initialized dm` with zero `[http]` requests, so the injected join keys
@@ -1867,24 +1997,16 @@ oracle's failure mode without changing the join.
   `GL_PIXEL_UNPACK_BUFFER` bound, `glTexImage2D`/`glTexSubImage2D` take an
   offset into the buffer, not a client pointer. `tex_upload_data()` translates
   the guest pointer to that offset; eight texture entry points use it.
-- **The frame is still black because no DataModel arrives (measured
-  2026-12-04).** Join and transport are up, but the game session sends no
-  application streams: after `CONNECT` 200 the host reads only 42–68 B QUIC
-  ACK/keepalive datagrams, no `rbx_wasm_rna_on_stream_accepted`, no
-  `streamAccepted`, and the render side logs `No DM yet` (`draws=0` in that
-  run, 116 in an earlier one). In-context `glReadPixels` at 1366×699 is 100 %
-  `(0,0,0)`; the same path returns 100 % red under `WC_CLEAR_RED=1`, so the
-  readback itself is trustworthy. The next layer is the engine's WasmRna
-  stream plumbing, not GL. Diagnostic captures:
-  `WC_SCREENSHOT=<path.ppm> WC_SCREENSHOT_FRAME=<n>`.
-  Follow-up measurement: the connect is requested by worker TCB `31286568` and
-  executed on main; main's `on_connect_success` returns ok, but the worker is
-  still inside `memory.atomic.wait32` (re-waiting with a ~10 s timeout) and
-  never calls `open_stream_js`/`write_stream_js`/`send_datagram_js`. A mailbox
-  signal that woke every blocking wait of that worker only caused a re-wait
-  and `draws=0`, so it was reverted; the correct delivery is to wake the
-  mailbox word and run `check_mailbox`, as Emscripten's `postMessage` does.
-  See [docs/JOIN.md](docs/JOIN.md#webtransport-connects-but-no-datamodel-measured-2026-12-04).
+- **The frame is black after the DataModel arrives (measured 2026-12-04).**
+  Join, WebTransport and replication now work: 12 engine streams, one 45 B
+  hello datagram, 11 server streams, `Time taken to initialize schema` and an
+  assigned peer id (see the entry at the top of Findings). The frame is still
+  100 % `(0,0,0)` because `main_loop_iteration` traps on a null `call_indirect`
+  (table index 0) right after peer assignment; the readback itself is sound
+  (`err=0`, and 100 % red under `WC_CLEAR_RED=1`). Diagnostic captures:
+  `WC_SCREENSHOT=<path.ppm> WC_SCREENSHOT_FRAME=<n>`. The corrected transport
+  details are in
+  [docs/JOIN.md](docs/JOIN.md#datamodel-arrives-the-transport-belongs-to-the-wasmrna-worker-2026-12-04).
 
 ## Known constraints
 

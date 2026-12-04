@@ -246,6 +246,7 @@ int main(void) {
     while (run_turns > 0 ? turns < run_turns : wall_ms() < deadline) {
       const long long p_start = now_ns();
       weblox_window_pump();
+      webgpu_pump();
       const long long p_pump = now_ns();
       // The engine's rAF turn and any deferred callbacks run here.
       weblox_deferred_pump(&inst);

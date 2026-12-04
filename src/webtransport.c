@@ -26,6 +26,7 @@
 
 #include "host.h"
 #include "guest.h"
+#include "deferred.h"
 #include "embind.h"
 #include "fibers.h"
 #include "webtransport.h"
@@ -121,6 +122,25 @@ typedef struct wt_raw {
 } wt_raw;
 #endif
 
+/* Receive-ring slots carry a kind: WebClient.js uses 0 for stream data and 1
+ * for datagrams (`const qe=0,ln=1`).  This host used 1/2, so every replication
+ * chunk arrived at the engine marked as a datagram. */
+#define WT_RING_STREAM 0
+#define WT_RING_DATAGRAM 1
+#define WT_CHUNK_LIMIT (8u << 20)
+
+/* A stream chunk that did not fit the guest ring.  WebClient.js keeps the
+ * pending chunk on the stream and retries on receiveRingConsumed; dropping it
+ * corrupts the replication byte stream. */
+typedef struct wt_chunk {
+  struct wt_chunk* next;
+  u32 kind;
+  u32 sid;
+  u32 len;
+  u32 off;
+  unsigned char data[];
+} wt_chunk;
+
 typedef struct {
   int used;
   u32 id;
@@ -132,8 +152,11 @@ typedef struct {
   u32 npins;
   u32 ring_data, ring_head, ring_tail, ring_slot, ring_nslots;
   u32 dropped;
+  /* TCB of the thread whose realm called `connect_js`.  WebClient.js runs the
+   * transport callbacks in that realm, which is the WasmRna worker, not
+   * main; signals are queued there and its wait loop dispatches them. */
+  u32 owner;
   int64_t streams[WT_STREAM_MAX]; /* bidi stream ids, 0 means free */
-  int paused[WT_STREAM_MAX];
   /* Engine-opened WebTransport streams: guest stream id -> QUIC uni
    * stream id.  Chrome opens one uni stream per engine stream, and every
    * one starts with the draft-02 header `40 54 00` (type 0x54, session 0;
@@ -145,10 +168,31 @@ typedef struct {
    * the bytes the engine sees, and the QUIC stream id becomes its stream
    * id.  state 0 buffers the header, 2 is a WebTransport stream, 3 is an
    * HTTP/3 stream that nghttp3 owns. */
+  u32 report_handshake; /* connect flag 13: WebClient.js reports ready */
   int64_t in_sids[WT_STREAM_MAX];
+  /* Engine-facing id for a server stream.  WebClient.js numbers incoming
+   * WebTransport streams 3, 7, 11, … in arrival order and never exposes the
+   * real QUIC id; the engine derives its channel from that number, so a host
+   * that passes the QUIC id (15, 19, … here, because 3/7/11 are the server's
+   * h3 control/QPACK streams) misroutes every stream.  `in_next_guest` is the
+   * next synthetic id, exactly WebClient.js's `nextIncomingStreamId`. */
+  u32 in_guest[WT_STREAM_MAX];
+  u32 in_next_guest;
+  unsigned char in_paused[WT_STREAM_MAX];
+  /* WebClient.js keeps `awaitingReceiveConsumption`: after one ring slot is
+   * written for a stream it reads nothing more from that stream until the
+   * engine consumes the slot (receive_ring_consumed).  Delivering a second
+   * slot early logs "stream data arrived without an active read callback". */
+  unsigned char in_outstanding[WT_STREAM_MAX];
   unsigned char in_state[WT_STREAM_MAX];
+  unsigned char in_accepted[WT_STREAM_MAX];
+  unsigned char in_fin[WT_STREAM_MAX];
   int in_len[WT_STREAM_MAX];
   unsigned char in_buf[WT_STREAM_MAX][16];
+  wt_chunk* chunk_head;
+  wt_chunk* chunk_tail;
+  u64 chunk_bytes;
+  int chunk_flushing;
 
   wt_socket sock;
   int sock_connected;
@@ -189,6 +233,37 @@ static wt_signal_fn g_signal;
 static w2c_WebClient* g_wt_signal_inst;
 static int g_initialized;
 static int g_sockets_ready;
+/* All ngtcp2/nghttp3 access is serialised: the engine's transport imports now
+ * run on the WasmRna worker while `wt_pump` runs on main.  SDL mutexes are
+ * recursive, so a callback that re-enters an import on the same thread is
+ * safe. */
+static SDL_Mutex* g_wt_lock;
+
+/* Callbacks for a connection owned by another thread.  The pump queues them
+ * and rings that thread's mailbox; the owner's service loop calls the embind
+ * function on its own instance. */
+#define WT_SIG_MAX 64
+typedef struct {
+  u32 owner;
+  const char* name;
+  u32 args[5];
+  u32 argc;
+  /* Ring data queued for the owner thread: the engine's receive ring and its
+   * counters belong to the realm that called connect_js, and writing them from
+   * main races with the engine's own tail updates. */
+  int is_data;
+  u32 ring_kind;
+  u32 sid;
+  unsigned char* data;
+  u32 len;
+} wt_sig;
+static wt_sig g_sigs[WT_SIG_MAX];
+static int g_sig_count;
+static SDL_Mutex* g_sig_lock;
+
+static void wt_deliver_local(wt_conn* c, u32 kind, u32 sid,
+                             const unsigned char* buf, u32 len);
+static void chunk_flush(wt_conn* c);
 
 static wt_conn* conn_get(u32 id) {
   for (int i = 0; i < WT_CONN_MAX; ++i)
@@ -243,6 +318,14 @@ static void wt_signal_embind(w2c_WebClient* inst, const char* name,
   }
 }
 
+void weblox_wt_lock(void) {
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+}
+
+void weblox_wt_unlock(void) {
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+}
+
 static void wt_signal(const char* name, const u32* args, u32 argc) {
   if (g_signal) {
     g_signal(name, args, argc);
@@ -252,6 +335,37 @@ static void wt_signal(const char* name, const u32* args, u32 argc) {
   // created the transport; call the embind binding synchronously there.
   w2c_WebClient* inst = weblox_fiber_instance();
   wt_signal_embind(inst ? inst : g_wt_signal_inst, name, args, argc);
+}
+
+/* Signal a connection callback on its owner thread.  Called from the main
+ * pump, this queues the event and rings the owner's mailbox; the owner's
+ * service loop then calls embind with its own instance.  A signal raised on
+ * the owner itself runs inline. */
+static void wt_signal_owner(wt_conn* c, const char* name, const u32* args,
+                            u32 argc) {
+  w2c_WebClient* inst = weblox_fiber_instance();
+  u32 self = inst ? w2c_WebClient_pthread_self(inst) : 0;
+  if (!c || !c->owner || self == c->owner) {
+    wt_signal(name, args, argc);
+    return;
+  }
+  if (!g_sig_lock) g_sig_lock = SDL_CreateMutex();
+  if (g_sig_lock) {
+    SDL_LockMutex(g_sig_lock);
+    if (g_sig_count < WT_SIG_MAX) {
+      wt_sig* s = &g_sigs[g_sig_count++];
+      s->owner = c->owner;
+      s->name = name;  // all callers pass string literals
+      s->argc = argc;
+      s->is_data = 0;
+      s->data = NULL;
+      for (u32 i = 0; i < argc && i < 5; ++i) s->args[i] = args[i];
+    } else {
+      fprintf(stderr, "[wt] signal queue full: %s\n", name);
+    }
+    SDL_UnlockMutex(g_sig_lock);
+  }
+  weblox_mailbox_signal(c->owner);
 }
 
 static int64_t wt_now_ns(void) {
@@ -365,45 +479,293 @@ static void wt_pcap_open(void) {
   fprintf(stderr, "[wt] pcap %s\n", path);
 }
 
+static void wt_signal_connect_error(wt_conn* c, int code);
+
+/* `WC_WT_QLOG=<path>` writes ngtcp2's qlog (JSON-SEQ).  It records every
+ * frame sent and received, including MAX_STREAMS and STREAM, which is the
+ * only way to tell "the server sends no DataModel streams" from "it sends
+ * them and the host drops them". */
+static FILE* g_qlog_fp;
+static void wt_qlog_write(void* user_data, uint32_t flags, const void* data,
+                          size_t datalen) {
+  (void)user_data;
+  if (!g_qlog_fp) return;
+  if (datalen) fwrite(data, 1, datalen, g_qlog_fp);
+  if (flags & NGTCP2_QLOG_WRITE_FLAG_FIN) fclose(g_qlog_fp), g_qlog_fp = NULL;
+  else fflush(g_qlog_fp);
+}
+static void wt_qlog_open(void) {
+  if (g_qlog_fp) return;
+  const char* path = getenv("WC_WT_QLOG");
+  if (!path || !*path) return;
+  g_qlog_fp = fopen(path, "wb");
+  if (g_qlog_fp) fprintf(stderr, "[wt] qlog %s\n", path);
+}
+
 static void wt_signal_connect_error(wt_conn* c, int code) {
   u32 args[2] = {c->id, (u32)code};
-  wt_signal("rbx_wasm_rna_on_connect_error", args, 2);
+  wt_signal_owner(c, "rbx_wasm_rna_on_connect_error", args, 2);
+}
+
+/* WebClient.js reports the transport handshake before it queues
+ * connectSuccess: `reportHandshake(!0,!1)` -> `rbx_wasm_rna_on_handshake(
+ * id, isCompleted=1, hasError=0, "", "", -1, -1)`.  The binding is
+ * `argc=7 sig=vpiiippdd`; skipping it leaves the engine's WasmRna object
+ * unarmed, so it never sends its hello stream/datagram and qdmux never opens
+ * the 12 DataModel streams (measured against Deno 2026-12-04). */
+static void wt_signal_handshake(wt_conn* c) {
+  w2c_WebClient* inst = weblox_fiber_instance();
+  fprintf(stderr, "[wt] signal handshake id=%u\n", c->id);
+  weblox_embind_call(inst ? inst : g_wt_signal_inst,
+                     "rbx_wasm_rna_on_handshake", weblox_arg_i32((int32_t)c->id),
+                     weblox_arg_i32(1), weblox_arg_i32(0),
+                     weblox_arg_string(""), weblox_arg_string(""),
+                     weblox_arg_f64(-1.0), weblox_arg_f64(-1.0),
+                     WEBLOX_ARG_END);
 }
 
 static void wt_signal_connect_success(wt_conn* c) {
-  // WebClient.js calls `rbx_wasm_rna_on_connect_success(id, maxDatagramSize)`.
-  // The second argument was missing, so the engine saw an undefined MTU.
-  u32 args[2] = {c->id, 1200};
-  fprintf(stderr, "[wt] signal connect_success id=%u mtu=%u\n", c->id, 1200u);
-  wt_signal("rbx_wasm_rna_on_connect_success", args, 2);
+  /* WebClient.js calls `rbx_wasm_rna_on_connect_success(id, maxDatagramSize)`
+   * with the transport's own `datagrams.maxDatagramSize`.  The Deno client,
+   * which joins, reports 1149 (1150 max payload minus the 1-byte session id),
+   * not the 1200 frame limit: the engine sizes its hello datagram from this
+   * value, and 1200 does not fit a QUIC datagram frame. */
+  u32 args[2] = {c->id, 1149};
+  w2c_WebClient* inst = weblox_fiber_instance();
+  u32 self = inst ? w2c_WebClient_pthread_self(inst) : 0;
+  if (!c->owner || self == c->owner) {
+    if (c->report_handshake) wt_signal_handshake(c);
+    fprintf(stderr, "[wt] signal connect_success id=%u mtu=%u\n", c->id, 1149u);
+    wt_signal("rbx_wasm_rna_on_connect_success", args, 2);
+    return;
+  }
+  /* Handshake goes first, in the owner realm, then connectSuccess. */
+  fprintf(stderr, "[wt] queue connect_success id=%u owner=%u\n", c->id, c->owner);
+  wt_signal_owner(c, "rbx_wasm_rna_on_connect_success", args, 2);
+}
+
+void weblox_wt_dispatch_pending(void) {
+  w2c_WebClient* inst = weblox_fiber_instance();
+  if (!inst || !g_sig_lock) return;
+  u32 self = w2c_WebClient_pthread_self(inst);
+  wt_sig local[8];
+  int n = 0;
+  SDL_LockMutex(g_sig_lock);
+  int w = 0;
+  for (int i = 0; i < g_sig_count; ++i) {
+    if (g_sigs[i].owner == self && n < 8) {
+      local[n++] = g_sigs[i];
+    } else {
+      g_sigs[w++] = g_sigs[i];
+    }
+  }
+  g_sig_count = w;
+  SDL_UnlockMutex(g_sig_lock);
+  for (int i = 0; i < n; ++i) {
+    wt_conn* c = conn_get(local[i].args[0]);
+    if (local[i].is_data) {
+      if (c) wt_deliver_local(c, local[i].ring_kind, local[i].sid,
+                              local[i].data, local[i].len);
+      if (c) chunk_flush(c);
+      free(local[i].data);
+      continue;
+    }
+    if (strcmp(local[i].name, "rbx_wasm_rna_on_connect_success") == 0) {
+      if (c && c->report_handshake) wt_signal_handshake(c);
+    }
+    wt_signal_embind(inst, local[i].name, local[i].args, local[i].argc);
+  }
 }
 
 /* ------------------------------------------------------------------------- */
 /* Guest receive ring                                                        */
 /* ------------------------------------------------------------------------- */
 
-static void ring_put(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf, u32 len) {
-  if (!c->ring_slot || !c->ring_nslots) return;
+/* Returns the number of bytes written into one ring slot, or 0 when the ring
+ * has no free slot.  A slot holds at most `ring_slot` bytes. */
+static u32 ring_try_put(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
+                        u32 len) {
+  if (!len || !c->ring_slot || !c->ring_nslots) return 0;
   unsigned char* hp = guest_ptr(c->ring_head, 4);
   unsigned char* tp = guest_ptr(c->ring_tail, 4);
-  if (!hp || !tp) return;
+  if (!hp || !tp) return 0;
   u32 head_bytes, tail_bytes;
   memcpy(&head_bytes, hp, 4);
   memcpy(&tail_bytes, tp, 4);
   u64 head = head_bytes, tail = tail_bytes;
   /* ring_nslots must be a power of two for the index mask below. */
-  if (head - tail >= c->ring_nslots) {
-    ++c->dropped;
-    return;
-  }
+  if (head - tail >= c->ring_nslots) return 0;
   u32 n = len > c->ring_slot ? c->ring_slot : len;
   u32 idx = (u32)(head & (c->ring_nslots - 1));
   unsigned char* dst = guest_ptr(c->ring_data + (u64)idx * c->ring_slot, n);
-  if (!dst) return;
+  if (!dst) return 0;
   memcpy(dst, buf, n);
   guest_put_u32(c->ring_head, head_bytes + 1);
   u32 args[5] = {c->id, kind, sid, idx, n};
-  wt_signal("rbx_wasm_rna_on_receive_ring_slot", args, 5);
+  wt_signal_owner(c, "rbx_wasm_rna_on_receive_ring_slot", args, 5);
+  return n;
+}
+
+static void chunk_push(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
+                       u32 len) {
+  if (c->chunk_bytes + len > WT_CHUNK_LIMIT) {
+    ++c->dropped;
+    fprintf(stderr, "[wt] receive buffer full (%llu B), dropped %u B\n",
+            (unsigned long long)c->chunk_bytes, len);
+    return;
+  }
+  wt_chunk* ch = (wt_chunk*)malloc(sizeof *ch + len);
+  if (!ch) return;
+  ch->next = NULL;
+  ch->kind = kind;
+  ch->sid = sid;
+  ch->len = len;
+  ch->off = 0;
+  memcpy(ch->data, buf, len);
+  if (c->chunk_tail) c->chunk_tail->next = ch;
+  else c->chunk_head = ch;
+  c->chunk_tail = ch;
+  c->chunk_bytes += len;
+}
+
+static int wt_in_slot(wt_conn* c, u32 guest);
+
+/* Put at most one ring slot for a stream, and only when the engine has an
+ * active read callback: not paused, and no earlier slot still unconsumed.
+ * Returns bytes written (0 means the caller should buffer the rest). */
+static u32 stream_try_put(wt_conn* c, u32 sid, const unsigned char* buf,
+                          u32 len) {
+  int slot = wt_in_slot(c, sid);
+  if (slot >= 0 && (c->in_paused[slot] || c->in_outstanding[slot])) return 0;
+  if (!len || !c->ring_slot) return 0;
+  u32 n = len > c->ring_slot ? c->ring_slot : len;
+  u32 w = ring_try_put(c, WT_RING_STREAM, sid, buf, n);
+  if (!w) return 0;
+  if (slot >= 0) c->in_outstanding[slot] = 1;
+  return w;
+}
+
+static void chunk_flush(wt_conn* c) {
+  if (c->chunk_flushing) return;
+  c->chunk_flushing = 1;
+  /* A paused stream keeps its bytes queued, but must not block another
+   * stream behind it in the same host FIFO.  Scan for the first flushable
+   * chunk instead of only looking at the head. */
+  int progress = 1;
+  while (progress) {
+    progress = 0;
+    wt_chunk** link = &c->chunk_head;
+    while (*link) {
+      wt_chunk* ch = *link;
+      u32 w = ch->kind == WT_RING_STREAM
+                  ? stream_try_put(c, ch->sid, ch->data + ch->off,
+                                   ch->len - ch->off)
+                  : ring_try_put(c, ch->kind, ch->sid, ch->data + ch->off,
+                                 ch->len - ch->off);
+      if (!w) {
+        link = &ch->next;
+        continue;
+      }
+      ch->off += w;
+      progress = 1;
+      if (ch->off >= ch->len) {
+        *link = ch->next;
+        c->chunk_bytes -= ch->len;
+        free(ch);
+      } else {
+        link = &ch->next;
+      }
+    }
+  }
+  c->chunk_tail = c->chunk_head;
+  while (c->chunk_tail && c->chunk_tail->next) c->chunk_tail = c->chunk_tail->next;
+  c->chunk_flushing = 0;
+}
+
+/* Deliver as many slot-sized pieces as fit; buffer the remainder for a stream
+ * (datagrams are dropped by design, as WebClient.js does).  Runs on the
+ * connection's owner thread only. */
+static void wt_deliver_local(wt_conn* c, u32 kind, u32 sid,
+                             const unsigned char* buf, u32 len) {
+  /* A stream the engine has not resumed keeps its bytes in host memory, like
+   * WebClient.js's `pendingChunk`; the resume callback flushes them. */
+  if (kind == WT_RING_STREAM) {
+    u32 off = 0;
+    while (off < len) {
+      u32 w = stream_try_put(c, sid, buf + off, len - off);
+      if (!w) {
+        chunk_push(c, kind, sid, buf + off, len - off);
+        return;
+      }
+      off += w;
+    }
+    return;
+  }
+  /* WebClient.js drops a datagram that exceeds one ring slot or finds the
+   * ring full; it never splits one across slots.  Only stream bytes are
+   * chunked and retried. */
+  if (kind == WT_RING_DATAGRAM) {
+    if (len > c->ring_slot || !ring_try_put(c, kind, sid, buf, len))
+      ++c->dropped;
+    return;
+  }
+  u32 off = 0;
+  while (off < len) {
+    u32 w = ring_try_put(c, kind, sid, buf + off, len - off);
+    if (!w) {
+      chunk_push(c, kind, sid, buf + off, len - off);
+      return;
+    }
+    off += w;
+  }
+}
+
+/* Queue received bytes for the owner realm.  The QUIC pump runs on main, but
+ * the receive ring and its counters are read/written by the engine on the
+ * thread that created the transport; handing the bytes over keeps every ring
+ * access on that one thread, exactly like WebClient.js's worker realm. */
+static void wt_deliver(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
+                       u32 len) {
+  if (!c || !len) return;
+  w2c_WebClient* inst = weblox_fiber_instance();
+  u32 self = inst ? w2c_WebClient_pthread_self(inst) : 0;
+  if (!c->owner || self == c->owner) {
+    wt_deliver_local(c, kind, sid, buf, len);
+    chunk_flush(c);
+    return;
+  }
+  if (!g_sig_lock) g_sig_lock = SDL_CreateMutex();
+  if (!g_sig_lock) {
+    ++c->dropped;
+    return;
+  }
+  unsigned char* copy = (unsigned char*)malloc(len);
+  if (!copy) {
+    ++c->dropped;
+    return;
+  }
+  memcpy(copy, buf, len);
+  SDL_LockMutex(g_sig_lock);
+  if (g_sig_count < WT_SIG_MAX) {
+    wt_sig* s = &g_sigs[g_sig_count++];
+    s->owner = c->owner;
+    s->name = "rbx_wasm_rna_on_receive_ring_slot";
+    s->argc = 0;
+    s->args[0] = c->id;
+    s->is_data = 1;
+    s->ring_kind = kind;
+    s->sid = sid;
+    s->data = copy;
+    s->len = len;
+    copy = NULL;
+  }
+  SDL_UnlockMutex(g_sig_lock);
+  if (copy) {
+    free(copy);
+    ++c->dropped;
+    return;
+  }
+  weblox_mailbox_signal(c->owner);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -566,9 +928,71 @@ static void wt_h3_feed(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
  * a WebTransport stream starts with the stream type 0x54 and the session
  * id, and the engine must see only the bytes after that header.  Returns 1
  * when this function owns (and delivered) the data. */
+/* Tell the engine about a WebTransport stream before any bytes reach its
+ * receive ring.  WebClient.js's `un()` does exactly this: the stream is
+ * accepted (`on_stream_accepted`) and only then read (`receiveRingSlot`). */
+static u32 wt_in_guest(wt_conn* c, int slot) {
+  if (!c->in_guest[slot]) {
+    /* WebClient.js starts at 3 and adds 4 per accepted stream.  A connection
+     * claimed without wt_conn_reset (`wt_conn_start` fills a free slot
+     * directly) starts at 0, so enforce the base here rather than relying on
+     * the initialiser. */
+    if (c->in_next_guest < 3) c->in_next_guest = 3;
+    c->in_guest[slot] = c->in_next_guest;
+    c->in_next_guest += 4;
+  }
+  return c->in_guest[slot];
+}
+
+static int wt_in_slot(wt_conn* c, u32 guest) {
+  for (int i = 0; i < WT_STREAM_MAX; ++i)
+    if (c->in_guest[i] == guest) return i;
+  return -1;
+}
+
+static void wt_stream_accept(wt_conn* c, int slot, int fin) {
+  u32 guest = wt_in_guest(c, slot);
+  if (!c->in_accepted[slot]) {
+    c->in_accepted[slot] = 1;
+    /* WebClient.js creates every incoming stream with `paused: true` and
+     * reads it only after `resume_stream_read_js`.  Delivering bytes before
+     * that hands the engine data for a stream it has not started yet. */
+    c->in_paused[slot] = 1;
+    u32 args[2] = {c->id, guest};
+    fprintf(stderr, "[wt] signal stream_accepted id=%u sid=%u quic=%lld\n",
+            c->id, guest, (long long)c->in_sids[slot]);
+    wt_signal_owner(c, "rbx_wasm_rna_on_stream_accepted", args, 2);
+  }
+  if (fin && !c->in_fin[slot]) {
+    c->in_fin[slot] = 1;
+    u32 args[2] = {c->id, guest};
+    wt_signal_owner(c, "rbx_wasm_rna_on_stream_fin", args, 2);
+  }
+}
+
+/* Grant QUIC flow-control credit for bytes taken off a WebTransport stream.
+ * The browser's WebTransport implementation does this when the application's
+ * read resolves; our read is the ring write (or the host-side pending chunk),
+ * so without it the server stops at the 128 KiB per-stream / 1 MiB connection
+ * windows advertised in the transport parameters.  h3 streams already get
+ * this through wt_h3_feed; this is the WebTransport path only. */
+static void wt_stream_consume(ngtcp2_conn* conn, int64_t sid, size_t n) {
+  if (!n) return;
+  ngtcp2_conn_extend_max_stream_offset(conn, sid, (uint64_t)n);
+  ngtcp2_conn_extend_max_offset(conn, (uint64_t)n);
+}
+
 static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
                            const uint8_t* data, size_t len, int fin) {
-  if ((sid & 3) != 2) return 0; /* server-initiated uni streams only */
+  if (getenv("WC_WT_STREAM_LOG"))
+    fprintf(stderr, "[wt] route sid=%lld len=%zu fin=%d\n", (long long)sid,
+            len, fin);
+  /* QUIC stream id low bits: 0x1 = server-initiated, 0x2 = unidirectional,
+   * so a server uni stream is `11` (3, 7, 11, …).  This used to test `!= 2`,
+   * which also matched 3 and sent every WebTransport stream to nghttp3;
+   * nghttp3 has no type 0x54 and dropped the DataModel (measured 2026-12-04:
+   * server stream 3/7/11 routed, no `stream_accepted`, no DM). */
+  if ((sid & 3) != 3) return 0; /* server-initiated uni streams only */
   int slot = -1;
   for (int i = 0; i < WT_STREAM_MAX; ++i)
     if (c->in_sids[i] == sid) { slot = i; break; }
@@ -577,11 +1001,19 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
       if (!c->in_sids[i]) { slot = i; break; }
     if (slot < 0) return 0;
     c->in_sids[slot] = sid;
+    c->in_guest[slot] = 0;
+    c->in_paused[slot] = 0;
+    c->in_outstanding[slot] = 0;
     c->in_state[slot] = 0;
+    c->in_accepted[slot] = 0;
+    c->in_fin[slot] = 0;
     c->in_len[slot] = 0;
   }
   if (c->in_state[slot] == 2) {
-    if (len) ring_put(c, 1, (u32)(uint64_t)sid, data, (u32)len);
+    u32 guest = wt_in_guest(c, slot);
+    if (len) wt_deliver(c, WT_RING_STREAM, guest, data, (u32)len);
+    wt_stream_consume(conn, sid, len);
+    if (fin) wt_stream_accept(c, slot, 1);
     return 1;
   }
   if (c->in_state[slot] == 3) {
@@ -600,9 +1032,23 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
     }
     if (type == 0x54) {
       c->in_state[slot] = 2;
+      wt_stream_accept(c, slot, 0);
       if (len > pos)
-        ring_put(c, 1, (u32)(uint64_t)sid, data + pos, (u32)(len - pos));
+        wt_deliver(c, WT_RING_STREAM, wt_in_guest(c, slot), data + pos,
+                   (u32)(len - pos));
+      wt_stream_consume(conn, sid, len);
+      if (fin) wt_stream_accept(c, slot, 1);
     } else {
+      fprintf(stderr, "[wt] incoming h3 stream sid=%lld type=%llu len=%zu\n",
+              (long long)sid, (unsigned long long)type, len);
+      if (len) {
+        char hex[3 * 24 + 1];
+        size_t n = len < 24 ? len : 24;
+        for (size_t i = 0; i < n; ++i)
+          snprintf(hex + i * 3, 4, "%02x ", data[i]);
+        hex[n * 3] = '\0';
+        fprintf(stderr, "[wt]   bytes %s\n", hex);
+      }
       c->in_state[slot] = 3;
       wt_h3_feed(c, conn, sid, data, len, fin);
     }
@@ -625,9 +1071,12 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
     return 1;
   if (type == 0x54) {
     c->in_state[slot] = 2;
+    wt_stream_accept(c, slot, 0);
     if (n > pos)
-      ring_put(c, 1, (u32)(uint64_t)sid, c->in_buf[slot] + pos,
-               (u32)(n - pos));
+      wt_deliver(c, WT_RING_STREAM, wt_in_guest(c, slot),
+                 c->in_buf[slot] + pos, (u32)(n - pos));
+    wt_stream_consume(conn, sid, n);
+    if (fin) wt_stream_accept(c, slot, 1);
   } else {
     c->in_state[slot] = 3;
     wt_h3_feed(c, conn, sid, c->in_buf[slot], n, fin);
@@ -643,6 +1092,10 @@ static int wt_recv_stream_data(ngtcp2_conn* conn, uint32_t flags,
                                void* user_data, void* stream_user_data) {
   (void)conn; (void)offset; (void)stream_user_data;
   wt_conn* c = (wt_conn*)user_data;
+  if (getenv("WC_WT_STREAM_LOG"))
+    fprintf(stderr, "[wt] recv_stream sid=%lld len=%zu fin=%d\n",
+            (long long)stream_id, datalen,
+            (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0);
 #if defined(WEBLOX_HAVE_NGHTTP3)
   if (c->h3) {
     if (wt_stream_route(c, conn, stream_id, data, datalen,
@@ -670,7 +1123,7 @@ static int wt_recv_datagram(ngtcp2_conn* conn, uint32_t flags,
   (void)conn; (void)flags;
   wt_conn* c = (wt_conn*)user_data;
   fprintf(stderr, "[wt] datagram in %zu B\n", datalen);
-  if (datalen > 0) ring_put(c, 2 /* datagram */, 0, data, (u32)datalen);
+  if (datalen > 0) wt_deliver(c, WT_RING_DATAGRAM, 0, data, (u32)datalen);
   return 0;
 }
 
@@ -684,7 +1137,7 @@ static int wt_ack_datagram(ngtcp2_conn* conn, uint64_t dgram_id,
   wt_conn* c = (wt_conn*)user_data;
   if (c) {
     u32 args[3] = {c->id, (u32)(dgram_id >> 32), (u32)dgram_id};
-    wt_signal("rbx_wasm_rna_on_datagram_acked", args, 3);
+    wt_signal_owner(c, "rbx_wasm_rna_on_datagram_acked", args, 3);
   }
   return 0;
 }
@@ -695,7 +1148,7 @@ static int wt_lost_datagram(ngtcp2_conn* conn, uint64_t dgram_id,
   wt_conn* c = (wt_conn*)user_data;
   if (c) {
     u32 args[3] = {c->id, (u32)(dgram_id >> 32), (u32)dgram_id};
-    wt_signal("rbx_wasm_rna_on_datagram_lost", args, 3);
+    wt_signal_owner(c, "rbx_wasm_rna_on_datagram_lost", args, 3);
   }
   return 0;
 }
@@ -722,7 +1175,7 @@ static int wt_h3_recv_data(nghttp3_conn* h3, int64_t stream_id,
   wt_conn* c = (wt_conn*)conn_user_data;
   fprintf(stderr, "[h3] data stream=%lld len=%zu\n", (long long)stream_id,
           datalen);
-  ring_put(c, 1 /* stream data */, (u32)(uint64_t)stream_id, data, (u32)datalen);
+  wt_deliver(c, WT_RING_STREAM, (u32)(uint64_t)stream_id, data, (u32)datalen);
   return 0;
 }
 
@@ -1073,9 +1526,17 @@ static void wt_conn_reset(wt_conn* c) {
 #if defined(WEBLOX_HAVE_NGHTTP3)
   if (c->h3) nghttp3_conn_del(c->h3);
 #endif
+  while (c->chunk_head) {
+    wt_chunk* next = c->chunk_head->next;
+    free(c->chunk_head);
+    c->chunk_head = next;
+  }
+  c->chunk_tail = NULL;
+  c->chunk_bytes = 0;
   if (c->sock != WT_BAD_SOCKET) wt_socket_close(c->sock);
   memset(c, 0, sizeof *c);
   c->sock = WT_BAD_SOCKET;
+  c->in_next_guest = 3; /* WebClient.js: nextIncomingStreamId starts at 3 */
 }
 
 static void wt_raw_push(wt_conn* c, int64_t stream_id,
@@ -1227,6 +1688,9 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
   conn->ring_tail = tail;
   conn->ring_slot = slot ? slot : 1500;
   conn->ring_nslots = nslots ? nslots : 1;
+  fprintf(stderr,
+          "[wt] receive ring data=%u head=%u tail=%u slot=%u nslots=%u\n",
+          data, head, tail, conn->ring_slot, conn->ring_nslots);
   if ((conn->ring_nslots & (conn->ring_nslots - 1)) != 0) {
     fprintf(stderr, "[wt] ring slot count %u is not a power of two\n", nslots);
     conn->ring_nslots = 1;
@@ -1352,6 +1816,8 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
   ngtcp2_settings_default(&settings);
   ngtcp2_transport_params_default(&params);
   settings.initial_ts = wt_now_us();
+  wt_qlog_open();
+  settings.qlog_write = g_qlog_fp ? wt_qlog_write : NULL;
   /* ngtcp2_transport_params_default zeroes every stream limit, so leaving
    * these unset advertises zero credit for the server's streams.  The server
    * then cannot send its own control/QPACK streams, never completes its side
@@ -1359,7 +1825,13 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
    * WebTransport CONNECT got a reply, the host's identical request did
    * not).  Grant the same credit Chrome does. */
   params.initial_max_streams_bidi = 100;
-  params.initial_max_streams_uni = 3;
+  /* This is the credit the *peer* gets for its uni streams.  It used to be 3,
+   * which is exactly what HTTP/3 itself needs (control + QPACK encoder +
+   * QPACK decoder), so qdmux could answer the CONNECT but never open a
+   * WebTransport stream: measured 2026-12-04, after CONNECT 200 the host read
+   * only ACKs and no `rbx_wasm_rna_on_stream_accepted`.  The Deno client,
+   * which joins, gets 12 server streams at once and quinn advertises 100. */
+  params.initial_max_streams_uni = 100;
   params.initial_max_stream_data_bidi_local = 128 * 1024;
   params.initial_max_stream_data_bidi_remote = 128 * 1024;
   params.initial_max_stream_data_uni = 128 * 1024;
@@ -1375,6 +1847,19 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
     return;
   }
   ngtcp2_conn_set_tls_native_handle(conn->qc, conn->ossl_ctx);
+  {
+    const ngtcp2_transport_params* tp =
+        ngtcp2_conn_get_local_transport_params2(conn->qc);
+    if (tp)
+      fprintf(stderr,
+              "[wt] local tp uni=%llu bidi=%llu data=%llu sdata_uni=%llu "
+              "dgram=%llu\n",
+              (unsigned long long)tp->initial_max_streams_uni,
+              (unsigned long long)tp->initial_max_streams_bidi,
+              (unsigned long long)tp->initial_max_data,
+              (unsigned long long)tp->initial_max_stream_data_uni,
+              (unsigned long long)tp->max_datagram_frame_size);
+  }
 
   nghttp3_callbacks h3cb;
   memset(&h3cb, 0, sizeof h3cb);
@@ -1434,15 +1919,30 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
                                      u32 head, u32 tail, u32 slot, u32 nslots,
                                      u32 a, u32 b, u32 c, u32 d,
                                      u32 stats_interval_ms) {
-  (void)env; (void)a; (void)b; (void)c; (void)d; (void)stats_interval_ms;
-  // This engine calls connect from a task main runs for the network worker
-  // (the qdmux connect is preceded by `notify target=main self=<worker>`), so
-  // the connection and its callbacks live on main.
+  (void)env; (void)a; (void)b; (void)c; (void)stats_interval_ms;
+  /* WebClient.js runs connect_js in the realm that owns the transport, which
+   * is the WasmRna worker: the deferred call that reaches it carries
+   * main=0 / ptr=61484496 (measured 2026-12-04).  Record that TCB so every
+   * later on_connect_success / ring callback is delivered there, never on
+   * main (main's embind call updated the wrong WasmRna object and the engine
+   * stayed silent). */
   g_wt_signal_inst = weblox_fiber_instance();
-  fprintf(stderr, "[wt] connect owner inst=%p main=%d\n",
-          (void*)g_wt_signal_inst, weblox_fiber_on_main_thread());
+  u32 owner = g_wt_signal_inst ? w2c_WebClient_pthread_self(g_wt_signal_inst) : 0;
+  fprintf(stderr, "[wt] connect owner ptr=%u main=%d\n", owner,
+          weblox_fiber_on_main_thread());
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
   wt_conn_start(id, guest_str(url), hashes, nhashes, data, head, tail, slot,
                 nslots);
+  {
+    wt_conn* conn = conn_get(id);
+    if (conn) {
+      conn->report_handshake = d;
+      conn->owner = owner;
+    }
+  }
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+  fprintf(stderr, "[wt] connect flags stream_err=%u fix_owner=%u compat=%u "
+                  "handshake=%u stats_ms=%u\n", a, b, c, d, stats_interval_ms);
 }
 
 bool wt_connect(const char* url) {
@@ -1450,11 +1950,13 @@ bool wt_connect(const char* url) {
   if (!wt_init()) return false;
   /* No engine rings and no pins: the host cannot hand the engine buffers it
    * does not own, and certificate pinning is checked only when pins exist. */
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
   wt_conn_start(0, url, 0, 0, 0, 0, 0, 0, 0);
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
   return true;
 }
 
-void w2c_env_rbx_wasm_rna_open_stream_js(struct w2c_env* env, u32 id, u32 sid) {
+static void wt_open_stream_impl(struct w2c_env* env, u32 id, u32 sid) {
   (void)env;
   wt_conn* conn = conn_get(id);
   fprintf(stderr, "[wt] open_stream_js id=%u sid=%u conn=%s hs=%d qc=%d\n", id, sid,
@@ -1494,16 +1996,23 @@ void w2c_env_rbx_wasm_rna_open_stream_js(struct w2c_env* env, u32 id, u32 sid) {
   wt_log_once("open_stream_js (no QUIC backend)");
 }
 
-void w2c_env_rbx_wasm_rna_write_stream_js(struct w2c_env* env, u32 id, u32 sid,
-                                          u32 ptr, u32 len) {
+static void wt_write_stream_impl(struct w2c_env* env, u32 id, u32 sid,
+                                 u32 ptr, u32 len) {
   (void)env;
-  static int write_logged;
-  if (write_logged++ < 5)
-    fprintf(stderr, "[wt] write_stream_js id=%u sid=%u len=%u\n", id, sid, len);
+  static unsigned long write_calls, write_bytes;
+  ++write_calls;
+  write_bytes += len;
+  if (write_calls <= 5 || write_calls % 256 == 0)
+    fprintf(stderr, "[wt] write_stream_js id=%u sid=%u len=%u total=%lu/%lu\n",
+            id, sid, len, write_calls, write_bytes);
   wt_conn* conn = conn_get(id);
   const unsigned char* bytes = guest_ptr(ptr, len);
   if (!conn || !bytes) {
     wt_log_once("write_stream_js (bad connection or guest buffer)");
+    if (conn) {
+      u32 args[2] = {id, sid};
+      wt_signal_owner(conn, "rbx_wasm_rna_on_stream_write_error", args, 2);
+    }
     return;
   }
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
@@ -1513,6 +2022,11 @@ void w2c_env_rbx_wasm_rna_write_stream_js(struct w2c_env* env, u32 id, u32 sid,
     if (conn->guest_sid[i] == (int64_t)sid) {
       if (len) wt_raw_push(conn, conn->quic_sid[i], bytes, len, 0);
       wt_flush_raw(conn);
+      /* WebClient.js resolves write() and queues streamWriteSuccess; the
+       * engine uses it as the send-side completion.  Without it the client
+       * wrote one 7-byte header per stream and never sent again. */
+      u32 args[3] = {conn->id, sid, len};
+      wt_signal_owner(conn, "rbx_wasm_rna_on_stream_write_success", args, 3);
       return;
     }
   if (!conn->h3 || !len) return;
@@ -1533,8 +2047,8 @@ void w2c_env_rbx_wasm_rna_write_stream_js(struct w2c_env* env, u32 id, u32 sid,
 #endif
 }
 
-void w2c_env_rbx_wasm_rna_send_datagram_js(struct w2c_env* env, u32 id, u32 ptr,
-                                           u32 len, u32 hi, u32 lo) {
+static void wt_send_datagram_impl(struct w2c_env* env, u32 id, u32 ptr,
+                                  u32 len, u32 hi, u32 lo) {
   (void)env;
   static int dgram_logged;
   if (dgram_logged++ < 5)
@@ -1543,7 +2057,7 @@ void w2c_env_rbx_wasm_rna_send_datagram_js(struct w2c_env* env, u32 id, u32 ptr,
   const unsigned char* bytes = guest_ptr(ptr, len);
   u32 args[3] = {id, hi, lo};
   if (!conn || !bytes) {
-    wt_signal("rbx_wasm_rna_on_datagram_lost", args, 3);
+    wt_signal_owner(conn, "rbx_wasm_rna_on_datagram_lost", args, 3);
     return;
   }
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
@@ -1563,7 +2077,7 @@ void w2c_env_rbx_wasm_rna_send_datagram_js(struct w2c_env* env, u32 id, u32 ptr,
        * frame's fate once the peer acknowledges or the packet is declared
        * lost.  Only report loss here if the frame did not fit this packet. */
       if (!accepted)
-        wt_signal("rbx_wasm_rna_on_datagram_lost", args, 3);
+        wt_signal_owner(conn, "rbx_wasm_rna_on_datagram_lost", args, 3);
       return;
     }
     if (nwrite < 0)
@@ -1572,19 +2086,30 @@ void w2c_env_rbx_wasm_rna_send_datagram_js(struct w2c_env* env, u32 id, u32 ptr,
 #else
   wt_log_once("send_datagram_js (QUIC datagram)");
 #endif
-  wt_signal("rbx_wasm_rna_on_datagram_lost", args, 3);
+  wt_signal_owner(conn, "rbx_wasm_rna_on_datagram_lost", args, 3);
 }
 
-void w2c_env_rbx_wasm_rna_pause_stream_read_js(struct w2c_env* env, u32 id, u32 sid) {
+void w2c_env_rbx_wasm_rna_pause_stream_read_js(struct w2c_env* env, u32 id,
+                                               u32 sid) {
   (void)env;
   wt_conn* c = conn_get(id);
-  if (c && sid < WT_STREAM_MAX) c->paused[sid] = 1;
+  int slot = c ? wt_in_slot(c, sid) : -1;
+  if (slot >= 0) c->in_paused[slot] = 1;
 }
 
-void w2c_env_rbx_wasm_rna_resume_stream_read_js(struct w2c_env* env, u32 id, u32 sid) {
+void w2c_env_rbx_wasm_rna_resume_stream_read_js(struct w2c_env* env, u32 id,
+                                                u32 sid) {
   (void)env;
   wt_conn* c = conn_get(id);
-  if (c && sid < WT_STREAM_MAX) c->paused[sid] = 0;
+  int slot = c ? wt_in_slot(c, sid) : -1;
+  /* Incoming stream ids are not array indices: WebClient.js numbers them
+   * 3, 7, 11, … up to 127, so the old `paused[sid]` wrote past the array and
+   * erased the outgoing stream map. */
+  { static int logged; if (logged++ < 48)
+      fprintf(stderr, "[wt] resume_stream_read id=%u sid=%u slot=%d\n", id, sid, slot); }
+  if (slot < 0) return;
+  c->in_paused[slot] = 0;
+  chunk_flush(c);
 }
 
 void w2c_env_rbx_wasm_rna_shutdown_stream_read_js(struct w2c_env* env, u32 id, u32 sid) {
@@ -1592,7 +2117,7 @@ void w2c_env_rbx_wasm_rna_shutdown_stream_read_js(struct w2c_env* env, u32 id, u
   wt_log_once("shutdown_stream_read_js");
 }
 
-void w2c_env_rbx_wasm_rna_shutdown_stream_write_js(struct w2c_env* env, u32 id, u32 sid) {
+static void wt_shutdown_stream_write_impl(struct w2c_env* env, u32 id, u32 sid) {
   (void)env;
   wt_conn* conn = conn_get(id);
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
@@ -1627,13 +2152,31 @@ void w2c_env_rbx_wasm_rna_shutdown_stream_write_js(struct w2c_env* env, u32 id, 
 }
 
 void w2c_env_rbx_wasm_rna_receive_ring_consumed_js(struct w2c_env* env, u32 id,
-                                                    u32 stream, u32 count) {
-  (void)env; (void)stream;
+                                                   u32 kind, u32 stream) {
+  (void)env;
+  /* WebClient.js's `gi(e,r,n)` forwards `(r, n)` to `onReceiveRingConsumed(k,w)`,
+   * which compares k with 0 (stream data) and uses w as the stream id.  So the
+   * second argument is the receive kind and the third is the stream id — not
+   * `(stream, count)`.  Writing either into the ring tail corrupts it; the
+   * engine advances the tail itself.
+   */
   wt_conn* conn = conn_get(id);
-  if (conn && conn->ring_tail) guest_put_u32(conn->ring_tail, count);
+  if (!conn) return;
+  { static int logged; if (logged++ < 8)
+      fprintf(stderr, "[wt] ring_consumed id=%u kind=%u stream=%u\n", id, kind, stream); }
+  if (kind == WT_RING_STREAM) {
+    int slot = wt_in_slot(conn, stream);
+    if (slot >= 0) {
+      conn->in_paused[slot] = 0;
+      conn->in_outstanding[slot] = 0;
+    }
+  }
+  /* This callback and every ring write now run on the owner thread, so the
+   * buffered chunks can be retried here without overtaking main. */
+  chunk_flush(conn);
 }
 
-void w2c_env_rbx_wasm_rna_send_connection_close_js(struct w2c_env* env, u32 id) {
+static void wt_send_connection_close_impl(struct w2c_env* env, u32 id) {
   (void)env;
   wt_conn* conn = conn_get(id);
   if (!conn) return;
@@ -1652,13 +2195,76 @@ void w2c_env_rbx_wasm_rna_send_connection_close_js(struct w2c_env* env, u32 id) 
 #endif
 }
 
+/* All engine transport imports that touch ngtcp2/nghttp3 run under the same
+ * lock as the main pump: the engine calls them from its WasmRna worker, while
+ * `wt_pump` owns the connection on main.  SDL mutexes are recursive, so an
+ * embind callback raised inside one of these calls may re-enter.
+ */
+void w2c_env_rbx_wasm_rna_open_stream_js(struct w2c_env* env, u32 id, u32 sid) {
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+  wt_open_stream_impl(env, id, sid);
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+}
+
+void w2c_env_rbx_wasm_rna_write_stream_js(struct w2c_env* env, u32 id, u32 sid,
+                                          u32 ptr, u32 len) {
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+  wt_write_stream_impl(env, id, sid, ptr, len);
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+}
+
+void w2c_env_rbx_wasm_rna_send_datagram_js(struct w2c_env* env, u32 id, u32 ptr,
+                                           u32 len, u32 hi, u32 lo) {
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+  wt_send_datagram_impl(env, id, ptr, len, hi, lo);
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+}
+
+void w2c_env_rbx_wasm_rna_shutdown_stream_write_js(struct w2c_env* env, u32 id, u32 sid) {
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+  wt_shutdown_stream_write_impl(env, id, sid);
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+}
+
+void w2c_env_rbx_wasm_rna_send_connection_close_js(struct w2c_env* env, u32 id) {
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+  wt_send_connection_close_impl(env, id);
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+}
+
 void w2c_env_rbx_wasm_rna_close_js(struct w2c_env* env, u32 id) {
   (void)env;
   wt_conn* conn = conn_get(id);
   if (!conn) return;
-  wt_conn_reset(conn);
+  u32 owner = conn->owner;
   u32 args[1] = {id};
-  wt_signal("rbx_wasm_rna_on_close_complete", args, 1);
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+  wt_conn_reset(conn);
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+  if (owner) {
+    /* Reconstruct nothing: queue by owner TCB directly. */
+    w2c_WebClient* inst = weblox_fiber_instance();
+    u32 self = inst ? w2c_WebClient_pthread_self(inst) : 0;
+    if (self == owner) {
+      wt_signal("rbx_wasm_rna_on_close_complete", args, 1);
+    } else {
+      if (!g_sig_lock) g_sig_lock = SDL_CreateMutex();
+      if (g_sig_lock) {
+        SDL_LockMutex(g_sig_lock);
+        if (g_sig_count < WT_SIG_MAX) {
+          wt_sig* s = &g_sigs[g_sig_count++];
+          s->owner = owner;
+          s->name = "rbx_wasm_rna_on_close_complete";
+          s->args[0] = id;
+          s->argc = 1;
+        }
+        SDL_UnlockMutex(g_sig_lock);
+      }
+      weblox_mailbox_signal(owner);
+    }
+  } else {
+    wt_signal("rbx_wasm_rna_on_close_complete", args, 1);
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1668,6 +2274,8 @@ void w2c_env_rbx_wasm_rna_close_js(struct w2c_env* env, u32 id) {
 bool wt_init(void) {
   if (g_initialized) return true;
   memset(g_conns, 0, sizeof g_conns);
+  if (!g_wt_lock) g_wt_lock = SDL_CreateMutex();
+  if (!g_sig_lock) g_sig_lock = SDL_CreateMutex();
   g_initialized = 1;
   wt_pcap_open();
 #if defined(_WIN32)
@@ -1705,6 +2313,7 @@ void wt_shutdown(void) {
 void wt_pump(void) {
 #if WT_BACKEND_READY
   if (!g_sockets_ready) return;
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
   for (int i = 0; i < WT_CONN_MAX; ++i) {
     wt_conn* c = &g_conns[i];
     if (!c->used || !c->qc) continue;
@@ -1764,6 +2373,7 @@ void wt_pump(void) {
       wt_open_h3_connect(c);
     wt_flush_pending(c);
   }
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
 #else
   wt_log_once("wt_pump (QUIC I/O loop)");
 #endif

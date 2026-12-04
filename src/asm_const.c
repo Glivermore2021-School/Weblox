@@ -14,6 +14,7 @@
 #include "abort_debug.h"
 #include "deferred.h"
 #include "fibers.h"
+#include "webgpu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -311,7 +312,11 @@ static double eval_args(u32 key, const Arg* a, int n) {
     case 9187131: return (double)random_u32();       /* getRandomValue */
     case 9187167: return 0.0;                        /* install random helper */
     case 9186665: return 0.0;                        /* wasmOffsetConverter probe */
-    case 9186433: return 0.0;                        /* preinitialized WebGPU */
+    /* The page answers 9186433 from `d.preinitializedWebGPUDevice ? 1 : 0`
+     * (WebClient.js).  Reporting 0 here made the engine log "Mode 4 failed:
+     * WebGPU browser device was not initialized" and skip the WebGPU renderer
+     * even though Dawn had a device. */
+    case 9186433: return webgpu_ready() ? 1.0 : 0.0;
     case 9185412:
     case 9185618:
     case 9181895: return 48000.0;                    /* audio sample rate */

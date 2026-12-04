@@ -50,12 +50,12 @@ surface underneath. A native SDL window therefore cannot show that overlay; it
 would need the browser page. Capture switches for this check:
 `WEBLOX_CAPTURE_PPM=<prefix>` and `WEBLOX_CAPTURE_EVERY=<turns>`.
 
-**WebGPU is initialised but never used by the engine.** With the `native-dawn`
-v0.1.6 prebuilt, `webgpu_init()` and `webgpu_create_surface()` succeed, the
-engine reaches `launchUGCGame` and `initialize` returns 0, `first_frame_ms=3`,
-but `[gl] draws=0` and the `emscripten_webgpu_get_device` import is never
-called. The GL counters are zero on that run because the engine took the
-WebGPU branch.
+**WebGPU is used, but stops before the shader pack.** Corrected 2026-12-04:
+with `FFlagWasmPreferWebGPU=True` the engine calls
+`emscripten_webgpu_get_device`, creates a device/queue and a 1×1 dummy texture,
+logs `RenderView created[1]` and the `[channel] Caps` block, then traps on an
+unaligned i64 atomic in the pinned archive's runtime. The earlier “never used”
+reading predates the four host fixes recorded below.
 
 **The Deno client proves WebGPU can join, not that GL works.** Its log shows
 `joinGameSucceeded` and a real `1818 - Alcohol` window at 1280x699, with the
@@ -195,6 +195,47 @@ frame would have two possible owners.
   *browser's* adapter needs Chrome's Vulkan switches (see above), while the
   host's pinned Dawn prebuilt created a surface and a device without them.
   Other machines are unmeasured; gate 2 still needs one.
-- **Does the engine still render through GL at all in 0.749?** Unmeasured. The
-  `draws=0` on the `True` run is the WebGPU branch and says nothing about the
-  GL branch.
+- **Does the engine still render through GL at all in 0.749?** Measured
+  2026-12-04: yes. The GL branch loads 1,827 shaders, reaches `SceneManager`
+  and makes 245 draws in the same joined run; every captured pixel is zero.
+  The `draws=0` on the WebGPU runs says nothing about the GL branch.
+
+## WebGPU reaches RenderView, then the pinned archive traps (2026-12-04)
+
+Measured on `build-749`, place 1818, `FFlagWasmPreferWebGPU=True` in the
+settings file, `SDL_VIDEODRIVER=x11` on this Wayland session. The surface is
+only created from an X11 window handle: with SDL's Wayland driver the engine
+logs `SurfaceController: RenderView is NULL` and never starts WebGPU.
+
+The sequence with the four host fixes:
+
+1. `emscripten_webgpu_get_device -> 1`. Before `src/asm_const.c` answered
+   closure `9186433` from `webgpu_ready()`, this import was never called and
+   the engine logged `Mode 4 failed: WebGPU browser device was not initialized`.
+2. `wgpuDeviceHasFeature` for 14, 15, 19, 3, 2, 4, 6, 24, 5, 7 and 12.
+   Features 3 (`Depth32FloatStencil8`) and 2 (`DepthClipControl`) read false
+   until the device was created with the browser's feature set.
+3. `wgpuDeviceGetLimits`, filled with the `WebClient.js` `fillLimitStruct`
+   layout: `nextInChain` at 0, u32 limits from 4, u64 at 64/72/96,
+   `maxImmediateSize` at 148. The call returns `WGPUStatus_Success` (0).
+4. `RenderView created[1]`, the `[channel] Caps` block, and
+   `wgpuDeviceCreateTexture` for a 1x1x1 `fmt=22 usage=6` dummy.
+5. `[def] main_loop_iteration trapped: Unaligned atomic memory access`. gdb
+   puts the trap at `i64_atomic_rmw_add_shared_unchecked -> wasm_rt_trap(9)`.
+
+Why it traps: the pinned O0 archive (`914990cc...`, built 2026-12-02 by run
+46934440397) carries `rt-wasm-rt-impl.o`. `deps/wabt/wasm-rt-impl.c` was
+patched on 2026-12-03 to return for `WASM_RT_TRAP_UNALIGNED` (the generated
+helper performs the x86 access after the call; a 1,500-turn run trapped at
+`i64.atomic.load` and `i32.atomic.rmw.add`). But `CMakeLists.txt` deliberately
+does not link `wc_runtime` in prebuilt static mode - the archive is the only
+carrier of the WABT runtime - so the archive's unpatched `wasm_rt_trap`
+longjmps and the renderer iteration dies. Source mode links the patched
+runtime.
+
+The fix is an archive rebuild, not a host edit: `build-engine` with `opt=O0`,
+`platforms=linux-x64`, `force=true` recompiles `deps/wabt/wasm-rt-*.c` with the
+patch and republishes `engine-linux-x64-static-o0.tar.zst`; then update
+`ENGINE_LINUX_STATIC_O0_SHA256` in `deps/pins.env`. Do not edit the archive or
+the generated C locally. Until that archive is pinned, a local run can use
+source mode, which links the patched runtime.

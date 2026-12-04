@@ -34,4 +34,17 @@ u32 wt_active_connections(void);
 // Compare a peer certificate SHA-256 (lowercase hex) with pins from joinScript.
 bool wt_pin_matches(u32 connection_id, const unsigned char* digest, size_t len);
 
+// Run queued host-to-engine transport callbacks whose owner is the calling
+// thread.  WebClient.js runs every rbx_wasm_rna_on_* callback in the realm
+// that created the transport (usually the WasmRna worker), not on main; a
+// worker services this from its wait loop and harness loop.
+void weblox_wt_dispatch_pending(void);
+
+// Serialise guest ring access (the engine reads/writes the receive ring's
+// head/tail counters) against `wt_pump`'s writes into the same ring.  The
+// engine's callbacks run on its WasmRna worker; without this, main can write a
+// slot while the owner callback copies the counters.
+void weblox_wt_lock(void);
+void weblox_wt_unlock(void);
+
 #endif

@@ -1402,6 +1402,11 @@ which returned 403. The synthetic launch params were removed from
 
 ### WebTransport connects but no DataModel (measured 2026-12-04)
 
+**Corrected later the same day:** the DataModel now arrives. See
+[DataModel arrives](#datamodel-arrives-the-transport-belongs-to-the-wasmrna-worker-2026-12-04)
+at the end of this file; the paragraphs below record the state before the
+owner-thread and ring fixes.
+
 Once join returned, the engine opened a WebTransport session. Three host bugs
 were fixed to get as far as a live HTTP/3 session:
 
@@ -1409,8 +1414,11 @@ were fixed to get as far as a live HTTP/3 session:
   `wt_pin_matches()` now compares both encodings. The
   `certificate pin mismatch` and `ERR_CRYPTO` reads are gone.
 - `rbx_wasm_rna_on_connect_success` takes **two** arguments
-  (`id, maxDatagramSize`); the host passed one. It now passes 1200, matching
-  `max_datagram_frame_size`.
+  (`id, maxDatagramSize`); the host passed one. It now passes **1149**, the
+  value the Deno client reports (`sessionId 0 maxDG 1149`), not the 1200 frame
+  limit: the engine sizes its hello datagram from this number and 1200 does not
+  fit a QUIC datagram frame. (This text said 1200 when it was written; the
+  1149 value was measured later on 2026-12-04.)
 - `wt_set_signal` was never wired, so `[wt] signal …` was only a log line. The
   signal path now invokes the engine's embind binding on the connecting
   worker's instance: `[embind] call rbx_wasm_rna_on_connect_success(2) -> ok`.
@@ -1434,6 +1442,230 @@ addr=… want=1720 timeout≈10 s` re-waits with the same value, and none of
 `open_stream_js`, `write_stream_js` or `send_datagram_js` is called. Delivering
 the turn by waking every blocking wait of that worker from the mailbox signal
 was tried: the worker only re-waited (10 s timeouts) and the run ended with
-`draws=0`. That wake was reverted. The remaining work is to deliver the
+`draws=0`. That wake was reverted. The remaining work was to deliver the
 mailbox turn the way Emscripten's `postMessage` does (wake the mailbox word and
-run `check_mailbox`), not to notify unrelated futexes.
+run `check_mailbox`), not to notify unrelated futexes — that is what the
+section below records.
+
+### DataModel arrives: the transport belongs to the WasmRna worker (2026-12-04)
+
+Measured on `build-749` with place 1818, `WC_WT_STREAM_LOG=1`, 35–45 s runs.
+The joined session now produces a DataModel. What was wrong, in order of
+causality:
+
+#### `emscripten_async_call` must run on the calling worker
+
+The engine schedules the connect kickoff as `emscripten_async_call(fn=138142,
+arg=1, 0)` from the WasmRna worker; the host logged `[def] async_call … main=0
+ptr=61749088`. `src/deferred.c` filed it in the single main queue, so
+`rbx_wasm_rna_connect_js` ran on main (`[wt] connect owner … main=1`) and the
+engine's C++ transport object was created in the wrong realm: the follow-up
+`on_connect_success` reached main, not the worker, and the engine never sent
+its hello. A browser runs `setTimeout` in the calling realm, so the host now
+keeps a thread-local queue per worker; the worker's wait loop and harness loop
+drain it on the worker's own instance. `[def] worker run fn=138142 ptr=61749088`
+is the measured proof.
+
+#### Callbacks run on the connection's owner thread
+
+`connect_js` records `pthread_self` of its caller. Every host-to-engine event
+for that connection (`on_connect_success`, `on_handshake`,
+`on_stream_accepted`, `on_stream_fin`, `on_receive_ring_slot`, datagram
+acked/lost, close complete) goes through `wt_signal_owner()`: if the caller is
+the owner it runs inline, otherwise it is copied to a bounded queue, the owner's
+mailbox is signalled, and `weblox_wt_dispatch_pending()` invokes embind with
+that worker's instance. Ring writes use the same path, so the engine's ring
+counters are only touched in the realm that created the transport.
+
+#### The receive-ring protocol
+
+From `.cache/js-749/WebClient.js` (`vi`, `un`, `pr`, `gi`):
+
+| Item | Value |
+| --- | --- |
+| `receiveKind` | `0` = stream data, `1` = datagram (`const qe=0,ln=1`) |
+| slot index | `head % receiveSlotCount`; head is a counter, not a byte offset |
+| head update | `Atomics.store(HEAP32, headPtr>>>2, head+1)` after the copy |
+| `receive_ring_consumed_js(id, stream, count)` | third arg is the **stream id**, not a count; the engine advances the tail |
+| datagram on a full ring | dropped (`droppedDatagrams++`), not buffered |
+| stream on a full ring | kept as `pendingChunk` and retried on `receiveRingConsumed` |
+
+Two host mistakes followed from this: the host used kinds 1/2 and wrote the
+consumed callback's third argument into the tail. The first made every
+replication chunk arrive marked as a datagram; the second produced
+`head=5 tail=15` and 32 `Invalid WASM receive ring slot` errors in one 40 s
+run. Both are fixed; a `ring full` event now buffers the chunk in host memory
+(`WT_CHUNK_LIMIT` 8 MiB) and flushes it on the owner when the engine consumes.
+The embind binding `rbx_wasm_rna_on_receive_ring_slot` is registered as
+`argc=5 sig=vpiiiii`, so `weblox_embind_call` needed a case 5 (it had 0–4 and
+7); until then every slot logged `unsupported signature`. `argc=4` (close
+callback) and `argc=17` (`vpidddddddddddddddd`, connection stats) are handled
+too, and the argument array was raised from 8 to 20.
+
+#### Measured sequence after the fixes
+
+```
+[wt] connect owner ptr=61749088 main=0
+[wt] open_stream_js id=1 sid=2 … sid=46      (12 streams; 7-byte writes logged for the first five)
+[wt] send_datagram_js id=1 len=45
+[wt] CONNECT accepted: status=200 draft=(none)
+[wt] signal stream_accepted id=1 sid=23 … 59 (11 server uni streams)
+[log] Time taken to initialize schema = 114.498306 ms
+[log] Assigned peer id = 75
+```
+
+Runs vary: schema 114.5/135.2/181.1 ms, peer id 75/77/94, GL draws 7–173 in
+35–45 s runs.
+
+#### Still open: a null `call_indirect` after peer assignment
+
+Right after `Assigned peer id`, `main_loop_iteration` traps with
+`Invalid call_indirect or return_call_indirect`. GDB puts it in
+`w2c_WebClient_f993` (called from `f1032` ← `f146303`), which loads an i32
+function index from a guest address, bounds-checks it against the table, checks
+type `t4`, and calls it. The loaded index is **0** and table entry 0 is null.
+The read is on a wasm stack address, so this is an engine callback object whose
+target is empty, not a transport slot. A capture at frame 500 after the trap
+reports `[gl] readpixels 1366x699 err=0 px0=000000` and is 100 % black, so the
+frame is genuinely black rather than a readback failure (`WC_CLEAR_RED=1`
+still yields 100 % red). Finding which callback should have been installed is
+the remaining work for a visible world.
+
+#### Corrected 2026-12-04: two traps, and the frame is black for another reason
+
+Two GDB sessions on `build-749` (place 1818, 30–35 s, breakpoint on
+`wasm_rt_trap` with code 6) show that the paragraph above is only half right.
+The index-0 read was measured in a stop where `frame 2` was **`f4569`**, not
+`f993`, so it was a different local; and the trap that fires most often is a
+second one. Both are caught by `turn_root`, the loop continues, and no frame
+after the trap draws.
+
+**Trap A (most runs): `f553` → `f4597` → `f4569`.**
+
+```
+#0 wasm_rt_trap
+#1 func_types_eq_slowpath
+#2 w2c_WebClient_f4569        (checked indirect, expected type t0)
+#4 w2c_WebClient_f4597        (the type-erased invoker wrapper)
+#6 w2c_WebClient_f553         (the task dispatcher)
+#7 main_loop_iteration_0
+```
+
+`f553` loads a funcref index from `*(u32*)(V & ~7)`, picks the argument `A` or
+`*(u32*)A` from bit 1 of `V`, and calls the invoker. `f4597` treats that
+argument as a box: it copies `box[8..]` to its guest stack at `S+0x18` and
+`S+8`, and calls the invoker with `(S+0x18, S+8, 0.0, refcount)`. `f4569`
+takes its first capture `v = *(u32*)(S+0x18)`, computes `(v & ~7) + 8`, reads an
+i32 there and calls it as type `t0` — so the first capture must be a tagged
+object with a funcref at `+8`.
+
+Dumped box at the trap (guest memory, `f4597`'s p0 = `0xa8345e8`):
+
+| offset | value |
+| --- | --- |
+| `+0x00` | `0xe2b` |
+| `+0x04` | `0x00f37664` |
+| `+0x08` | `0x0956eb60` |
+| `+0x0c` | `0x09f58340` |
+| `+0x10` | `0x07cc5210` |
+| `+0x14` | `0x09f50a30` |
+| `+0x18` | `0x0d193a86` |
+| `+0x1c` | `0x403201fa` |
+| `+0x20` | `2` |
+| `+0x38` | `rbxasset://fonts/BuildersSans-Regular.otf` (ASCII) |
+
+So the box is a **font-loading job**, and its first capture (`box[8]`) is a
+heap pointer, not the tagged object `f4569` expects. In another run the same
+capture was `0x13f25f`, a `char*` into the module's static domain list
+(`.com\0*.roblox.com\0…`, whose bytes at `+8` are `oblo`), i.e. a string where
+the invoker reads a funcref index. The invoker and the captures do not belong
+to the same job.
+
+**Trap B: `f993` ← `f1032` ← `f146303`.** `f993`'s wasm signature is
+`(i32,i32,i32,i32,i64)`; it reads `index = *(u32*)p2` and calls
+`table[index](p1 + 0x10, 0)`. `p2` is a stack address (e.g. `0x1dd4d38`, just
+below a worker's stack top `0x1dd4e50`); one stop showed `*(u32*)p2 = 0` while
+the same frame reached from `main_loop_iteration` had a non-zero index.
+`f146303` is reached both from the main loop (`f146294 ← f4569`) and from a
+worker start (`f8058 ← f140071`), so this is shared task code, not the
+main-loop turn.
+
+Neither box is produced by an implemented host import: the font box is built on
+the engine's own heap/stack and the only host data in it is the asset path. The
+mismatch is engine-internal; patching a host callback would hide it.
+
+#### Why the frame is black: no replicated content arrives
+
+`build-749` logs only four `FLog` messages after `Assigned peer id`
+(`onServiceProvider`, `Join snapshot timer`, `DataModelPatchConfigurer
+OTAPollingEnabled`). The Deno oracle, same place and same client version,
+logs the **server handshake result** instead:
+
+```
+FLog::Output: Server RobloxGitHash: 1842acff96902958edbe0e9f65b21a7382408447
+FLog::Output: Server Prefix: 0.749_20261204T150500Z_RCC_7723d
+FLog::Graphics: Terrain TextureArray 512x512, arraySize: 37, mip: 10
+FLog::Output: Wrap-deformer fetching meshes resulted in error.  Skipping follow-on stages.
+```
+
+Our host never prints the server hash, the prefix or the terrain texture array,
+so the client is still an empty world: 25–75 draw calls reach an empty scene
+and every pixel stays zero. The DataModel object exists (`[onServiceProvider]
+dm=0x…`), but no replicated instance/terrain data reaches the renderer. This,
+not the `call_indirect`, is why the frame is black.
+
+The transport is asymmetric after peer assignment: a 40 s run logs **5**
+`send_datagram_js` calls in total (18, 21, 21, 24 and 27 B, all in the
+handshake window), **0** outbound stream writes, and **837** inbound datagrams
+(`[wt] datagram in`, 395–800 B each) that the engine consumes
+(`rbx_wasm_rna_on_receive_ring_slot`). The direction that carries the world is
+arriving, so the open question is what the client never sends or never accepts
+before it materialises; the join handshake itself is complete.
+
+#### Browser extension parity (2026-12-04)
+
+`glGetString(GL_EXTENSIONS)` used to return the driver's desktop list: **164**
+names on this Mesa UHD 620, including `GL_EXT_shader_framebuffer_fetch`,
+`GL_MESA_*` and `GL_NV_*`. A page never sees that list: Emscripten's shim is
+`getSupportedExtensions()`. Measured with headless Chrome on this machine
+(WebGL2, SwiftShader): **30** names — `EXT_clip_control`, `EXT_color_buffer_float`,
+`EXT_conservative_depth`, `EXT_depth_clamp`, `EXT_float_blend`,
+`EXT_polygon_offset_clamp`, `EXT_texture_compression_bptc`,
+`EXT_texture_compression_rgtc`, `EXT_texture_filter_anisotropic`,
+`EXT_texture_mirror_clamp_to_edge`, `NV_shader_noperspective_interpolation`,
+`OES_draw_buffers_indexed`, `OES_sample_variables`,
+`OES_shader_multisample_interpolation`, `OES_texture_float_linear`,
+`OVR_multiview2`, `WEBGL_clip_cull_distance`,
+`WEBGL_compressed_texture_astc`, `WEBGL_compressed_texture_etc`,
+`WEBGL_compressed_texture_etc1`, `WEBGL_compressed_texture_s3tc`,
+`WEBGL_compressed_texture_s3tc_srgb`, `WEBGL_debug_renderer_info`,
+`WEBGL_debug_shaders`, `WEBGL_lose_context`, `WEBGL_multi_draw`,
+`WEBGL_polygon_mode`, `WEBGL_shader_pixel_local_storage`,
+`WEBGL_stencil_texturing`.
+
+`src/gl.c` now keeps only names from that list (plus the `WEBGL_*` → native
+aliases). Measured: `[gl] extensions webgl2=8 native=164`, and the engine's own
+dump changed from ~100 desktop names to `WEBGL_clip_cull_distance
+WEBGL_compressed_texture_astc WEBGL_compressed_texture_etc1
+WEBGL_compressed_texture_s3tc WEBGL_debug_renderer_info WEBGL_debug_shaders
+WEBGL_lose_context WEBGL_multi_draw`. The four
+`DefaultUnifiedPlasticVS81100001/40100001/81100007/40100007` “not available”
+errors did **not** change and the frame stayed black, so this list is not the
+shader-permutation trigger; the parity fix is kept because it is what the
+browser reports.
+
+#### Local gates added (2026-12-04)
+
+- **`tools/dm_smoke.py`** runs a real join and asserts join, schema, DM and a
+  non-black frame. Measured now: `DM_SMOKE_FAIL: nonblack`, with
+  `join/schema(peer=1024)/dm/draws=25` passing and `nonblack=0 of 954834`.
+  It needs a session cookie, so it is not a hosted-CI leg.
+- **Source mode.** `build-o0` is configured `WEBLOX_ENGINE_MODE=source`,
+  `WEBLOX_ENGINE_OPT=O0`, with the generated C extracted (2.3 GB, 96 TUs).
+  `cmake --build build-o0 --target webloxhost -j 4` builds `libwebloxhost.a`
+  with `WEBLOX_SOURCE_MODE=1`, and one engine TU was compiled through the
+  project's own rule:
+  `make -C build-o0 -f CMakeFiles/wc_generated.dir/build.make CMakeFiles/wc_generated.dir/engine/WC_20.c.o`
+  → 19 s, 11,897,160 B object. The full source link was **not** run in this
+  session (it needs all 96 TUs), so source mode is compile-checked, not
+  end-to-end verified here.

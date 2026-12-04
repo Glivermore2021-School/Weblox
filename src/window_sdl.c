@@ -711,9 +711,17 @@ static void screenshot_if_requested(void) {
       clear(0x4000u /* GL_COLOR_BUFFER_BIT */);
     }
   }
+  typedef void (*pixel_store_fn)(unsigned, int);
+  pixel_store_fn pixel_store =
+      (pixel_store_fn)SDL_GL_GetProcAddress("glPixelStorei");
+  get_error_fn get_error = (get_error_fn)SDL_GL_GetProcAddress("glGetError");
+  /* A stale error from the engine is not evidence that readPixels failed. */
+  if (get_error)
+    for (int i = 0; i < 32 && get_error() != 0; ++i) {
+    }
+  if (pixel_store) pixel_store(0x0D05u /* GL_PACK_ALIGNMENT */, 1);
   read_pixels(0, 0, w, h, 0x1908u /* GL_RGBA */, 0x1401u /* GL_UNSIGNED_BYTE */,
               px);
-  get_error_fn get_error = (get_error_fn)SDL_GL_GetProcAddress("glGetError");
   fprintf(stderr, "[gl] readpixels %dx%d err=%u px0=%02x%02x%02x\n", w, h,
           get_error ? get_error() : 0u, px[0], px[1], px[2]);
   FILE* f = fopen(path, "wb");
