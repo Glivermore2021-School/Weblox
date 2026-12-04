@@ -106,7 +106,12 @@ static int SDLCALL worker_main(void* param) {
   {
     weblox_runtime_state saved;
     weblox_runtime_capture(&saved);
-    w2c_WebClient_0x5Femscripten_thread_init(&w->inst, w->pthread_ptr, 0u, 1u,
+    // `cmd:2` in WebClient.js calls
+    // `sn(ptr,0,0,1,0,0)`: isMainThread=0, isRuntime=0, canWait=1.
+    // isRuntime=1 made every worker report itself as the main runtime
+    // thread (`emscripten_is_main_runtime_thread()`), which sends the
+    // engine's proxying down the inline path.
+    w2c_WebClient_0x5Femscripten_thread_init(&w->inst, w->pthread_ptr, 0u, 0u,
                                               1u, 0u, 0u);
     w2c_WebClient_0x5Femscripten_tls_init(&w->inst);
     weblox_runtime_restore(&saved);

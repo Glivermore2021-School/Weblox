@@ -1706,7 +1706,9 @@ is never spawned. Our workers do reach `keepalive_push` from a worker thread
 (`main=0`), so the worker glue now matches the page's `cmd:2` handler
 (`_embind_initialize_bindings` before the start routine, an *armed* non-blocking
 `_emscripten_thread_mailbox_await`, and a mailbox box created on the first
-signal). Details:
+signal). The worker `_emscripten_thread_init` also passed `isRuntime=1` where
+the page passes `0`, so every worker claimed to be the main runtime thread;
+that is fixed too. Details:
 [`docs/JOIN.md`](docs/JOIN.md#the-joins-http-is-a-worker-realms-and-that-worker-is-never-spawned-2026-12-04).
 
 ## Known constraints

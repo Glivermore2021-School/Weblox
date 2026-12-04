@@ -1126,6 +1126,15 @@ still ends at `submitStartGameTask` / `Waiting for an available server`.
 The engine does not call `emscripten_create_worker` (0 call sites in the
 generated C), so the worker it wants is a pthread, not a JS worker.
 
+#### `isRuntime` was 1 in every worker (2026-12-04)
+
+The page's `cmd:2` handler calls
+`sn(ptr,0,0,1,0,0)` — `_emscripten_thread_init(tptr, isMainThread=0,
+**isRuntime=0**, canBlock=1, 0, 0)`. Our worker glue passed `1` for
+`isRuntime`, so every engine worker reported itself as the main runtime
+thread. Fixed in `src/thread.c`; the host still creates 10 threads (10 roots,
+0 failed) and still never calls `emscripten_start_fetch`.
+
 #### The worker glue, as the page runs it
 
 The page's `cmd:2` handler is
