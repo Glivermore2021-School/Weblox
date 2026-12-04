@@ -32,7 +32,10 @@ running at the end.
 
 Outputs (under /tmp by default):
   cdp-rbxlog.json    page instrumentation (imports/exports/console/ws/wt)
-  cdp-net.json       HTTP requests, WebSockets, WebTransports
+  cdp-workers.json    every attached worker realm's own record: the engine's
+                      network thread is one of these, and `connect_js` only
+                      appears here (measured 2026-12-03)
+  cdp-net.json        HTTP requests, WebSockets, WebTransports, any realm's
   cdp-console.log    page console as plain lines
   cdp-chrome.log     Chrome's own stderr
   cdp-final.png      screenshot when the run ends
@@ -60,8 +63,9 @@ import websockets
 
 INSTRUMENT_JS = r"""
 (() => {
-  if (window.__rbxlog) return;
-  const log = (window.__rbxlog = {
+  const G = globalThis;
+  if (G.__rbxlog) return;
+  const log = (G.__rbxlog = {
     t0: (performance || Date).now(),
     imports: {}, order: [], exports: {}, orderExports: [],
     wasm: [], http: [], ws: [], wt: [], console: [], errors: [], wrapFailed: []
@@ -197,8 +201,8 @@ INSTRUMENT_JS = r"""
   }
   instrumentWasm();
   try {
-    const OWS = window.WebSocket;
-    window.WebSocket = new Proxy(OWS, {
+    const OWS = G.WebSocket;
+    G.WebSocket = new Proxy(OWS, {
       construct(target, args) {
         log.ws.push({ t: t(), url: String(args[0]).slice(0, 220) });
         return new target(...args);
@@ -206,9 +210,9 @@ INSTRUMENT_JS = r"""
     });
   } catch (e) {}
   try {
-    const OWT = window.WebTransport;
+    const OWT = G.WebTransport;
     if (OWT) {
-      window.WebTransport = new Proxy(OWT, {
+      G.WebTransport = new Proxy(OWT, {
         construct(target, args) {
           log.wt.push({ t: t(), url: String(args[0]).slice(0, 240) });
           return new target(...args);
@@ -217,8 +221,8 @@ INSTRUMENT_JS = r"""
     }
   } catch (e) {}
   try {
-    const of = window.fetch;
-    window.fetch = function (input, init) {
+    const of = G.fetch;
+    G.fetch = function (input, init) {
       const u = (typeof input === 'string') ? input : ((input && input.url) || '');
       if (log.http.length < 500) log.http.push({ t: t(), url: String(u).slice(0, 240) });
       return of.apply(this, arguments);
@@ -242,15 +246,19 @@ INSTRUMENT_JS = r"""
       };
     }
   } catch (e) {}
-  window.addEventListener('error', (e) => {
-    if (log.errors.length < 100) log.errors.push('window.error @' + t() + ': ' + (e.message || e.type));
-  });
-  window.addEventListener('unhandledrejection', (e) => {
-    if (log.errors.length < 100) {
-      const r = e && e.reason;
-      log.errors.push('unhandledrejection @' + t() + ': ' + (r && r.message ? r.message : String(r)).slice(0, 200));
-    }
-  });
+  // A worker has no `window`, so guard: the same injection must run in an
+  // `em-pthread` realm, where the engine's network thread lives.
+  if (typeof G.addEventListener === 'function') {
+    G.addEventListener('error', (e) => {
+      if (log.errors.length < 100) log.errors.push('window.error @' + t() + ': ' + (e.message || e.type));
+    });
+    G.addEventListener('unhandledrejection', (e) => {
+      if (log.errors.length < 100) {
+        const r = e && e.reason;
+        log.errors.push('unhandledrejection @' + t() + ': ' + (r && r.message ? r.message : String(r)).slice(0, 200));
+      }
+    });
+  }
 })();
 """
 
@@ -482,7 +490,7 @@ async def dump_rbxlog(cdp, args):
     """
     res = await cdp.send(
         "Runtime.evaluate",
-        {"expression": "JSON.stringify(window.__rbxlog || null)", "returnByValue": True},
+        {"expression": "JSON.stringify(globalThis.__rbxlog || null)", "returnByValue": True},
     )
     val = res.get("result", {}).get("result", {}).get("value")
     if not val:
@@ -491,6 +499,66 @@ async def dump_rbxlog(cdp, args):
     with open(args.rbxlog, "w") as f:
         json.dump(log, f, indent=1)
     return log
+
+
+JOIN_ISH = ("rna", "webtransport", "fetch", "join", "http", "websocket")
+
+
+async def dump_workers(cdp, state, args):
+    """Dump every attached worker realm's own `__rbxlog` to --workerlog.
+
+    The engine's network thread is an `em-pthread` worker: its imports and its
+    HTTP live in that realm, not the page's.  Measured 2026-12-03, the page
+    realm reads `rbx_wasm_rna_connect_js` as 0 calls even on a joined client,
+    while the join itself is a worker's `POST` to `gamejoin`.
+    """
+    out = {}
+    for sid, info in list(state.sessions.items()):
+        if not sid or info.get("type") != "worker":
+            continue
+        try:
+            res = await cdp.send(
+                "Runtime.evaluate",
+                {"expression": "JSON.stringify(globalThis.__rbxlog || null)", "returnByValue": True},
+                session=sid,
+            )
+        except Exception as exc:
+            out[sid] = {"url": info.get("url"), "error": repr(exc)}
+            continue
+        val = res.get("result", {}).get("result", {}).get("value")
+        if not val:
+            continue
+        try:
+            log = json.loads(val)
+        except Exception as exc:
+            out[sid] = {"url": info.get("url"), "error": "json: %r" % (exc,)}
+            continue
+        imports = log.get("imports") or {}
+        called = {k: r for k, r in imports.items() if r.get("n")}
+        out[sid] = {"url": info.get("url"), "log": log,
+                    "imports": len(imports), "called": len(called)}
+        hits = sorted(k for k in called if any(p in k.lower() for p in JOIN_ISH))
+        print("[workers] %-46s imports=%3d called=%3d %s" % (
+            (info.get("url") or "")[-46:], len(imports), len(called),
+            ("join-ish: " + ", ".join(hits[:8])) if hits else ""))
+    with open(args.workerlog, "w") as f:
+        json.dump(out, f, indent=1)
+    print("[cdp] wrote", args.workerlog, "(%d realm(s))" % len(out))
+    return out
+
+
+async def dump_body(cdp, rec, session):
+    """Read a join reply's body: the host has to answer the same JSON."""
+    try:
+        res = await cdp.send("Network.getResponseBody", {"requestId": rec["id"]}, session=session)
+    except Exception as exc:
+        rec["bodyError"] = repr(exc)
+        return
+    result = res.get("result") or {}
+    body = result.get("body") or ""
+    rec["body"] = body[:6000]
+    rec["bodyBase64"] = bool(result.get("base64Encoded"))
+    print("[cdp] body", (rec.get("url") or "")[-46:], len(body), "chars")
 
 
 async def run(args):
@@ -562,6 +630,7 @@ async def run(args):
                         "target": tgt.get("type", "page" if session is None else "?"),
                         "url": req.get("url", ""),
                         "method": req.get("method"),
+                        "postData": (req.get("postData") or "")[:2000],
                         "type": params.get("type"),
                         "t": int((time.time() - started) * 1000),
                     }
@@ -580,6 +649,8 @@ async def run(args):
                     rec = state.reqs.get((session or "", params.get("requestId")))
                     if rec:
                         rec["bytes"] = params.get("encodedDataLength")
+                        if "join-game" in (rec.get("url") or ""):
+                            state.tasks.append(spawn(dump_body(cdp, rec, session)))
                     return
                 if method == "Network.webSocketCreated":
                     state.ws_created.append({"url": params.get("url", ""), "session": session})
@@ -717,6 +788,10 @@ async def run(args):
                 log = await dump_rbxlog(cdp, args)
             except Exception as exc:
                 print("[cdp] log dump failed:", exc, file=sys.stderr)
+            try:
+                await dump_workers(cdp, state, args)
+            except Exception as exc:
+                print("[cdp] worker dump failed:", exc, file=sys.stderr)
 
             try:
                 loc = await cdp.send(
@@ -841,6 +916,7 @@ def main():
     ap.add_argument("--out", default="/tmp/cdp-net.json")
     ap.add_argument("--net", default="/tmp/cdp-net.json")
     ap.add_argument("--rbxlog", default="/tmp/cdp-rbxlog.json")
+    ap.add_argument("--workerlog", default="/tmp/cdp-workers.json")
     ap.add_argument("--console-log", default="/tmp/cdp-console.log")
     ap.add_argument("--chrome-log", default="/tmp/cdp-chrome.log")
     ap.add_argument("--png", default="/tmp/cdp-final.png")

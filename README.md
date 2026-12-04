@@ -237,7 +237,22 @@ That `qdmux` name confirms the formula already in `src/http.c`
 (`token-hex - rcc-ip-hex - netstack-port-hex . (udmux last octet + 1) .
 qdmux`): `c576` is port 50550 and `80741f22` is `128.116.31.33` plus one.
 The page's own `fetch()` count is 66 (`window.__rbxlog.http`), so no join
-appears among it. See
+appears among it.
+
+The harness now dumps every attached realm's own log (`--workerlog`), and the
+engine's networking is there: one `em-pthread` realm called
+`rbx_wasm_rna_is_supported_js` **1** then `rbx_wasm_rna_connect_js` **1**, at
+2,060 ms, and another called `emscripten_start_fetch` **242** times; every
+other realm called 28–48 imports and neither name. The page realm reads 0 for
+both, so the earlier "never calls `connect_js`" was a page-only measurement,
+not an engine fact. The engine's join body is two fields,
+`{"placeId":1818,"gameJoinAttemptId":"<uuid>"}`, and the reply is 9,882 B
+with `status:2`, `jobId` and `joinScriptUrl`. The same body sent with `curl`
+and only `.ROBLOSECURITY` returns HTTP 200 **`status:12`**, 208 B, no
+`gameFqdn`, while the host's body (`playSessionId`, `browserTrackerId`,
+`isTeleport`, `joinAttemptOrigin`) still returns `status:2` with a real
+`gameFqdn` — so the page's cookie jar, not the body, allocates on that
+route. See
 [`docs/JOIN.md`](docs/JOIN.md#the-join-is-a-workers-post-then-webtransport-2026-12-03).
 
 ### The web page needs WebGPU, and Chrome needs Vulkan for it

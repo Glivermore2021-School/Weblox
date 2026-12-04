@@ -549,6 +549,41 @@ keeps its SignalR `userhub` socket. `src/http.c` already builds that exact
 + 1) . qdmux`): `c576` is port 50550, `0a220283` is `10.34.2.131`, and
 `80741f22` is `128.116.31.33` plus one.
 
+## The engine's network thread is a worker realm (2026-12-03)
+
+`tools/cdp_join.py --workerlog` dumps every attached worker realm's own
+`__rbxlog`; the injection now uses `globalThis`, so it runs in a worker too.
+Measured 2026-12-03 on a joined client, 13 realms:
+
+| Realm call | Calls | First |
+| --- | --- | --- |
+| `rbx_wasm_rna_is_supported_js` | 1 | 2,060 ms |
+| `rbx_wasm_rna_connect_js` | 1 | 2,060 ms |
+| `emscripten_start_fetch` (another realm) | 242 | 56 ms |
+| every other realm | 28–48 imports | — |
+
+The engine's network thread is an `em-pthread` worker: it asks
+`is_supported_js`, then calls `connect_js` (sample args `[1, 170373320,
+62025520, 1, 286456864, 286456856, 286456860, 65536, 32, 1]`), and another
+worker issues the engine's HTTP (`emscripten_start_fetch`, 242 calls). The
+page realm reads **0** for both names, so the earlier "never calls
+`connect_js`" was a page-only measurement, not an engine fact.
+
+The engine's join body is two fields, sent from the worker:
+
+```json
+{"placeId":1818,"gameJoinAttemptId":"a588f138-e903-4c50-b2a9-ab4a3052a94b"}
+```
+
+and the reply is **9,882 B** with `status:2`, `jobId` and `joinScriptUrl`.
+Control the same day: that same body sent with `curl` and only
+`.ROBLOSECURITY` in the header returns HTTP 200 **`status:12`**, 208 B, no
+`gameFqdn`, while the host's body (`playSessionId`, `browserTrackerId`,
+`isTeleport`, `joinAttemptOrigin`) returns `status:2` with a real `gameFqdn`.
+So the page's cookie jar, not the body, is what allocates on the engine's
+route. The trigger to port is the engine's own worker call, not another
+settings key.
+
 That browser join needs a WebGPU device. `WasmPlayer.js` picks WebGPU by default
 (`W = k.renderer !== void 0 ? k.renderer === "webgpu" : Ut()`, `Ut` is
 `WasmPreferWebGPU`) and has no GL fallback: `st()` throws and nothing catches
