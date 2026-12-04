@@ -364,8 +364,8 @@ Roblox/Darwin` (Chrome UA) and lets `patchJoin` derive the browser VIP route
 
 ### 0.749 O0 run (2026-12-02)
 
-Measured against `version-aef21dbbee1e453e`, Linux x64, 0.749 O0 archive
-`914990cc…`, place 1818, live settings; 40 s and 60 s runs. The handoff now gets
+Measured against `version-aef21dbbee1e453e`, Linux x64, then-pinned 0.749 O0
+archive `914990cc…`, place 1818, live settings; 40 s and 60 s runs. The handoff now gets
 further than the 1ef runs above:
 
 ```
@@ -426,7 +426,7 @@ further than the 1ef runs above:
 ## The matched 0.749 host (2026-12-02)
 
 A fresh `build-749` (`cmake -S . -B build-749 -DWEBLOX_ENGINE_OPT=O0`) pairs
-the pinned 0.749 O0 archive (`914990cc…`) with the `aef` asset base and the
+the then-pinned 0.749 O0 archive (`914990cc…`) with the `aef` asset base and the
 `data/meta.json` built from the `aef` fsindex. It boots:
 
 ```

@@ -43,8 +43,9 @@ regenerated and pinned: `WC.h` 290,078 B / `5f58ea91…`, **348 imports** (342
 `env` functions + 6 WASI; the `We` object also carries `memory` and
 `emscripten_has_asyncify`, which are not function imports), 32 TUs /
 2,409,937,745 B, and `generated-c.tar.zst` `683533f2…`. All three
-platforms have published O0 static archives (run `46934440397`), each carrying
-the same `WC.h`; they are pinned in `deps/pins.env`. The import audit leaves
+platforms have published O0 static archives (run `46934440397`; Linux rebuilt
+by run `47438097747` on 2026-12-04), each carrying the same `WC.h`; they are
+pinned in `deps/pins.env`. The import audit leaves
 **0 stubs**; the five imports new in 0.749 (`rbx_opfs_category_list`,
 `rbx_opfs_delete_old_cache`, `clear_crash_attribute`,
 `emscripten_get_visibility_status` and
@@ -470,7 +471,8 @@ with **0** GPU names, the 13-argument `rbx_wasm_rna_connect_js`, no
 `js_web_client_ms_since_navigation` and 3,032 data-segment flags: the retired
 `f807` surface. The 1ef pinned header is 288,369 B / 5,384 lines / `d44188d6…`,
 240 GPU names, 14 arguments, 3,689 flags. The 0.749 O0 archives (run
-`46934440397`) carry `include/WC.h` 290,078 B / `5f58ea91…`, which is exactly
+`46934440397`; Linux rebuilt by `47438097747`) carry `include/WC.h` 290,078 B /
+`5f58ea91…`, which is exactly
 the 0.749 pin, so they are a valid half of an A/B on that generation.
 
 A 0.749 A/B uses the published 0.749 O3 archive on linux-x64 or windows-x64.
@@ -490,7 +492,8 @@ WEBLOX_RUN_TURNS=600 WEBLOX_WARMUP_TURNS=60 ./build-o0/weblox
 
 O0 source compilation of the whole bundle measured 17 m 05 s on a 4-vCPU
 runner. The 0.749 per-platform O0 archives are now published and pinned
-(`build-engine` `46934440397`); select one with `prebuilt` and
+(`build-engine` `46934440397`; Linux rebuilt by `47438097747`); select one with
+`prebuilt` and
 `-DWEBLOX_ENGINE_OPT=O0`. Compare archives only after the same client
 generation has both levels, and check that both carry the same `WC_H_SHA256`.
 
@@ -633,7 +636,11 @@ The short version:
 - **Generator.** The retired `f807` shared bundle's generator is unknown. The
   `1ef` bundle is WABT **1.0.42** plus `tools/patches/0001..0003`, built by
   FetchContent from the same 1.0.42 release tarball vendored in `deps/wabt/`.
-  Do not mix generator and runtime versions.
+  Do not mix generator and runtime versions.  The vendored runtime is not
+  verbatim: `wasm-rt-impl.c` returns for `WASM_RT_TRAP_UNALIGNED` and
+  `wasm-rt.h` drops `WASM_RT_NO_RETURN` so that return survives the compiler
+  (upstream 1.0.42 and `main` still mark it noreturn, checked 2026-12-04).
+  Re-check both on a WABT update.
 - **Imports.** The old `f807` `WC.h` misses 63 imports. The new `1ef` `WC.h`
   declares **336 of 342** and has **0 missing**, including the 61-import WebGPU
   surface and the two web-client hooks. The pinned O3 archives are the `1ef`

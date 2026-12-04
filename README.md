@@ -154,12 +154,13 @@ block, and creates its 1×1 dummy texture; then it stops with
 built 2026-12-02 by run 46934440397) carries its own `wasm_rt_trap`;
 `deps/wabt/wasm-rt-impl.c` ignores `WASM_RT_TRAP_UNALIGNED` (patched 2026-12-03
 after a 1,500-turn run), but prebuilt static mode deliberately does not link
-`wc_runtime`, so the archive's unpatched copy longjmps. Source mode links the
-patched runtime. The first rebuild (run 47435430012, 136,885,729 B) still
-aborted: `wasm_rt_trap` was declared `WASM_RT_NO_RETURN`, so the compiler
-discarded the patch's `return`. `deps/wabt/wasm-rt.h` no longer does; a direct
-`wasm_rt_trap(9)` call at O0 and O2 returns 0. A second rebuild is in progress;
-the archive is pinned only after its runtime object passes the same test.
+`wc_runtime`, so the 2026-12-02 archive's unpatched copy longjmps. Source mode
+links the patched runtime. Rebuilding it exposed a second bug: `wasm_rt_trap`
+was declared `WASM_RT_NO_RETURN`, so the compiler discarded the patch's
+`return` and the object logged then aborted. `deps/wabt/wasm-rt.h` now declares
+it normally. Run 47438097747 rebuilt Linux O0 (136,928,110 B, `e058a593…`); a
+direct `wasm_rt_trap(9)` call against its `rt-wasm-rt-impl.o` returns 0, and
+that asset is pinned. macOS and Windows O0 still carry the 2026-12-02 runtime.
 
 In GL mode the same run loads 1,827 shaders, reaches `SceneManager`, and makes
 245 draws, but every captured pixel is zero; the four
@@ -251,8 +252,8 @@ Details in
 ### A matched 0.749 host boots and renders; the engine never joins
 
 Added 2026-12-02. `build-749`
-(`cmake -S . -B build-749 -DWEBLOX_ENGINE_OPT=O0`) pairs the pinned 0.749 O0
-archive (`914990cc…`) with the `aef` base URL and the `data/meta.json` built
+(`cmake -S . -B build-749 -DWEBLOX_ENGINE_OPT=O0`) pairs the then-pinned 0.749
+O0 archive (`914990cc…`) with the `aef` base URL and the `data/meta.json` built
 from the `aef` fsindex, and it boots: the InExperience patch loads and its Lua
 runs, `join: initialized dm` appears, the GL renderer comes up
 (GL ES 3.2, 1,827 shaders loaded, 786 compiled, `SceneManager` resized to
@@ -265,7 +266,7 @@ happened. **Corrected
 initializes, a peer id is assigned; see the entry above), and the replicated
 world now arrives too (`Server RobloxGitHash`, Workspace, terrain). The window
 is still black in the renderer: GL draws 245 times with every pixel zero, and
-WebGPU stops after `RenderView` on the pinned archive's unaligned atomic. Four
+WebGPU stops after `RenderView` on the then-pinned archive's unaligned atomic. Four
 `DefaultUnifiedPlasticVS…` material shaders are missing
 from `shaders_glsles3_web.pack` (`draws=3`). `WC_PREJOIN=off` logs the same
 `join: initialized dm` with zero `[http]` requests, so the injected join keys
@@ -300,7 +301,8 @@ unknown; both copies contain `rbx_wasm_rna_connect_js` once, so that string
 does not tell them apart. The host builds use the same generation: `build-o3`
 extracts `engine-linux-x64-static-o3.tar.zst` (stamp `6053487e…`, the 0.749 O3
 pin) and `build-749` extracts `engine-linux-x64-static-o0.tar.zst`
-(`914990cc…`, the 0.749 O0 pin), and their executables measure **375,194,368 B**
+(`914990cc…`, the 0.749 O0 pin at the time; Linux is now `e058a593…` after the
+2026-12-04 runtime rebuild), and their executables measure **375,194,368 B**
 and **984,010,672 B**. The 296,473,616 B executable in `docs/ENGINE.md` is the
 `1ef` O3 one. The macOS leg of run `47145531396` was cancelled before it
 started, so there is no 0.749 O3 archive for macOS. See
@@ -666,11 +668,14 @@ build from every host run. See [`docs/DAWN.md`](docs/DAWN.md).
 
 | Platform | Asset | Size | SHA-256 |
 | --- | --- | --- | --- |
-| linux-x64 | `engine-linux-x64-static-o0.tar.zst` | 135,690,360 B | `914990cc…` |
+| linux-x64 | `engine-linux-x64-static-o0.tar.zst` | 136,928,110 B | `e058a593…` |
 | macos-arm64 | `engine-macos-arm64-static-o0.tar.zst` | 141,644,027 B | `15ec99eb…` |
 | windows-x64 | `engine-windows-x64-static-o0.tar.zst` | 158,905,050 B | `c1ed34ba…` |
 
-All three carry `include/WC.h` at **290,078 B**, SHA-256
+Linux was rebuilt by run `47438097747` on 2026-12-04 (136,928,110 B,
+`e058a593…`) so its WABT runtime returns from unaligned atomics; macOS and
+Windows are still run `46934440397` and carry the 2026-12-02 runtime. All three
+carry `include/WC.h` at **290,078 B**, SHA-256
 `5f58ea913cfc33bf4177acfa8104ab83c299eb4e539714c418bb6fd5009e2a39`, which is
 the 0.749 `WC_H_SHA256` pin. They are the same module as
 `generated-c.tar.zst` and are pinned in `deps/pins.env`; `prebuilt` with
@@ -847,7 +852,7 @@ input is not a settings key — the join task is never started. See
 
 ### 0.749 O0 live run: DM initializes, transport still absent
 
-Measured 2026-12-02 on Linux x64 with the 0.749 O0 archive above
+Measured 2026-12-02 on Linux x64 with the then-pinned 0.749 O0 archive
 (`914990cc…`), live settings, place 1818. `gamejoin` returned HTTP 200 with a
 4,639 B `joinScript` and a 1,490 B `joinScriptUrl`; the host injects the join
 keys (both spellings) and `JoinScriptUrl`/`joinScriptUrl`, and passes the
@@ -1134,8 +1139,9 @@ on that one function against all-O3) is in
 **The 0.749 O0 archives are now a valid half of that comparison; the 1ef ones
 are not.** The 1ef `-o0` assets carry `include/WC.h` 233,354 B / 4,366 lines /
 `112c40e4…` — the retired `f807` module — while 1ef's pinned header is
-288,369 B / `d44188d6…`. The 0.749 O0 set was built on 2026-12-02 (run
-`46934440397`) and its header is 290,078 B / `5f58ea91…`, exactly
+288,369 B / `d44188d6…`. The 0.749 O0 set was published on 2026-12-02 (run
+`46934440397`; Linux rebuilt 2026-12-04, run `47438097747`) and its header is
+290,078 B / `5f58ea91…`, exactly
 `WC_H_SHA256`, so it is the same module as the pinned generated C. An O0-vs-O3
 timing on 0.749 uses the published 0.749 O3 archive on linux-x64 or windows-x64.
 macOS has no 0.749 O3 archive, so that platform's fair A/B is still

@@ -223,8 +223,8 @@ The sequence with the four host fixes:
 5. `[def] main_loop_iteration trapped: Unaligned atomic memory access`. gdb
    puts the trap at `i64_atomic_rmw_add_shared_unchecked -> wasm_rt_trap(9)`.
 
-Why it traps: the pinned O0 archive (`914990cc...`, built 2026-12-02 by run
-46934440397) carries `rt-wasm-rt-impl.o`. `deps/wabt/wasm-rt-impl.c` was
+Why it traps: the then-pinned O0 archive (`914990cc...`, built 2026-12-02 by
+run 46934440397) carries `rt-wasm-rt-impl.o`. `deps/wabt/wasm-rt-impl.c` was
 patched on 2026-12-03 to return for `WASM_RT_TRAP_UNALIGNED` (the generated
 helper performs the x86 access after the call; a 1,500-turn run trapped at
 `i64.atomic.load` and `i32.atomic.rmw.add`). But `CMakeLists.txt` deliberately
@@ -233,17 +233,17 @@ carrier of the WABT runtime - so the archive's unpatched `wasm_rt_trap`
 longjmps and the renderer iteration dies. Source mode links the patched
 runtime.
 
-**Corrected 2026-12-04 (second finding):** the first rebuild still aborted.
-`wasm_rt_trap` was declared `WASM_RT_NO_RETURN`, so the compiler discarded the
-patch's `return`; the object logged `[trap] unaligned atomic ignored` and fell
-through to `abort()`. `deps/wabt/wasm-rt.h` now declares it normally, and a
-direct `wasm_rt_trap(9)` link test at `-O0` and `-O2` returns 0. The archive
-must be rebuilt again to carry this; run 47435430012's 136,885,729 B /
-`26662929...` asset is the ineffective one and is not pinned.
+**Corrected 2026-12-04:** the first rebuild still aborted. `wasm_rt_trap` was
+declared `WASM_RT_NO_RETURN`, so the compiler discarded the patch's `return`;
+the object logged `[trap] unaligned atomic ignored` and fell through to
+`abort()`. `deps/wabt/wasm-rt.h` now declares it normally. The second rebuild
+(run 47438097747, 136,928,110 B, `e058a593...`) carries the header change: a
+direct `wasm_rt_trap(9)` call against its `rt-wasm-rt-impl.o` returns 0, and
+`ENGINE_LINUX_STATIC_O0_SHA256` pins it. macOS and Windows O0 were not rebuilt
+and still carry the 2026-12-02 runtime.
 
-The fix is an archive rebuild, not a host edit: `build-engine` with `opt=O0`,
-`platforms=linux-x64`, `force=true` recompiles `deps/wabt/wasm-rt-*.c` with the
-patch and republishes `engine-linux-x64-static-o0.tar.zst`; then update
-`ENGINE_LINUX_STATIC_O0_SHA256` in `deps/pins.env`. Do not edit the archive or
-the generated C locally. Until that archive is pinned, a local run can use
-source mode, which links the patched runtime.
+The fix was an archive rebuild, not a host edit: `build-engine` with `opt=O0`,
+`platforms=linux-x64`, `force=true` recompiled `deps/wabt/wasm-rt-*.c` and
+republished `engine-linux-x64-static-o0.tar.zst`; `deps/pins.env` now carries
+its hash. Do not edit the archive or the generated C locally. A host relink is
+still needed to test the frame.
