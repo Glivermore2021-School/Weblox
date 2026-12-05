@@ -298,8 +298,10 @@ the acquired surface texture before `CopyTextureToTexture`.
 A 45 s run (pass-1 log) reports **81 shader modules, 5 pipelines, 4 command
 buffers, 177 draws, 4 presents**. Six sampled render passes each have one
 colour attachment with a non-null view, `loadOp=Clear` and `storeOp=Store`;
-one also carries a depth attachment. There are no Dawn validation errors from
-shader creation at this stage.
+one also carries a depth attachment. Their targets are **4096x7680** and
+**128x128** (font/glyph atlases), not 1366x699; no scene pass appears before
+the trap. There are no Dawn validation errors from shader creation at this
+stage.
 
 A separate run with `WEBLOX_GPU_READBACK=1` copies the presented engine
 texture into a host buffer (256-byte row pitch, mapped and counted) and

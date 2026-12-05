@@ -206,6 +206,23 @@ static const char* g_label(u32 desc) {
   return desc ? g_label_at(desc + 4) : NULL;
 }
 
+/* Diagnostic map from a Dawn view to its parent texture, so a render pass can
+ * report the size of the target it actually draws into. */
+typedef struct {
+  WGPUTextureView view;
+  WGPUTexture texture;
+} gpu_view_binding;
+static gpu_view_binding g_view_bindings[1024];
+static unsigned g_view_binding_count;
+
+static WGPUTexture gpu_view_texture(WGPUTextureView view) {
+  if (!view) return NULL;
+  for (unsigned i = g_view_binding_count; i > 0; --i)
+    if (g_view_bindings[i - 1].view == view)
+      return g_view_bindings[i - 1].texture;
+  return NULL;
+}
+
 /* Copy a guest WGPUStringView (ptr at +0, len at +4) into a caller buffer.
  * Unlike g_label_at this is not limited to the label ring and is meant for
  * shader source, which is far larger than a debug label. */
@@ -1235,8 +1252,14 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
       if (!d.arrayLayerCount) d.arrayLayerCount = WGPU_ARRAY_LAYER_COUNT_UNDEFINED;
       dp = &d;
     }
-    return gpu_wrapped_at(wgpuTextureCreateView(tex, dp),
-                          w2c_WebClient_emwgpuCreateTextureView,
+    WGPUTextureView view = wgpuTextureCreateView(tex, dp);
+    if (view && g_view_binding_count <
+                     sizeof g_view_bindings / sizeof g_view_bindings[0]) {
+      g_view_bindings[g_view_binding_count].view = view;
+      g_view_bindings[g_view_binding_count].texture = tex;
+      ++g_view_binding_count;
+    }
+    return gpu_wrapped_at(view, w2c_WebClient_emwgpuCreateTextureView,
                           (name[0] == 'e') ? a2 : 0, name[0] == 'e');
   }
   if (!strcmp(n, "DeviceCreateBindGroupLayout")) {
@@ -1496,10 +1519,16 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     static unsigned pass_logs = 0;
     if (pass_logs < 6) {
       ++pass_logs;
+      WGPUTexture pass_tex =
+          d.colorAttachmentCount ? gpu_view_texture(d.colorAttachments[0].view)
+                                 : NULL;
       fprintf(stderr,
-              "[gpu] pass colors=%zu view0=%p load0=%d store0=%d depth=%p\n",
+              "[gpu] pass colors=%zu view0=%p target=%ux%u load0=%d "
+              "store0=%d depth=%p\n",
               d.colorAttachmentCount,
               d.colorAttachmentCount ? (void*)d.colorAttachments[0].view : NULL,
+              pass_tex ? wgpuTextureGetWidth(pass_tex) : 0,
+              pass_tex ? wgpuTextureGetHeight(pass_tex) : 0,
               d.colorAttachmentCount ? (int)d.colorAttachments[0].loadOp : -1,
               d.colorAttachmentCount ? (int)d.colorAttachments[0].storeOp : -1,
               (void*)d.depthStencilAttachment);

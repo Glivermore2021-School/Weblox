@@ -145,7 +145,9 @@ indices.
 
 Measured after those fixes: **81 shader modules, 5 pipelines, 4 command
 buffers, 177 draws, 4 presents**, and six sampled render passes each had one
-colour attachment with a non-null view and clear+store. A host readback of the
+colour attachment with a non-null view and clear+store. Their targets were
+**4096x7680 and 128x128** (font/glyph atlases), not the 1366x699 scene target;
+no scene pass appears before the trap. A host readback of the
 presented 1366x699 texture (`WEBLOX_GPU_READBACK=1`, 256-byte rows) returned
 **`nonblack=0/954834` on presented frames 2 and 3**. Draws are issued, but the
 presented image is still black. The run also still ends with
