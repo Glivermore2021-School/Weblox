@@ -22,9 +22,9 @@ ctest --test-dir build --output-on-failure
 
 CMake reads `deps/pins.env`, downloads the pinned engine bundle and `WC.h` from
 the Release named by `WASM_VERSION`, verifies SHA-256, and generates the import
-stubs from `WC.h`.  `host-smoke`'s macOS leg configures
-`-DWEBLOX_ENGINE_OPT=O0` because no macOS O3 archive is published; Linux and
-Windows use O3.  See [`docs/CI.md`](docs/CI.md#host-smokeyml). It also downloads the pinned `native-dawn` v0.1.6 prebuilt,
+stubs from `WC.h`.  All three `host-smoke` legs use the default O3; the macOS
+O3 archive was published on 2026-12-05 and pinned, so no platform falls back
+to O0.  See [`docs/CI.md`](docs/CI.md#host-smokeyml). It also downloads the pinned `native-dawn` v0.1.6 prebuilt,
 verifies its SHA-256, and links it; `-DWEBLOX_DAWN_PREBUILT=OFF` builds without
 WebGPU. A passing smoke test prints `SMOKE_OK`.
 
@@ -49,13 +49,13 @@ leaves `libwebgpu_dawn` external; `build-host.yml` passes
 
 `WEBLOX_ENGINE_OPT=auto` (the default) picks O3 for `prebuilt` and O0 for
 `source`; both modes accept an explicit O0/O1/O2/O3. Shipped bundles are built
-at O3 by `build-engine.yml`. The 0.749 O3 archives exist for Linux
-(97,517,327 B, SHA-256 `6053487e…`) and Windows (103,342,482 B, `0ef11079…`)
-and their extracted `WC.h` hashes to `5f58ea91…`, the same module as the
-generated C. macOS O3 is unpublished: the 2026-12-04 rebuild (run
-`47445526632`) failed its linux-x64 compile, and no macOS asset was published.
-Until one is, `prebuilt` falls back to the next published level (O2, then O1,
-then O0) instead of downloading the incompatible 1ef archive. The O0 archives remain for the debug loop. A host
+at O3 by `build-engine.yml`. The 0.749 O3 archives exist for all three
+platforms — Linux (97,517,327 B, SHA-256 `6053487e…`), macOS (120,740,121 B,
+`95621875…`) and Windows (136,035,737 B, `82c82e2d…`) — and every extracted
+`WC.h` hashes to `5f58ea91…`, the same module as the generated C. macOS's was
+published on 2026-12-05 by run `47445526632`, whose Linux leg failed before
+publishing; Linux keeps the 2026-12-03 archive. The O0 archives remain for the
+debug loop. A host
 built with `build-o3` (`cmake -S . -B build-o3`, default `auto`) boots to
 `SMOKE_OK mem=4294967296`, `startup_ms=552`, `join: initialized dm` and exits
 0.
@@ -169,19 +169,24 @@ instead of submitting an invalid command buffer. `xwd -id <client>` captures
 the window; `xwd -root` still fails with `BadMatch` on this display.
 
 The 0.749 O3 rebuild (run `47445526632`, head `f7c9267`) ended **`failure`** at
-2026-12-05T02:05:15Z: the `linux-x64` leg failed its **Compile engine objects**
-step after 1h12m, while `macos-arm64` and `windows-x64` succeeded. The job's
-only annotation is `The hosted runner lost communication with the server`; its
-log is empty even with an authenticated `gh run view --job 145433991524`, so
-the runner died before uploading and the compile state at the disconnect is
-unknown. Archive, Package and Publish were skipped. No pin changed: Linux and
-Windows keep the 2026-12-03 O3 archives (`6053487e…` / `0ef11079…`), and macOS
-still has none.
+2026-12-05T02:05:15Z because its `linux-x64` leg died in **Compile engine
+objects** after 1h12m. The job's only annotation is `The hosted runner lost
+communication with the server`; its log is empty even with an authenticated
+`gh run view --job 145433991524`, so the runner died before uploading and the
+compile state at the disconnect is unknown. The matrix did **not** cancel the
+other legs (`fail-fast: false`, and Publish is a per-job step): `macos-arm64`
+and `windows-x64` finished and published
+`engine-macos-arm64-static-o3.tar.zst` (120,740,121 B, 02:05:04Z) and
+`engine-windows-x64-static-o3.tar.zst` (136,035,737 B, 00:38:43Z). Both were
+downloaded, hashed and pinned; their `WC.h` matches `5f58ea91…`. Linux keeps
+the 2026-12-03 archive (`6053487e…`); only a `platforms=linux-x64` rerun
+remains.
 
-One open runtime crash: one session died after 52 s of gameplay with
-`FatalRuntimeError (RSL - panic: 4472ae0-Event,10)` while the player was moving
-(`W`/`A`/`D`/`S`); an untouched 82 s run survived. Not yet diagnosed, and the
-host has no O3 build to compare against.
+One open runtime crash: two sessions died with `FatalRuntimeError (RSL -
+panic: 4472ae0-Event,10)` after `join: initialized dm` — one at 52 s while the
+player was moving, one at 118 s untouched — while other 50–85 s runs survived.
+The timing varies, so it is neither a fixed timer nor input alone. Not yet
+diagnosed, and no O3 host has been run on it.
 
 ### WebGPU decode fixes before the visible frame (2026-12-05, superseded)
 
@@ -414,10 +419,9 @@ pin) and `build-749` extracts `engine-linux-x64-static-o0.tar.zst`
 2026-12-04 runtime rebuild), and their executables measure **375,194,368 B**
 and **984,010,672 B**. The 296,473,616 B executable in `docs/ENGINE.md` is the
 `1ef` O3 one. The macOS leg of run `47145531396` was cancelled before it
-started, so there was no 0.749 O3 archive for macOS. The 2026-12-04 rebuild
-(run `47445526632`) failed at `Compile engine objects` on linux-x64
-(`macos-15` and `windows-2022` succeeded), so there is still no macOS O3 pin
-and `prebuilt` falls back to O0. See
+started; run `47445526632` published the macOS O3 archive on 2026-12-05
+(`95621875…`), so it is now pinned even though that run's Linux leg failed.
+See
 [`docs/ENGINE.md`](docs/ENGINE.md#where-the-wasm-comes-from).
 
 ### The SignalR upgrade needs the cookie, and the engine still sends nothing
@@ -800,10 +804,9 @@ SHA-256
 `5f58ea913cfc33bf4177acfa8104ab83c299eb4e539714c418bb6fd5009e2a39`, which is
 the 0.749 `WC_H_SHA256` pin. They are the same module as
 `generated-c.tar.zst` and are pinned in `deps/pins.env`; `prebuilt` with
-`-DWEBLOX_ENGINE_OPT=O0` selects them. The O3 O0/O3 pair is now complete:
-Linux and Windows O3 archives exist with the hashes in `deps/pins.env`, so
-`WEBLOX_ENGINE_OPT=O3` is the default shipping choice; only the macOS O3
-archive is missing (its leg of run `47145531396` was cancelled).
+`-DWEBLOX_ENGINE_OPT=O0` selects them. The O0/O3 pair is now complete on all
+three platforms: macOS O3 was published on 2026-12-05 (`95621875…`) and is
+pinned, so `WEBLOX_ENGINE_OPT=O3` is the default shipping choice everywhere.
 
 The 0.749 header leaves **0 generated stubs** (see the import audit below).
 0.749 also changed `rbx_opfs_install_helpers` from two `u32` arguments to
@@ -1264,10 +1267,10 @@ are not.** The 1ef `-o0` assets carry `include/WC.h` 233,354 B / 4,366 lines /
 `46934440397`; all rebuilt 2026-12-04, run `47441818668`) and its header is
 290,078 B / `5f58ea91…`, exactly
 `WC_H_SHA256`, so it is the same module as the pinned generated C. An O0-vs-O3
-timing on 0.749 uses the published 0.749 O3 archive on linux-x64 or windows-x64.
-macOS has no 0.749 O3 archive, so that platform's fair A/B is still
-`prebuilt -DWEBLOX_ENGINE_OPT=O0` against `source -DWEBLOX_ENGINE_OPT=O0` on
-the same host objects.
+timing on 0.749 uses the published O3 archive on any of the three platforms.
+macOS's O3 archive appeared on 2026-12-05, but no A/B has been measured there;
+the only measured fair comparison is still `prebuilt -DWEBLOX_ENGINE_OPT=O0`
+against `source -DWEBLOX_ENGINE_OPT=O0` on the same host objects.
 
 ### The host is now a package
 

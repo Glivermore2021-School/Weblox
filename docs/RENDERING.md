@@ -341,20 +341,20 @@ These were fixed earlier on 2026-12-05 and are still in the path:
   ([ShaderModule], [EntryPoint "main"]) is not present in the VertexState`
   (five occurrences, then `Invalid RenderPipeline`). It did not stop the scene,
   but that variant does not draw.
-- One session died after 52 s of gameplay with `FatalRuntimeError (RSL -
-  panic: 4472ae0-Event,10)` while the player was moving (`W`/`A`/`D`/`S`),
-  after `join: initialized dm` and ~34 s of play; the host printed `RBXCRASH`
-  and exited. An untouched 82 s run survived, so the correlation is with input
-  or with a job it starts, not with elapsed time. Not diagnosed yet.
+- Two sessions died with `FatalRuntimeError (RSL - panic: 4472ae0-Event,10)`
+  after `join: initialized dm`: one at 52 s while the player moved
+  (`W`/`A`/`D`/`S`), one at 118 s with no input at all. Other runs of 50–85 s
+  survived, so the timing varies and it is neither a fixed timer nor input
+  alone; the host printed `RBXCRASH` and exited. Not diagnosed yet.
 - `WEBLOX_PRESENT_CLEAR=1` (solid-colour present test), `WEBLOX_GPU_TRACE=1`
   (pass/draw/window sizes), `WC_WINDOW_SIZE=WxH` (initial window size) and
   `WC_WT_DUMP_DIR=<dir>` (QUIC vs ring stream dumps) are the diagnostics added
   with these findings; all are opt-in.
 
-The 0.749 O3 rebuild (run `47445526632`) ended `failure` at
-2026-12-05T02:05:15Z: the `linux-x64` leg failed **Compile engine objects**
-after 1h12m; `macos-arm64` and `windows-x64` succeeded. The job's only
-annotation is `The hosted runner lost communication with the server`, and its
-log is empty even authenticated, so the runner died before uploading; the
-compile state at disconnect is unknown and Archive/Package/Publish were
-skipped. Existing O3 pins are unchanged; macOS still has no O3 archive.
+The 0.749 O3 rebuild (run `47445526632`) ended `failure` only because its
+`linux-x64` leg died in **Compile engine objects** after 1h12m (annotation:
+`The hosted runner lost communication with the server`; the log never uploaded).
+The other legs were not cancelled (`fail-fast: false`, per-job Publish):
+`macos-arm64` published O3 at 02:05:04Z and `windows-x64` at 00:38:43Z. Both
+assets were downloaded, hashed and pinned (`95621875…` / `82c82e2d…`, `WC.h`
+`5f58ea91…`). Linux keeps `6053487e…` until a `platforms=linux-x64` rerun.

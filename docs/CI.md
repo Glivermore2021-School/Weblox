@@ -44,9 +44,10 @@ the full Chocolatey `openssl` package pinned as
 `OPENSSL_ROOT_DIR`, which `FindOpenSSL` reads from the environment.
 The macOS leg passes `install-lld: 'true'` because the static link needs
 `ld64.lld`; see [`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for
-why.  All three legs use the default O3; CMake falls back to the next published
-level (O2, O1, then O0) when a platform has no O3 (macOS until its O3 rebuild is
-published), never to an unpinned bundle.  Measured 2026-12-04: the `macos-15` leg of build-engine run
+why.  All three legs use the default O3; macOS's 0.749 O3 archive was published
+on 2026-12-05, so no fallback is expected.  CMake still falls back to the next
+published level (O2, O1, then O0) when a platform has no O3, never to an
+unpinned bundle.  Measured 2026-12-04: the `macos-15` leg of build-engine run
 47435430012 acquired a runner and started its steps (it then skipped because
 the dispatch selected `platforms=linux-x64`), unlike the macOS leg of run
 47145531396, which was cancelled before starting.  Whether the pinned
@@ -345,6 +346,12 @@ and returns invalid GL values rather than fabricated capabilities when an entry
 point is missing.
 
 ## Pinned runner images, measured
+
+`build-engine.yml` keeps `fail-fast: false`, and Publish is a per-job step, so
+a leg that dies does not cancel or block the others: run `47445526632` lost its
+linux-x64 runner but macOS still published `engine-macos-arm64-static-o3.tar.zst`
+and Windows republished O3.  Re-running only the failed platform
+(`platforms=linux-x64`) is enough to finish the set.
 
 The matrices run `ubuntu-24.04`, `macos-15` (arm64) and `windows-2022`;
 `generate-c.yml` uses `ubuntu-24.04`. On those images `host-smoke` run

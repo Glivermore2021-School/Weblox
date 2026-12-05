@@ -51,12 +51,12 @@ pinned in `deps/pins.env`. The import audit leaves
 `emscripten_get_visibility_status` and
 `emscripten_set_visibilitychange_callback_on_thread`) are implemented. The two
 WebTransport probe imports are implemented. The 0.749 O3 archives exist for
-linux-x64 (**97,517,327 B**, SHA-256 `6053487e…`) and windows-x64
-(**103,342,482 B**, `0ef11079…`); the macOS leg of run `47145531396` was
-cancelled before it started (`The job was not acquired by Runner of type hosted`),
-so macOS O3 is not published; `prebuilt` falls back to the next published
-level (O2, O1, then O0) instead of downloading the incompatible 1ef archive. Every published 0.749
-archive carries `WC.h` `5f58ea91…`, so any of them pairs with this header.
+all three platforms: linux-x64 (**97,517,327 B**, SHA-256 `6053487e…`),
+macos-arm64 (**120,740,121 B**, `95621875…`) and windows-x64
+(**136,035,737 B**, `82c82e2d…`). macOS's was published by run `47445526632`
+on 2026-12-05; that run's Linux leg died with the hosted runner, so Linux keeps
+the 2026-12-03 archive from run `47145531396`. Every published 0.749 archive
+carries `WC.h` `5f58ea91…`, so any of them pairs with this header.
 
 **Dispatch 0.749 builds with `--ref engine/aef21dbb`.** `host-c` still pins
 `version-1ef59424f70d4932`, so a `workflow_dispatch` without `--ref` checks out
@@ -474,9 +474,10 @@ with **0** GPU names, the 13-argument `rbx_wasm_rna_connect_js`, no
 `47441818668` on 2026-12-04) carry `include/WC.h` 290,078 B / `5f58ea91…`, which is exactly
 the 0.749 pin, so they are a valid half of an A/B on that generation.
 
-A 0.749 A/B uses the published 0.749 O3 archive on linux-x64 or windows-x64.
-macOS has no 0.749 O3 archive, so that platform's fair comparison is
-prebuilt-O0 against `source -DWEBLOX_ENGINE_OPT=O0` on the same host objects.
+A 0.749 A/B uses the published 0.749 O3 archive on any of the three platforms.
+macOS's O3 archive appeared on 2026-12-05 but no A/B has been measured there;
+the only measured fair comparison is still prebuilt-O0 against
+`source -DWEBLOX_ENGINE_OPT=O0` on the same host objects.
 
 ```
 cmake -S . -B build-o3 -DCMAKE_BUILD_TYPE=Release
@@ -538,8 +539,8 @@ cmake --build build-prebuilt-o0 -j
 A bare `prebuilt` configure on this branch pins 0.749
 (`version-aef21dbbee1e453e`) and selects the 0.749 O3 archive, so it passes the
 `WC.h` check; the 0.749 O0 build above is the debugging path, not the only one.
-macOS is the exception: no 0.749 O3 archive is published yet, so a bare
-configure there falls back to the pinned O0 archive.
+All three platforms now select the 0.749 O3 archive; macOS's was published on
+2026-12-05 and pinned.
 
 Do not ship a `source` build: the O0 development executable was **962 MB**
 because unoptimised generated C plus whole-archive is ~1.1 GB of object code;
