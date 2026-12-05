@@ -50,12 +50,14 @@ leaves `libwebgpu_dawn` external; `build-host.yml` passes
 `WEBLOX_ENGINE_OPT=auto` (the default) picks O3 for `prebuilt` and O0 for
 `source`; both modes accept an explicit O0/O1/O2/O3. Shipped bundles are built
 at O3 by `build-engine.yml`. The 0.749 O3 archives exist for all three
-platforms — Linux (97,517,327 B, SHA-256 `6053487e…`), macOS (120,740,121 B,
+platforms — Linux (126,355,803 B, SHA-256 `3de3e78f…`), macOS (120,740,121 B,
 `95621875…`) and Windows (136,035,737 B, `82c82e2d…`) — and every extracted
-`WC.h` hashes to `5f58ea91…`, the same module as the generated C. macOS's was
-published on 2026-12-05 by run `47445526632`, whose Linux leg failed before
-publishing; Linux keeps the 2026-12-03 archive. The O0 archives remain for the
-debug loop. A host
+`WC.h` hashes to `5f58ea91…`, the same module as the generated C. All three
+were built on 2026-12-05: macOS and Windows by run `47445526632`, whose Linux
+leg lost its runner, then Linux by the `platforms=linux-x64` rerun
+`47473647819` (2 h 6 m 46 s). The O0 archives remain for the debug loop. The
+compiler is not pinned, and the two Linux O3 builds show it — see
+[`docs/ENGINE.md`](docs/ENGINE.md#the-toolchain-is-not-pinned). A host
 built with `build-o3` (`cmake -S . -B build-o3`, default `auto`) boots to
 `SMOKE_OK mem=4294967296`, `startup_ms=552`, `join: initialized dm` and exits
 0.
@@ -178,9 +180,15 @@ other legs (`fail-fast: false`, and Publish is a per-job step): `macos-arm64`
 and `windows-x64` finished and published
 `engine-macos-arm64-static-o3.tar.zst` (120,740,121 B, 02:05:04Z) and
 `engine-windows-x64-static-o3.tar.zst` (136,035,737 B, 00:38:43Z). Both were
-downloaded, hashed and pinned; their `WC.h` matches `5f58ea91…`. Linux keeps
-the 2026-12-03 archive (`6053487e…`); only a `platforms=linux-x64` rerun
-remains.
+downloaded, hashed and pinned; their `WC.h` matches `5f58ea91…`. The
+`platforms=linux-x64` rerun `47473647819` finished the set on 2026-12-05:
+`engine-linux-x64-static-o3.tar.zst` **126,355,803 B**, SHA-256 `3de3e78f…`,
+linux job 03:30:52Z -> 05:37:38Z (2 h 6 m 46 s) with the other two legs skipped
+in 5-15 s. That archive is 29.6% larger than the 2026-12-03 one for the same
+`WC.h`: the 2026-12-03 objects were compiled by Ubuntu clang 21.1.8 and the
+2026-12-05 objects by 18.1.3, and all 35 members grew (522,012,496 B ->
+763,407,744 B uncompressed). Nothing pins the compiler; see
+[`docs/ENGINE.md`](docs/ENGINE.md#the-toolchain-is-not-pinned).
 
 One open runtime crash: two sessions died with `FatalRuntimeError (RSL -
 panic: 4472ae0-Event,10)` after `join: initialized dm` — one at 52 s while the
@@ -413,11 +421,13 @@ is `.cache/js-749/`: `WebClient.js` **171,077 B**, SHA-256 `c09b2ddb…` (the pi
 `b4dc7434…`, `WasmPlayer.js` 38,371 B / `6e4ae863…`) whose client version is
 unknown; both copies contain `rbx_wasm_rna_connect_js` once, so that string
 does not tell them apart. The host builds use the same generation: `build-o3`
-extracts `engine-linux-x64-static-o3.tar.zst` (stamp `6053487e…`, the 0.749 O3
-pin) and `build-749` extracts `engine-linux-x64-static-o0.tar.zst`
-(`914990cc…`, the 0.749 O0 pin at the time; Linux is now `9b769095…` after the
-2026-12-04 runtime rebuild), and their executables measure **375,194,368 B**
-and **984,010,672 B**. The 296,473,616 B executable in `docs/ENGINE.md` is the
+was built against the 2026-12-03 `engine-linux-x64-static-o3.tar.zst` (stamp
+`6053487e…`, since replaced by `3de3e78f…`) and `build-749` extracts
+`engine-linux-x64-static-o0.tar.zst` (`914990cc…`, the 0.749 O0 pin at the
+time; Linux is now `9b769095…` after the 2026-12-04 runtime rebuild), and
+their executables measure **375,194,368 B** and **984,010,672 B**. No host has
+been relinked against `3de3e78f…` yet, so the pre-linked binary size for the
+current pin is unknown. The 296,473,616 B executable in `docs/ENGINE.md` is the
 `1ef` O3 one. The macOS leg of run `47145531396` was cancelled before it
 started; run `47445526632` published the macOS O3 archive on 2026-12-05
 (`95621875…`), so it is now pinned even though that run's Linux leg failed.
@@ -2144,6 +2154,31 @@ oracle's failure mode without changing the join.
   details are in
   [docs/JOIN.md](docs/JOIN.md#datamodel-arrives-the-transport-belongs-to-the-wasmrna-worker-2026-12-04).
 
+### The Linux O3 rebuild was compiled by a different clang
+
+Added 2026-12-05. `engine-linux-x64-static-o3.tar.zst` was republished as
+126,355,803 B / `3de3e78f…` (run `47473647819`, 2 h 6 m 46 s) after run
+`47445526632` lost its Linux runner; the previous one was 97,517,327 B /
+`6053487e…` (run `47145531396`). Both carry `WC.h` `5f58ea91…`, so the 29.6%
+difference is codegen. Extracted `WC_13.o` reports **Ubuntu clang 18.1.3** for
+the new archive and **21.1.8** for the old one, and every one of the 35 objects
+grew (522,012,496 B -> 763,407,744 B uncompressed). `verify-toolchain` only
+checks that `clang` exists, so the engine's codegen follows the runner image.
+Details and the pinning fix:
+[`docs/ENGINE.md`](docs/ENGINE.md#the-toolchain-is-not-pinned).
+
+### Dawn's dynamic-load warnings on Windows are not failures
+
+Added 2026-12-05 from a reported run on a clean Windows machine: the host
+printed `DynamicLib.Open: d3dcompiler_47.dll Windows Error: 87` and
+`Couldn't load Vulkan: ... vulkan-1.dll Windows Error: 87`, then still brought
+up a D3D12 device, created the surface and passed the smoke test at
+`startup_ms=2027`. Both are libraries Dawn loads by name from the OS or the GPU
+driver, so they are outside anything this package ships or could bundle. The
+build also reports no QUIC backend on Windows. Environment details are unknown;
+see
+[`docs/HOST-PARITY.md`](docs/HOST-PARITY.md#reported-windows-run-2026-12-05).
+
 ## Known constraints
 
 - **Two Windows portability bugs, both caught by the gate.**
@@ -2164,11 +2199,11 @@ oracle's failure mode without changing the join.
 - **Generator provenance is pinned.** `deps/wabt/` is 1.0.42, and the generator
   is built from the same release tarball (`WABT_VERSION` +
   `WABT_SOURCE_SHA256`) with `tools/patches/0001..0003`; 1ef measured 342
-  imports, 336 declared, 0 missing, and 0.749 measures 349 imports with 5
-  stubs. The pinned O3 archives are the `1ef` output: their `include/WC.h`
-  hashes to `d44188d6…`, not the 0.749 `WC_H_SHA256` (`5f58ea91…`). The 0.749
-  O0 archives and generated C carry the 0.749 header. Only the retired `f807`
-  shared bundle's generator is unknown.
+  imports, 336 declared, 0 missing, and 0.749 measures 348 imports (342 `env`
+  + 6 WASI) with 0 stubs. The pinned O3 archives are 0.749 output: their
+  `include/WC.h` hashes to `WC_H_SHA256` (`5f58ea91…`), the same as the 0.749
+  O0 archives and generated C; the `1ef` archives' `d44188d6…` header is
+  retired. Only the retired `f807` shared bundle's generator is unknown.
 - **Windows engine-constant lookup was broken by the static switch (fixed).**
   `dll_constant()` in `src/main.c` called `GetModuleHandleA(
   "engine-windows-x64.dll")`, but a static build has no DLL, so every Windows

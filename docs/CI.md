@@ -351,7 +351,9 @@ point is missing.
 a leg that dies does not cancel or block the others: run `47445526632` lost its
 linux-x64 runner but macOS still published `engine-macos-arm64-static-o3.tar.zst`
 and Windows republished O3.  Re-running only the failed platform
-(`platforms=linux-x64`) is enough to finish the set.
+(`platforms=linux-x64`) is enough to finish the set, and did: run `47473647819`
+published Linux O3 in 2 h 6 m 46 s (03:30:52Z -> 05:37:38Z) while the macOS and
+Windows legs skipped in 5 s and 15 s.
 
 The matrices run `ubuntu-24.04`, `macos-15` (arm64) and `windows-2022`;
 `generate-c.yml` uses `ubuntu-24.04`. On those images `host-smoke` run
@@ -361,6 +363,12 @@ the old value: `FetchAsset.cmake` rejected the download before unpacking.
 That is the intended failure mode for a partial bump, not a runner problem.
 The macOS leg was cancelled before starting (no runner), same as the macOS O3
 leg of `build-engine` run `47145531396`.
+
+The runner label pins the OS image, and the image decides `clang`: the
+2026-12-03 Linux O3 objects were built by clang 21.1.8 and the 2026-12-05 ones
+by 18.1.3, a 29.6% archive-size difference on the same module
+([`docs/ENGINE.md`](ENGINE.md#the-toolchain-is-not-pinned)). Treat a label bump
+as a codegen bump until the compiler is pinned in `verify-toolchain`.
 
 On Windows the same run printed `ngtcp2 TLS backend unavailable; connect()
 reports an error` while configuring the nested ngtcp2, so the Windows host

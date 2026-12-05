@@ -3,9 +3,10 @@
 The engine is the official Roblox WebClient compiled from WebAssembly to C by
 `wasm2c`, then to a native library. The host links it and never edits it.
 
-> **Build scope.** Numbers in this file name the build they came from (`1ef` is
-> the current pin; `f807` is retired). A client update changes imports, sizes,
-> timings and sometimes the opt-level floor; re-measure, do not scale.
+> **Build scope.** Numbers in this file name the build they came from
+> (`aef21dbb`, 0.749, is the current pin; `1ef` and `f807` are retired). A
+> client update changes imports, sizes, timings and sometimes the opt-level
+> floor; re-measure, do not scale.
 
 Everything here is addressed by **`version-<clientVersionUpload>-RobloxWebClient`**
 — the exact upstream client build. A library and the wasm it came from can
@@ -51,12 +52,16 @@ pinned in `deps/pins.env`. The import audit leaves
 `emscripten_get_visibility_status` and
 `emscripten_set_visibilitychange_callback_on_thread`) are implemented. The two
 WebTransport probe imports are implemented. The 0.749 O3 archives exist for
-all three platforms: linux-x64 (**97,517,327 B**, SHA-256 `6053487e…`),
+all three platforms: linux-x64 (**126,355,803 B**, SHA-256 `3de3e78f…`),
 macos-arm64 (**120,740,121 B**, `95621875…`) and windows-x64
-(**136,035,737 B**, `82c82e2d…`). macOS's was published by run `47445526632`
-on 2026-12-05; that run's Linux leg died with the hosted runner, so Linux keeps
-the 2026-12-03 archive from run `47145531396`. Every published 0.749 archive
-carries `WC.h` `5f58ea91…`, so any of them pairs with this header.
+(**136,035,737 B**, `82c82e2d…`). macOS and Windows were published by run
+`47445526632` on 2026-12-05, whose Linux leg died with the hosted runner; the
+`platforms=linux-x64` rerun `47473647819` published Linux the same day (linux
+job 03:30:52Z -> 05:37:38Z, 2 h 6 m 46 s, the other legs skipped in 5-15 s).
+Every published 0.749 archive carries `WC.h` `5f58ea91…`, so any of them pairs
+with this header. The Linux archive grew from 97,517,327 B (2026-12-03) to
+126,355,803 B for that same header; see
+[the toolchain note](#the-toolchain-is-not-pinned).
 
 **Dispatch 0.749 builds with `--ref engine/aef21dbb`.** `host-c` still pins
 `version-1ef59424f70d4932`, so a `workflow_dispatch` without `--ref` checks out
@@ -69,8 +74,10 @@ held five assets — O0 for linux/macos/windows, `generated-c.tar.zst`,
 `gh workflow run build-engine.yml --ref engine/aef21dbb -f opt=O3 -f publish=true -f force=true -f platforms=all`;
 run `47145531396` started on that ref at 2026-12-03T16:01:07Z. Its macOS leg was
 cancelled before it started: `The job was not acquired by Runner of type hosted
-even after multiple attempts` (runner capacity). Retry it with
-`gh run rerun 47145531396 --failed` after the other legs finish. The build only
+even after multiple attempts` (runner capacity). The set was finished later by
+`47445526632` (macOS) and the `platforms=linux-x64` rerun `47473647819` (Linux);
+a cancelled leg can still be retried with `gh run rerun 47145531396 --failed`.
+The build only
 compiles objects and runs `llvm-ar`; cross-building the Mach-O archive on an
 Ubuntu runner is possible in principle, but needs a macOS SDK/sysroot and has
 not been attempted. The build lever to take for the O3 run is `opt=O3,
@@ -629,6 +636,36 @@ The short version:
 7. re-check the 19 named exports (there are no `f<number>` hooks)
 8. run `host-smoke` (Linux, Windows, macOS); all three legs must pass,
    re-running the macOS job if it is cancelled before it starts
+
+## The toolchain is not pinned
+
+Added 2026-12-05. `verify-toolchain` only checks that `clang` exists, and
+`build-engine.yml` compiles with whatever `clang` the runner image ships. The
+two Linux O3 archives for the same 0.749 module prove that is not a fixed
+compiler:
+
+| `engine-linux-x64-static-o3.tar.zst` | Built | `clang` in `WC_13.o` `.comment` |
+| --- | --- | --- |
+| 126,355,803 B, `3de3e78f…` | 2026-12-05, run `47473647819` | Ubuntu clang 18.1.3 (1ubuntu1) |
+| 97,517,327 B, `6053487e…` | 2026-12-03, run `47145531396` | Ubuntu clang 21.1.8 (6ubuntu1) |
+
+Both carry `WC.h` `5f58ea91…`, so the 29.6% compressed size difference is
+codegen, not a different module: all 35 members grew, and the archive is
+522,012,496 B -> 763,407,744 B uncompressed (`ar tv` on the extracted archives,
+2026-12-05).
+
+The compiler-relevant change between the two runs is the runner label:
+`ubuntu-latest` became `ubuntu-24.04` in `57e3487`. That is a correlation, not
+a proven cause; the run's own `clang --version | head -1` line is where to
+confirm it. Either way an engine archive depends on the image of the day, which
+is not what [`docs/RELEASE.md`](RELEASE.md) promises: the published archive
+holds only `include/WC.h` and `lib/libwebloxengine.a`, with no `meta.json` and
+no recorded toolchain (measured 2026-12-05).
+
+To pin it: select `CC` explicitly in `verify-toolchain` (install
+`clang-<major>` when the image lacks it), fail on a version that differs from a
+`pins.env` entry, and write that version into the archive. Until then, compare
+engine builds only within one image.
 
 ## Resolved questions
 

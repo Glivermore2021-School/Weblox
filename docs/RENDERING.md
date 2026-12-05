@@ -357,4 +357,6 @@ The 0.749 O3 rebuild (run `47445526632`) ended `failure` only because its
 The other legs were not cancelled (`fail-fast: false`, per-job Publish):
 `macos-arm64` published O3 at 02:05:04Z and `windows-x64` at 00:38:43Z. Both
 assets were downloaded, hashed and pinned (`95621875…` / `82c82e2d…`, `WC.h`
-`5f58ea91…`). Linux keeps `6053487e…` until a `platforms=linux-x64` rerun.
+`5f58ea91…`). The `platforms=linux-x64` rerun, `47473647819`, published the Linux
+O3 archive on 2026-12-05 (126,355,803 B, `3de3e78f…`, 2 h 6 m 46 s), so all
+three O3 pins are current.

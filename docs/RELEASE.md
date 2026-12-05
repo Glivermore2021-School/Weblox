@@ -18,10 +18,9 @@ and tested against in its `meta.json`, so the pairing is never ambiguous.
 ## Artifacts, per platform
 
 ```
-engine-linux-x64.tar.zst
+engine-linux-x64-static-o3.tar.zst
   include/WC.h
-  lib/libwebloxengine.a
-  meta.json                  # client version, wasm sha256, ABI, toolchain
+  lib/libwebloxengine.a      # webloxengine.lib on Windows
 
 host-linux-x64.tar.zst
   include/weblox/*.h
@@ -32,6 +31,12 @@ host-linux-x64.tar.zst
 weblox-linux-x64.tar.zst
   bin/weblox                 # pre-linked, dependencies inside
 ```
+
+> **Measured 2026-12-05:** the engine archive (`3de3e78f…`) contains exactly
+> those two files. No published engine archive carries a `meta.json`, so the
+> "record the toolchain" rule below is not implemented yet: the compiler
+> appears only in the run log, and it is not pinned
+> ([`docs/ENGINE.md`](ENGINE.md#the-toolchain-is-not-pinned)).
 
 macOS swaps `.a` for `.a` + conventions (`libwebloxengine.a`, `.dylib` dropped),
 Windows uses `webloxengine.lib` / `webloxhost.lib`. **Static only** — no shared

@@ -154,6 +154,35 @@ Each leg configures, builds, runs `ctest`, installs, packages, and checks the
 installed headers against the `.pc` before uploading. The artifacts are
 workflow artifacts; nothing was published.
 
+### Reported Windows run (2026-12-05)
+
+A report from a Windows machine running `weblox.exe` out of a local
+`host-aef\build` tree (not the packaged tarball; Windows version, GPU and
+driver unknown) shows two dynamic loads failing while the client still works
+(excerpt of the reported output):
+
+```
+Error: DynamicLib.Open: d3dcompiler_47.dll Windows Error: 87
+    at EnsureFXC (native-dawn ... PlatformFunctions.cpp:119)
+Warning: Couldn't load Vulkan: DynamicLib.Open: vulkan-1.dll Windows Error: 87
+    at operator () (native-dawn ... BackendVk.cpp:368)
+Warning: Forcing toggle "use_d3d12_render_pass" to 0 when it was 1
+[gpu] WebGPU instance/adapter/device ready (handle=1)
+[gpu] surface created
+[window] SDL3 GLES window 1280x720 ready
+[wt] QUIC backend (ngtcp2 + nghttp3 + TLS required) not implemented
+SMOKE_OK mem=4294967296
+BENCH startup_ms=2027 preinit_ms=2011 instantiate_ms=15
+```
+
+Both failures are libraries Dawn loads **by name at runtime**:
+`d3dcompiler_47.dll` ships with Windows and `vulkan-1.dll` comes with the GPU
+driver. Neither is shipped by this project, so bundling or statically linking
+our own dependencies cannot change either line. D3D12 still came up and the
+smoke test passed at 2.0 s startup; the Vulkan line only means Dawn did not use
+that backend. Not reproduced here. The same build reports no QUIC backend — see
+`docs/CI.md` for the Windows WebTransport TLS configure line.
+
 ### What is still open
 
 - **Third-party libraries are the consumer's.** `weblox.pc` names SDL3, curl,
