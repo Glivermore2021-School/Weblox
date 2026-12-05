@@ -212,17 +212,6 @@ static int stack_save_enabled(void) {
   return cached;
 }
 
-/* Worker roots are excluded by default.  Enabling save/restore for them made
- * every worker start routine panic in the engine's Rust code
- * (f996 -> f1000 -> f153221, "unreachable", measured 2026-12-05).  The switch
- * exists so that panic can be reproduced and bisected without a rebuild; the
- * main thread is the one whose parked root `weblox_http_pump` overwrites. */
-static int stack_save_workers(void) {
-  static int cached = -1;
-  if (cached < 0) cached = getenv("WC_FIB_STACK_SAVE_WORKERS") ? 1 : 0;
-  return cached;
-}
-
 static void save_guest_stack(weblox_fiber* fiber) {
   if (!stack_save_enabled()) return;
   // Engine guest fibers (root == 0) get their own window from
@@ -230,7 +219,15 @@ static void save_guest_stack(weblox_fiber* fiber) {
   // overlaps them.  A root runs on the thread's main stack, whose top is also
   // where host callbacks allocate: that is the window that must be preserved.
   if (!fiber || !fiber->root || !fiber->co || !fiber->inst) return;
-  if (!weblox_fiber_on_main_thread() && !stack_save_workers()) return;
+  // Workers are not copied.  The engine itself writes into a parked worker
+  // root's frame: measured 2026-12-05, a root suspended with 112 live bytes
+  // had 12 bytes at frame offset 36 rewritten with two pointers into the
+  // running fiber's stack window, and copying the pre-suspend bytes back over
+  // them made the resumed start routine trap `unreachable` in Rust
+  // (f996 -> f1000 -> f153221).  Copying out without copying back left the run
+  // healthy (join, 10 HTTP requests in 8 s, zero traps), so a worker root's
+  // stack is engine-owned while parked, not host scratch space.
+  if (!weblox_fiber_on_main_thread()) return;
   if (fiber->dead || fiber->state == FSTATE_DEAD) return;
   u32 sp = w2c_WebClient_get_stack_ptr(fiber->inst);
   u32 base = fiber->guest.base;
@@ -258,7 +255,9 @@ static void save_guest_stack(weblox_fiber* fiber) {
 static void restore_guest_stack(weblox_fiber* fiber) {
   if (!stack_save_enabled()) return;
   if (!fiber || !fiber->root || !fiber->saved_len || !fiber->inst) return;
-  if (!weblox_fiber_on_main_thread() && !stack_save_workers()) return;
+  // Same rule as save_guest_stack(): only the main thread's parked roots are
+  // repaired, because only they are overwritten by host-invoked engine calls.
+  if (!weblox_fiber_on_main_thread()) return;
   unsigned char* dst = guest_ptr(fiber->saved_sp, fiber->saved_len);
   if (dst && fiber->saved_stack)
     memcpy(dst, fiber->saved_stack, fiber->saved_len);
@@ -412,7 +411,7 @@ static void report_trap(weblox_fiber* fiber, wasm_rt_trap_t trap) {
   }
   fprintf(stderr, "[fib] wasm trap %s (%d) on %s key=%u fn=%u inst=%p\n",
           wasm_rt_strerror(trap), (int)trap, fiber->root ? "root" : "guest",
-          fiber->key, fiber->fn, (void*)fiber->inst);
+          fiber->key, (unsigned)(uintptr_t)fiber->fn, (void*)fiber->inst);
 }
 
 static void guest_body(mco_coro* co) {

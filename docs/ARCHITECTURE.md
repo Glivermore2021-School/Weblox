@@ -71,8 +71,9 @@ browser normally provides. Here it is emulated:
   Without this the host's HTTP pump, running engine code on the host stack
   between turns, overwrote a parked root's task boxes and the next
   `call_indirect` read a string as a funcref index. Worker roots are not
-  stack-copied: doing so made the engine's Rust start routine hit
-  `unreachable` (see `docs/RENDERING.md`).
+  stack-copied: the engine writes into a parked worker frame (12 bytes at
+  offset 36), so restoring it made the Rust start routine hit `unreachable`
+  (see `docs/RENDERING.md`).
 - `atomics.c` / `futex.c` — wait/notify on SDL3 atomics. The old `f807`
   generated C ships no-op stubs; `tools/make_overlay.py` redirects them through
   a clang VFS overlay. The new `1ef` header declares the functions and

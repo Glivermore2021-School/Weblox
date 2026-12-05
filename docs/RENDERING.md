@@ -282,11 +282,14 @@ shows the full frame; `xwd -root` still fails with `BadMatch` on this display.
    bytes to host memory on every suspend and restores them on resume (the JSPI
    contract). `capture_guest()` only updates the stack pointer; `base`/`end`
    are fixed when a fiber is created, because the instance's `g7`/`g6` describe
-   whichever window is currently installed. Worker roots are excluded: saving
-   and restoring them made every worker start routine panic in the engine's
-   Rust code (`f996 -> f1000 -> f153221`, unreachable; reproduce with
-   `WC_FIB_STACK_SAVE_WORKERS=1`); the cause is unknown and is listed under
-   open issues.
+   whichever window is currently installed. Worker roots are excluded: the
+   engine writes into a parked worker root's frame itself (measured 2026-12-05:
+   12 bytes at frame offset 36, rewritten with pointers into the running
+   fiber's stack window), so copying the pre-suspend bytes back over them made
+   every worker start routine panic (`f996 -> f1000 -> f153221`, unreachable).
+   Copying out without copying back left the run healthy (join, 10 HTTP
+   requests in 8 s, zero traps), so a worker root's stack is engine-owned while
+   parked.
 2. **The GL swap covered the Vulkan image.** `main.c` calls
    `weblox_window_present()` every turn, and that called `SDL_GL_SwapWindow`
    even when the engine had presented through WebGPU. The GL drawable stayed at
@@ -336,13 +339,6 @@ These were fixed earlier on 2026-12-05 and are still in the path:
 
 ### Open issues
 
-- Saving a **worker** root's stack breaks every worker: with
-  `WC_FIB_STACK_SAVE_WORKERS=1`, a 70 s place-1818 run logged eight
-  `unreachable` traps on worker roots, made 3 HTTP requests and never joined;
-  the same run without the switch joined and made 51 HTTP requests. The
-  earlier Rust panic (`f996 -> f1000 -> f153221`, line 546/545) is one form of
-  this failure. Worker roots are therefore not stack-protected across worker
-  mailbox pumps. The main thread, where `weblox_http_pump` runs, is protected.
 - Dawn rejects one pipeline variant: `Vertex attribute slot 11 used in
   ([ShaderModule], [EntryPoint "main"]) is not present in the VertexState`
   (five occurrences, then `Invalid RenderPipeline`). It did not stop the scene,

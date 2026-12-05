@@ -208,11 +208,15 @@ linked against the vendored runtime traps `UNALIGNED` then `OOB` through
 `wasm_rt_impl_try`, sees the hook fire once per trap, and prints
 `TRAP_TEST_OK`.
 
-**The pinned archives still carry the 2026-12-03 runtime.** O0 (2026-12-04) and
-O3 (2026-12-05) were built before this change, so prebuilt mode still ignores
-unaligned atomics; `source` is the faithful one until `build-engine`
-republishes them. A prebuilt run that prints `[trap] unaligned atomic ignored`
-is running the archive's old runtime, not this host.
+**O0 is rebuilt; O3 is not yet.** Run 47564877381 (2026-12-05, 1 h 17 m)
+republished all three O0 archives with this runtime: the Linux
+`rt-wasm-rt-impl.o` references `weblox_wasm_trap_notify` and no longer contains
+the old `unaligned atomic ignored` string, and every archive's `WC.h` hashes to
+`WC_H_SHA256`. The O3 archives still predate the change, and O3 is what a
+prebuilt build selects by default, so a prebuilt run can still ignore an
+unaligned atomic; `WEBLOX_ENGINE_OPT=O0` selects the rebuilt ones. A run that
+prints `[trap] unaligned atomic ignored` is running an old archive's runtime,
+not this host.
 
 ### Chrome is the only oracle, and engine updates have a diff tool (2026-12-05)
 
@@ -226,19 +230,22 @@ older archive header (`233,354 B`, `112c40e4…`) against 0.749 (`290,078 B`,
 `5f58ea91…`): imports 272 → 342 (+70, −0), named exports 50 → 86. That is the
 surface change in one command.
 
-### Worker roots stay out of fiber stack save by default (2026-12-05)
+### Worker roots are not stack-copied, and the reason is measured (2026-12-05)
 
-`WC_FIB_STACK_SAVE_WORKERS=1` re-enables saving and restoring a worker root's
-guest stack. It is off by default because it breaks every worker: a 70 s
-place-1818 run with the switch on logged eight
-`[fib] wasm trap Unreachable instruction executed (5) on root key=0
-fn=1293953554` lines, made 3 HTTP requests and never reached the join; the same
-run without it joined (`join: initialized dm`) and made 51 HTTP requests, with
-zero traps. `WC_FIB=1` adds `tid=` to the save/restore lines, so the worker
-window is visible. The earlier Rust panic (`f996 -> f1000 -> f153221`) is
-another form of the same failure; the flag exists to reproduce it without a
-rebuild. The main thread, where `weblox_http_pump` overwrites a parked root's
-task boxes, is always protected.
+Only a main-thread root's live stack is copied out on suspend and back on
+resume. A worker root is left alone because the engine writes into its parked
+frame: with the copy-back enabled, every worker root had exactly **12 bytes at
+frame offset 36** rewritten while it was suspended, with values that pointed
+into the running fiber's stack window, and the resumed start routine trapped
+`unreachable` in Rust (`f996 -> f1000 -> f153221`). Copying out without copying
+back left the same 8 s place-1818 run healthy — join reached, 10 HTTP requests,
+zero traps — so the worker's suspended stack is engine-owned, not host scratch
+space. A 70 s run with the old copy-back logged eight traps on worker roots,
+3 HTTP requests and no join; the default run joined with 51 requests and zero
+traps. The diagnostic switch was removed; restoring the guard in
+`save_guest_stack()`/`restore_guest_stack()` reproduces it after a rebuild.
+The main thread, where `weblox_http_pump` overwrites a parked root's task
+boxes, is the one that needs the copy.
 
 ### The client has a CLI, and the host has no version (2026-12-05)
 
@@ -378,8 +385,9 @@ Three independent bugs produced the black window; each is detailed in
    suspend and back on resume (JSPI semantics) for **main-thread roots**, and a
    fiber keeps the `base`/`end` window it was created with instead of
    inheriting whichever window is currently installed. Worker roots are
-   excluded: saving them made every worker start routine panic in the engine's
-   Rust code (`f996 -> f1000 -> f153221`, unreachable); the cause is unknown.
+   excluded: the engine writes into their parked frame (measured: 12 bytes at
+   offset 36), so copying the pre-suspend bytes back made every worker start
+   routine panic in Rust (`f996 -> f1000 -> f153221`, unreachable).
 2. **The GL swap covered the Vulkan image.** `main.c` calls
    `weblox_window_present()` every turn, which called `SDL_GL_SwapWindow` even
    in WebGPU mode. The GL drawable stayed at the initial 1280 width, so it
