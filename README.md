@@ -208,8 +208,9 @@ linked against the vendored runtime traps `UNALIGNED` then `OOB` through
 `wasm_rt_impl_try`, sees the hook fire once per trap, and prints
 `TRAP_TEST_OK`.
 
-**O0 is rebuilt; O3 is not yet.** Run 47564877381 (2026-12-05, 1 h 17 m)
-republished all three O0 archives with this runtime: the Linux
+**O0 is rebuilt; O3 is not yet.** Run 47564877381 (2026-12-05, 17 min wall
+clock: linux 12 m 33 s, macOS 12 m 59 s, Windows 16 m 35 s) republished all
+three O0 archives with this runtime: the Linux
 `rt-wasm-rt-impl.o` references `weblox_wasm_trap_notify` and no longer contains
 the old `unaligned atomic ignored` string, and every archive's `WC.h` hashes to
 `WC_H_SHA256`. The O3 archives still predate the change, and O3 is what a
