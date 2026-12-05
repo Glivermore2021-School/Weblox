@@ -1,14 +1,20 @@
 name: build-host
 
-# Packages the host as the two artifacts docs/RELEASE.md describes:
+# Packages the host in two shapes:
 #
-#   host-<platform>.tar.zst    include/, lib/libwebloxhost.a, lib/pkgconfig,
-#                              share/weblox/{meta.json,data/meta.json}, meta.json
-#   weblox-<platform>.tar.zst  bin/weblox, data/meta.json, meta.json
+#   host-<platform>.tar.zst    SDK: include/, lib/libwebloxhost.a, lib/pkgconfig,
+#                              Dawn's import/runtime library, share/weblox/...,
+#                              meta.json
+#   weblox-<platform>.tar.zst  runnable: one top-level directory with the
+#   weblox-<platform>.zip      executable, its shared libraries, data/meta.json
+#                              and meta.json
 #
-# Artifact-only on purpose: nothing is uploaded to a Release, so a dispatch
-# cannot publish a host version.  Tagging `weblox-vX.Y.Z` stays a manual step
-# after this workflow is green.
+# The runnable bundle is built with WebGPU (Dawn) and a GUI-capable SDL3, so
+# extracting it and running the executable is the whole install.
+#
+# Pushing a `weblox-vX.Y.Z` tag publishes both shapes to that Release.  Any
+# other run (dispatch or workflow_call) only uploads workflow artifacts, so a
+# dispatch cannot publish a host version by accident.
 #
 # The engine is a separate package.  `weblox.pc` names
 # `<prefix>/lib/libwebloxengine.a`, so the engine tarball is extracted into the
@@ -39,6 +45,9 @@ on:
         required: false
         default: 'O3'
         type: string
+  push:
+    tags:
+      - 'weblox-v*'
 
 permissions:
   contents: read
@@ -76,6 +85,20 @@ jobs:
         with:
           install-lld: ${{ matrix.install-lld }}
 
+      # SDL3 comes from the pinned source tarball (WEBLOX_USE_SYSTEM_DEPS=OFF)
+      # so the bundle does not depend on the runner's SDL.  The source build
+      # needs the X11/Wayland/audio headers to produce a window and sound.
+      - name: Install SDL3 GUI build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxi-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libasound2-dev libpulse-dev \
+            libpipewire-0.3-dev libudev-dev libdbus-1-dev
+
       # A package must not carry a stale asset list: this is the same check
       # host-smoke runs, repeated here because this workflow produces the file
       # that ships.
@@ -88,6 +111,11 @@ jobs:
 
       # Configure with the prefix it will be installed to: weblox.pc bakes
       # CMAKE_INSTALL_PREFIX, so installing elsewhere would print a wrong path.
+      #
+      # Dawn is ON: the package carries its library and weblox.pc names it, and
+      # the runnable binary gets the real WebGPU backend.  The pinned SDL3/curl
+      # sources are built in (not taken from the runner), and SDL3 is built with
+      # video enabled rather than as the console-only smoke build.
       - name: Configure
         run: |-
           set -euo pipefail
@@ -96,7 +124,9 @@ jobs:
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DWEBLOX_ENGINE_MODE="$ENGINE_MODE" \
             -DWEBLOX_ENGINE_OPT="$ENGINE_OPT" \
-            -DWEBLOX_DAWN_PREBUILT=OFF \
+            -DWEBLOX_DAWN_PREBUILT=ON \
+            -DWEBLOX_USE_SYSTEM_DEPS=OFF \
+            -DWEBLOX_SDL3_CONSOLE=OFF \
             -DCMAKE_INSTALL_PREFIX="$PWD/stage" 2>&1 | tee ci-logs/configure.log
 
       - name: Build
@@ -122,11 +152,9 @@ jobs:
         run: |-
           set -euo pipefail
           mkdir -p dist
-          # Host package: exactly the archive, headers, pkg-config and metadata.
-          # The prefix also holds `bin/weblox` (its own package) and, when curl
-          # was built from source, curl's own install rules put its shared
-          # library in `lib/`; copying named paths keeps it a library package
-          # instead of a 99 MB copy of the binary (run 46736841983).
+          # Host package: exactly the archive, headers, pkg-config, the Dawn
+          # link library and metadata.  The prefix also holds `bin/weblox` (its
+          # own package), so named paths keep it a library package.
           host="dist/host-$PLATFORM"
           mkdir -p "$host/lib/pkgconfig" "$host/share"
           cp -r stage/include "$host/"
@@ -135,27 +163,67 @@ jobs:
           cp stage/lib/pkgconfig/weblox.pc "$host/lib/pkgconfig/"
           cp -r stage/share/weblox "$host/share/"
           cp stage/share/weblox/meta.json "$host/meta.json"
+          # A Dawn-enabled archive has unresolved wgpu* references and
+          # weblox.pc names -lwebgpu_dawn, so the library travels with the SDK.
+          cp stage/lib/libwebgpu_dawn.* "$host/lib/" 2>/dev/null || true
+          cp stage/lib/webgpu_dawn.lib "$host/lib/" 2>/dev/null || true
           tar -C "$host" -cf - . | zstd -T0 -19 -q > "dist/host-$PLATFORM.tar.zst"
-          # Pre-linked binary.  The host looks for `data/meta.json` relative to
-          # its working directory, so the tarball carries it next to bin/;
-          # unpack and run from the root, or set WC_META.
-          mkdir -p "dist/weblox-$PLATFORM/bin" "dist/weblox-$PLATFORM/data"
-          cp stage/bin/weblox* "dist/weblox-$PLATFORM/bin/"
-          cp stage/share/weblox/data/meta.json "dist/weblox-$PLATFORM/data/meta.json"
-          cp stage/share/weblox/meta.json "dist/weblox-$PLATFORM/meta.json"
-          tar -C "dist/weblox-$PLATFORM" -cf - . \
+
+          # Runnable bundle: one directory, executable at its root, data/ beside
+          # it.  Extract and run; no install step and no environment variables.
+          app="dist/weblox-$PLATFORM"
+          mkdir -p "$app/data"
+          cp stage/bin/weblox* "$app/"
+          cp stage/bin/*.dll "$app/" 2>/dev/null || true
+          cp stage/lib/*.so* "$app/" 2>/dev/null || true
+          cp stage/lib/*.dylib "$app/" 2>/dev/null || true
+          cp stage/lib/*.dll "$app/" 2>/dev/null || true
+          cp stage/share/weblox/data/meta.json "$app/data/meta.json"
+          cp stage/share/weblox/meta.json "$app/meta.json"
+
+          # Linux: ship the non-system shared libraries the binary needs
+          # (OpenSSL and Dawn today; curl/SDL3 are static).  X11, Wayland, GL
+          # and audio stay system libraries on purpose.
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            ldd "$app/weblox" | awk '/=> \// {print $3}' | while read -r lib; do
+              base=$(basename "$lib")
+              dest="$app/$base"
+              [ "$lib" = "$dest" ] && continue
+              case "$base" in
+                libc.so.*|libm.so.*|libpthread*|libdl.so.*|librt.so.*|ld-linux*|libgcc_s*|libstdc++*) continue ;;
+                libX*|libxcb*|libwayland*|libGL*|libEGL*|libGLES*|libdrm*|libgbm*|libasound*|libpulse*|libpipewire*|libudev*|libdbus*|libsystemd*|libselinux*|libmount*|libblkid*) continue ;;
+              esac
+              echo "bundling $base"
+              cp -L "$lib" "$dest"
+            done
+          fi
+
+          # macOS: the prebuilt dylib records an absolute install name.  Point
+          # the binary at the copy in the bundle and make the copy relocatable.
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            otool -L "$app/weblox" | tail -n +2 | awk '{print $1}' \
+              | while read -r dep; do
+                  base=$(basename "$dep")
+                  [ -f "$app/$base" ] || continue
+                  install_name_tool -change "$dep" "@loader_path/$base" \
+                    "$app/weblox" 2>/dev/null || true
+                done
+            for lib in "$app"/*.dylib; do
+              [ -e "$lib" ] || continue
+              install_name_tool -id "@loader_path/$(basename "$lib")" "$lib"
+            done
+          fi
+
+          tar -C dist -cf - "weblox-$PLATFORM" \
             | zstd -T0 -19 -q > "dist/weblox-$PLATFORM.tar.zst"
-          echo "host package:"; zstd -dc "dist/host-$PLATFORM.tar.zst" | tar -tv
-          ls -l dist/*.tar.zst
+          (cd dist && cmake -E tar cf "weblox-$PLATFORM.zip" --format=zip \
+            -- "weblox-$PLATFORM")
+          echo "runnable bundle:"; find "$app" -maxdepth 2 -type f | sort
+          ls -l dist/*.tar.zst dist/*.zip
 
       # The package has to be usable from the installed tree, not only from the
       # source tree.  This compiles a consumer against the installed headers and
       # checks that weblox.pc force-loads both archives, engine first.
-      #
-      # A full consumer *link* is a local Linux check rather than a CI one: the
-      # runners build SDL3 and curl from source, and those static archives need
-      # their own dependencies resolved, so the link would test the SDK layout
-      # instead of this package.  See docs/HOST-PARITY.md.
       - name: Check the installed package
         run: |-
           set -euo pipefail
@@ -186,6 +254,10 @@ jobs:
             *webloxengine*webloxhost*) ;;
             *) echo "weblox.pc does not name both archives, engine first" >&2; exit 1 ;;
           esac
+          case "$libs" in
+            *webgpu_dawn*) ;;
+            *) echo "weblox.pc does not name the Dawn backend" >&2; exit 1 ;;
+          esac
           cc=$(command -v clang || command -v cc)
           "$cc" -fsyntax-only -w $cflags "$RUNNER_TEMP/consumer.c"
           echo "installed headers compile and weblox.pc force-loads both archives"
@@ -194,7 +266,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: host-${{ matrix.platform }}
-          path: dist/*.tar.zst
+          path: |
+            dist/*.tar.zst
+            dist/*.zip
           if-no-files-found: error
 
       - name: Upload logs on failure
@@ -204,3 +278,33 @@ jobs:
           name: build-host-logs-${{ matrix.os }}
           path: ci-logs/
           if-no-files-found: warn
+
+  # Only a weblox-vX.Y.Z tag publishes.  The three packaging legs upload
+  # artifacts; this job collects them and attaches every archive to the tag's
+  # Release, creating it when the tag is new.
+  publish:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/weblox-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |-
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                 --title "$TAG" --notes "Weblox host for $TAG."
+          for f in dist/*.tar.zst dist/*.zip; do
+            [ -e "$f" ] || continue
+            gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
+          done
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY"

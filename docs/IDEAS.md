@@ -34,14 +34,15 @@ and the `want=` in that message is the stale size.
 At startup `register_metadata()` tries, in order:
 
 1. `WC_META`, if set;
-2. `data/meta.json` relative to the **working directory**;
-3. `WEBLOX_SOURCE_DIR/data/meta.json`, dev builds only;
-4. a four-entry compiled-in manifest whose sizes are all `1`.
+2. `<executable-dir>/data/meta.json`;
+3. `<executable-dir>/../share/weblox/data/meta.json`;
+4. `data/meta.json` relative to the **working directory**;
+5. `WEBLOX_SOURCE_DIR/data/meta.json`, dev builds only;
+6. a four-entry compiled-in manifest whose sizes are all `1`.
 
-Step 4 is not a usable list. It exists so the engine throws inside
-`initialize()` with a named path instead of an empty VFS. So the shipped binary
-only works when `<cwd>/data/meta.json` exists (run from the unpacked root, where
-the tarball puts it next to `bin/`) or when `WC_META` points at one.
+Step 6 is not a usable list. It exists so the engine throws inside
+`initialize()` with a named path instead of an empty VFS. Steps 2 and 3 were
+added on 2026-12-05, so the shipped bundle works from any working directory.
 
 ### Is the separate file required?
 
@@ -65,9 +66,9 @@ candidate; keep the source-tree fallback for dev builds.
 - **Keep:** `WC_META` — pointing a build at a regenerated index is how a new
   client build gets smoke-tested before a re-pin.
 
-Alternative, if embedding is unwanted: resolve `data/meta.json` relative to the
-executable instead of the cwd. That fixes the same user-facing bug with less
-work, but keeps the file requirement and two possible copies.
+The executable-relative alternative was implemented on 2026-12-05 (steps 2 and
+3 above), which fixes the user-facing bug with less work but keeps the file
+requirement. Embedding remains the smaller package: one file, no lookup order.
 
 ### Do not confuse it with `share/weblox/meta.json`
 
@@ -80,9 +81,9 @@ packagers and humans, and should stay a file.
 
 Ordered by what the current docs imply, not by size.
 
-1. **Tag and publish.** `build-host` uploads workflow artifacts only; tagging
-   `weblox-vX.Y.Z` is manual. A release job would change the same workflow that
-   item 1 above changes, so decide both together.
+1. **Tag and publish — done 2026-12-05.** A `weblox-vX.Y.Z` tag runs
+   `build-host`'s `publish` job, which attaches the SDK and runnable archives
+   to that Release. A dispatch remains artifact-only.
 2. **Third-party discovery in `weblox.pc`.** The `.pc` names SDL3, curl,
    ngtcp2, nghttp3 and OpenSSL but neither bundles nor locates them. A consumer
    without them on the default search path fails to link. How much of this can

@@ -1,0 +1,17 @@
+# The host is plain C11 in the existing two-space style.  This is a starting
+# point for `git clang-format`; the tree is not reformatted wholesale.
+BasedOnStyle: LLVM
+Language: Cpp
+Standard: c++11
+IndentWidth: 2
+ContinuationIndentWidth: 4
+ColumnLimit: 80
+UseTab: Never
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+SortIncludes: false
+IncludeBlocks: Preserve
+PointerAlignment: Right
+DerivePointerAlignment: false

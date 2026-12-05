@@ -3,9 +3,9 @@
 A clean, portable C11 host for the wasm2c-generated Roblox WebClient engine.
 No browser, no C++, no Rust, no generated-source edits.
 
-`host-c` is the default branch and the C host. `main` holds the older Isolated
-Web App build under an unrelated history (root `7a9000c`, no merge base with
-this one); it is no longer the default and CI does not build it.
+`main` is the default branch and the C host. `isolated-web-app` holds the older
+Isolated Web App build under an unrelated history (root `7a9000c`, no merge
+base with this one); it is not built and CI does not target it.
 
 ## Build
 
@@ -25,8 +25,26 @@ the Release named by `WASM_VERSION`, verifies SHA-256, and generates the import
 stubs from `WC.h`.  All three `host-smoke` legs use the default O3; the macOS
 O3 archive was published on 2026-12-05 and pinned, so no platform falls back
 to O0.  See [`docs/CI.md`](docs/CI.md#host-smokeyml). It also downloads the pinned `native-dawn` v0.1.6 prebuilt,
-verifies its SHA-256, and links it; `-DWEBLOX_DAWN_PREBUILT=OFF` builds without
-WebGPU. A passing smoke test prints `SMOKE_OK`.
+verifies its SHA-256, and links it; `-DWEBLOX_DAWN_PREBUILT=OFF` is only for
+bisecting a build without WebGPU. A passing smoke test prints `SMOKE_OK`.
+
+### Run a downloaded bundle
+
+`build-host` publishes one archive per platform on a `weblox-vX.Y.Z` tag:
+`weblox-<platform>.tar.zst` and `weblox-<platform>.zip`. Each extracts to a
+single directory holding the executable, its shared libraries and
+`data/meta.json`. Run the executable; the working directory does not matter.
+
+```sh
+tar --zstd -xf weblox-linux-x64.tar.zst
+./weblox-linux-x64/weblox
+```
+
+On Windows extract the zip and run `weblox.exe`; on macOS extract and run
+`weblox-macos-arm64/weblox` (the binary is unsigned, so Gatekeeper may require
+right-click → Open). WebGPU is built in: `data/meta.json` is found beside the
+executable and Dawn is loaded through `$ORIGIN` (Linux) or `@loader_path`
+(macOS). No installer and no environment variables are needed.
 
 Offline: drop the bundle and header into `.cache/engine/` and point
 `WEBLOX_ASSET_DIR` at it — nothing is fetched twice.
@@ -35,10 +53,10 @@ Offline: drop the bundle and header into `.cache/engine/` and point
 `weblox.pc` and `meta.json`. Configure with the prefix it will be installed to,
 because `weblox.pc` bakes `CMAKE_INSTALL_PREFIX`. The engine is a separate
 package extracted into the same prefix; see
-[`docs/RELEASE.md`](docs/RELEASE.md). A package that links the prebuilt Dawn
-leaves `libwebgpu_dawn` external; `build-host.yml` passes
-`-DWEBLOX_DAWN_PREBUILT=OFF` for the self-contained static package. See
-[`docs/DAWN.md`](docs/DAWN.md).
+[`docs/RELEASE.md`](docs/RELEASE.md). The package installs the pinned Dawn library next to
+`libwebloxhost.a` and adds `-lwebgpu_dawn` to `weblox.pc`, so a consumer gets
+the real WebGPU backend; the runnable bundle keeps the same shared library
+next to the executable. See [`docs/DAWN.md`](docs/DAWN.md).
 
 ## Engine modes
 
@@ -85,6 +103,9 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `tools/fsindex_to_meta.py` | converts the client index to the list `vfs.c` registers |
 | `tools/wasm_imports.py` | audits the wasm import section against `WC.h` |
 | `data/` | `WebClient.fsindex.txt` and the generated `meta.json` asset list |
+| `tests/` | ctest unit tests; `guest_bounds` checks every guest-memory bound |
+| `CMakePresets.json` | `default`, `debug` (source O0) and `bundle` (Dawn + GUI SDL3) |
+| `.clang-format`, `.editorconfig`, `.gitattributes` | formatting and line-ending defaults |
 | `.github/workflows/` | `build-engine.yml`, `build-host.yml`, `generate-c.yml`, `host-smoke.yml` |
 | `cmake/meta.json.in`, `cmake/weblox.pc.in` | the packaged host's engine pairing and full link line |
 | `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
@@ -121,9 +142,43 @@ under `docs/`.
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 findings recorded before 2026-12-03 name `version-1ef59424f70d4932` where they
-used it. Entries are chronological: any entry below that says the window or
-frame is still black predates the 2026-12-05 visible-frame entry at the top and
-was true for the build it names.
+used it. Newest entries are first: any entry that says the window or frame is
+still black predates the 2026-12-05 visible-frame entry and was true for the
+build it names.
+
+### The downloaded bundle renders with WebGPU (2026-12-05)
+
+`build-host` used to pass `-DWEBLOX_DAWN_PREBUILT=OFF` for the whole build.
+The reason was packaging, not rendering: a Dawn-enabled `libwebloxhost.a` has
+unresolved `wgpu*` references and `weblox.pc` did not name the library, so the
+static host package would not link for a consumer. Turning the backend off for
+the package leg also turned it off for the runnable binary, which is why a
+released `weblox` had no GPU. The package now installs Dawn
+(`lib/libwebgpu_dawn.so`/`.dylib`, `webgpu_dawn.lib` + DLLs on Windows) and
+`weblox.pc` adds `-lwebgpu_dawn`; the binary uses `$ORIGIN`/`@loader_path` so
+the library beside it is found.
+
+The runnable bundle is one directory with the executable, its shared libraries
+and `data/meta.json`. `vfs.c` now checks the executable's directory before the
+working directory, so a double-click or a run from `/tmp` still finds the
+asset list.
+
+Measured on Linux x64 (GNU 14.2.0, system SDL3 3.2.10 and curl 8.14.1, pinned
+0.749 O3 archive `3de3e78f…`). Extracted to `/tmp/weblox-linux-x64` and run
+from `/tmp` with `WC_COOKIE_FILE`, place 1818 and
+`WC_SETTINGS=/tmp/wcsettings-webgpu.json` for 20 s: exit 0,
+`[vfs] meta=/tmp/weblox-linux-x64/data/meta.json`, `EXPERIENCE JOINED`,
+`Assigned peer id = 208`, `[onServiceProvider]`, and
+**`[gpu] shaders=129 pipelines=27 command_buffers=20 submits=1 draws=793
+presents=19`**. A 40 s run with `WEBLOX_GPU_READBACK=1` reports
+`nonblack=954834/954834` on both the engine texture and the acquired surface,
+then hits the known RSL panic at 30.7 s (the crash recorded in the
+visible-frame finding below).
+
+The local bundle carries the system SDL3/curl dependency closure (54 files);
+the CI bundle builds SDL3 and curl from source and is smaller. Local sizes:
+`weblox-linux-x64.zip` 198,276,618 B, and the `zstd -19` tarball
+147,528,395 B. These are local Linux numbers, not the three CI artifacts.
 
 ### WebGPU renders a visible Crossroads frame (2026-12-05)
 
@@ -903,14 +958,14 @@ viewport `0,0,1366,699`. Rendering is exercised; no live mouse/pen measurement
 exists yet. See
 [`docs/IMPORTS.md`](docs/IMPORTS.md#pointer-source-tracking-one-real-divergence).
 
-### O3 must be dispatched on `engine/aef21dbb`, not `host-c`
+### O3 dispatch had to name the 0.749 branch (resolved 2026-12-05)
 
 Added 2026-12-03. The live client is `0.749.0.7491426` /
 `version-aef21dbbee1e453e` (the version endpoint returned this on 2026-12-03),
 and that is what the local `engine/aef21dbb` branch pins and what `build-749`
-links (`WC.h` 290,078 B / `5f58ea91…`). `host-c` still pins the older
-`version-1ef59424f70d4932`, so a `workflow_dispatch` without `--ref` checks out
-that branch and targets the **1ef** Release: run `47144121872`
+links (`WC.h` 290,078 B / `5f58ea91…`). At the time, the default branch still
+pinned the older `version-1ef59424f70d4932`, so a `workflow_dispatch` without
+`--ref` checked it out and targeted the **1ef** Release: run `47144121872`
 (2026-12-03T15:54:05Z) logged `TAG: version-1ef59424f70d4932` and skipped both
 platform jobs in 16 s with `engine-linux-x64-static-o3.tar.zst is already
 published`. The 0.749 Release then had five assets — O0 for linux/macos/windows,
@@ -919,8 +974,9 @@ command is
 `gh workflow run build-engine.yml --ref engine/aef21dbb -f opt=O3 -f publish=true -f force=true -f platforms=all`;
 run `47145531396` started on that ref at 2026-12-03T16:01:07Z. Its macOS leg
 was cancelled before starting (`The job was not acquired by Runner of type
-hosted even after multiple attempts`, a capacity incident); retry it with
-`gh run rerun 47145531396 --failed` after the Linux and Windows legs finish.
+hosted even after multiple attempts`, a capacity incident). The default branch
+was fast-forwarded to this work and renamed `main` on 2026-12-05, so `--ref`
+is no longer required.
 
 ### The host's engine never makes an HTTP request of its own
 
@@ -1290,11 +1346,12 @@ yyjson compiled in, plus headers, `weblox.pc` and `meta.json`. The engine stays
 a separate package in the same prefix.
 
 Measured on this Linux x86-64 box (GNU 14.2.0, CMake 3.31.6, Release, pinned
-`1ef` O3 archive): `libwebloxhost.a` is **726,224 B**, and the install tree is
-**24 files** — `bin/weblox`, `include/wasm-rt*.h` (2), `include/weblox/*.h`
-(17), `lib/libwebloxhost.a`, `lib/pkgconfig/weblox.pc`, and
-`share/weblox/{meta.json,data/meta.json}`. The engine archive and `WC.h` are
-not in it.
+0.749 O3 archive): `libwebloxhost.a` is **995,822 B**, and the install tree is
+**27 files** — `bin/weblox`, `include/wasm-rt*.h` (2), `include/weblox/*.h`
+(19), `lib/libwebloxhost.a`, `lib/libwebgpu_dawn.so`,
+`lib/pkgconfig/weblox.pc`, and `share/weblox/{meta.json,data/meta.json}`. The
+engine archive and `WC.h` are not in it. The packaged SDK tarball is
+5,305,247 B with `zstd -19`.
 
 `weblox.pc` is exercised, not printed. A consumer that includes
 `<weblox/prepare.h>` and links with only the installed headers, the `.pc` and
@@ -1318,13 +1375,15 @@ The `.pc` names only the backends that configure actually linked — the first
 version advertised ngtcp2 without OpenSSL and failed on `SSL_CTX_free`, then
 `ngtcp2_crypto_ossl_free`.
 
-`.github/workflows/build-host.yml` packages `host-<platform>.tar.zst` and
-`weblox-<platform>.tar.zst` on the three legs and uploads artifacts only, so a
-dispatch cannot publish a host version. Run `46741730868` (`027341d`) is green
-on all three: linux-x64 **3 m 26 s**, windows-x64 **6 m 07 s**, macos-arm64
-**7 m 23 s** after a 5-minute runner queue. Host tarballs are **236,507 B**
-(linux), **249,707 B** (windows) and **225,832 B** (macOS); the pre-linked
-binary tarballs are 98.9 MB, 100.5 MB and 131.8 MB.
+`.github/workflows/build-host.yml` packages the SDK as
+`host-<platform>.tar.zst` and the runnable host as
+`weblox-<platform>.tar.zst` plus `weblox-<platform>.zip`. A `weblox-vX.Y.Z`
+tag publishes all three per platform to that Release; a dispatch only uploads
+workflow artifacts. Run `46741730868` (`027341d`) recorded the pre-Dawn
+package: host tarballs **236,507 B** (linux), **249,707 B** (windows) and
+**225,832 B** (macOS); binary tarballs 98.9 MB, 100.5 MB and 131.8 MB. The
+Dawn/GUI bundle is larger; its three CI sizes are not measured yet, and the
+local Linux measurement is in the finding at the top.
 
 Getting three legs green caught three packaging bugs: tarring the whole install
 prefix packed the 369 MB binary into the host tarball (99 MB instead of 236 KB);
@@ -1753,13 +1812,14 @@ server"`, but still no `NetworkClient:Create`. Re-extract the
 table on every client update; the recipe is in
 [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md#the-asm-const-keys-are-the-gr-closure-table).
 
-### The default branch is `host-c`
+### The default branch is `main`
 
-Changed 2026-11-30, from `main`. The two branches share no history: `main`'s
-root is `7a9000c` ("Engine boots as a RakNet client…"), `host-c`'s is `60ec3da`
-("host-c: clean C11 host skeleton with hash-verified engine fetch"). At the
-switch `host-c` was 89 commits ahead of `main` and 28 behind it, and `main`
-carried no `.github` directory at all.
+Changed 2026-12-05, from `host-c`; `host-c` itself succeeded the old `main` on
+2026-11-30. The C host and the older Isolated Web App host share no history:
+the IWA root is `7a9000c` ("Engine boots as a RakNet client…"), the C host's
+is `60ec3da` ("host-c: clean C11 host skeleton with hash-verified engine
+fetch"). At the 2026-11-30 switch `host-c` was 89 commits ahead of the IWA
+`main` and 28 behind it, and that `main` carried no `.github` directory at all.
 
 That last fact is why the switch mattered: `workflow_dispatch` only appears for
 a workflow that Actions has indexed, which means one that exists on the default
@@ -1768,8 +1828,8 @@ existed then could be dispatched manually — including `generate-c.yml`. After 
 are listed by `gh api repos/kingdudely/Weblox/actions/workflows`, and a
 standalone `generate-c.yml` dispatch on `3978cc3` (run `46509506298`) finished
 in **11 s** with `generated-c.tar.zst is already published; nothing to do`.
-`main` stays as the older Isolated Web App host; it is not built and nothing
-targets it.
+The older Isolated Web App host now lives on `isolated-web-app`; it is not
+built and nothing targets it.
 
 One push-trigger behaviour, measured on the same push. A docs-only commit
 created **no runs at all**: every `push:` trigger also has a `paths:` filter,
@@ -1778,11 +1838,11 @@ and none of them match `README.md` or `docs/**`.
 The `build-engine` push trigger was removed on 2026-11-30; it is dispatch-only
 now (see below).
 
-The name was deliberately not changed to `main` — `main` already holds the
-older IWA host, so a rename would collide with it. At the time, three workflows
-triggered on `push: branches: [host-c]`; after the 2026-11-30 cleanup only
-`host-smoke.yml` does, so a future rename is a one-file change plus the
-server-side default-branch switch.
+The name was not changed then because `main` held the older IWA host. On
+2026-12-05 that branch was renamed `isolated-web-app`, `host-c` was
+fast-forwarded to the 0.749 host work, and `host-c` was renamed `main`. Only
+`host-smoke.yml` triggers on pushes to the branch, so the rename was one
+workflow-file edit plus the server-side default-branch move.
 
 ### `build-engine` is dispatch-only
 
@@ -2186,13 +2246,13 @@ see
   C11 `timespec_get(&ts, TIME_UTC)`. `src/opfs.c` used `_mkdir` without
   `<direct.h>` (run 46328475841) — include added. Both are the same class:
   POSIX-only names reached through an unguarded path.
-- **WebGPU dispatch is forward-complete, not frame-proven.** All 59 GPU-named
-  imports have definitions (57 route through `webgpu_dispatch()`, two scalar
-  hooks answer directly); pipeline descriptors and buffer mapping are
-  translated, and unrecognised calls log once and return 0. Without Dawn the
-  whole GPU surface is inert by design; with Dawn the surface is created, but
-  the engine still reports `WebGPU browser device was not initialized` and no
-  frame has been measured. Text input is a native state machine, not a DOM
+- **WebGPU is frame-proven on Linux, not inspected on macOS or Windows.** All
+  59 GPU-named imports have definitions (57 route through `webgpu_dispatch()`,
+  two scalar hooks answer directly); pipeline descriptors and buffer mapping
+  are translated, and unrecognised calls log once and return 0. Without Dawn
+  the whole GPU surface is inert by design; with Dawn, Linux renders a visible
+  frame (the 2026-12-05 finding at the top). Both other platforms create a
+  device and surface, but no frame has been inspected there. Text input is a native state machine, not a DOM
   overlay; WebSocket needs libcurl >= 7.86 (`curl_ws_*`).
   `tools/gen_stubs.py` remains the source of truth for any new header: the
   0.749 header generates **0** stubs; the 1ef header generated **0** too.

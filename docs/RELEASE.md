@@ -25,11 +25,16 @@ engine-linux-x64-static-o3.tar.zst
 host-linux-x64.tar.zst
   include/weblox/*.h
   lib/libwebloxhost.a
+  lib/libwebgpu_dawn.so      # the pinned backend; webgpu_dawn.lib on Windows
   lib/pkgconfig/weblox.pc    # prints the full, correct link line
   meta.json                  # engine version it was built against
 
-weblox-linux-x64.tar.zst
-  bin/weblox                 # pre-linked, dependencies inside
+weblox-linux-x64.tar.zst     # also published as .zip
+  weblox-linux-x64/
+    weblox                   # WebGPU + GUI SDL3, rpath $ORIGIN
+    libwebgpu_dawn.so        # Linux/macOS; webgpu_dawn.dll + DLLs on Windows
+    data/meta.json           # found beside the executable
+    meta.json
 ```
 
 > **Measured 2026-12-05:** the engine archive (`3de3e78f…`) contains exactly
@@ -82,9 +87,14 @@ bisecting:
 2. host on Linux, locally       against the .a  → iterate until robust
 3. push host                    host-smoke ×3   → proves link + run on all OSes
 4. build-engine, opt=O3, force  all platforms   → release engine libs
-5. build-host, opt=O3           all platforms   → host libs + binaries
-6. tag weblox-vX.Y.Z            → host release
+5. build-host, opt=O3           all platforms   → host SDK + runnable bundles
+6. tag weblox-vX.Y.Z            → build-host publishes all three per platform
 ```
+
+Downloading a host release means extracting one archive and running the
+executable: `./weblox-linux-x64/weblox`, `weblox-windows-x64/weblox.exe`, or
+`weblox-macos-arm64/weblox`. The bundle carries its shared libraries and
+`data/meta.json`; no installer, prefix or environment variable is involved.
 
 Steps 1 and 4 are the same workflow at different `opt`. O0 exists so the loop
 during development is minutes, not two hours; O3 is only ever for something
@@ -108,7 +118,7 @@ Step 3 is the gate that matters: a host that compiles is not a host that runs.
 
 ## Current state
 
-- Branch `host-c` restored and building; `host-smoke` green on Linux and macOS.
+- Branch `main` (formerly `host-c`) restored and building; `host-smoke` green on Linux and macOS.
 - `build-engine.yml` is **static only** and publishes
   `engine-<platform>-static-<opt>.tar.zst`; the host pins the O3 archive.
 - The switch is complete: static SHAs are pinned in `deps/pins.env`, a
@@ -123,10 +133,10 @@ Step 3 is the gate that matters: a host that compiles is not a host that runs.
 - **Static only.** The shared linkage is a legacy path scheduled for removal;
   no release ships a `.so`, `.dylib` or `.dll`. See
   `docs/ENGINE-ARTIFACTS.md`.
-- **`build-host` exists and packages the host.** `cmake --install` now writes
-  `libwebloxhost.a`, the headers, `weblox.pc` and `meta.json`, and
-  `.github/workflows/build-host.yml` produces `host-<platform>.tar.zst` and
-  `weblox-<platform>.tar.zst` as workflow artifacts (never a Release upload).
-  Run `46741730868` is green on linux-x64, windows-x64 and macos-arm64, and
-  Linux is additionally verified end to end with a consumer link through
+- **`build-host` packages and publishes the host.** `cmake --install` writes
+  `libwebloxhost.a`, the headers, `weblox.pc`, Dawn's library and `meta.json`.
+  `.github/workflows/build-host.yml` produces `host-<platform>.tar.zst` plus
+  `weblox-<platform>.tar.zst` and `.zip`; pushing a `weblox-vX.Y.Z` tag
+  publishes them to that Release. The bundle is built with Dawn and GUI SDL3,
+  and Linux is additionally verified end to end with a consumer link through
   `pkg-config`. See `docs/HOST-PARITY.md`.

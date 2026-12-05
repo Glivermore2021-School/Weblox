@@ -1,0 +1,24 @@
+* text=auto eol=lf
+
+*.c text
+*.h text
+*.md text
+*.yml text
+*.yaml text
+*.json text
+*.py text
+*.txt text
+*.env text
+*.cmake text
+CMakeLists.txt text
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.rbxm binary
+*.wasm binary
+*.zst binary
+*.zip binary

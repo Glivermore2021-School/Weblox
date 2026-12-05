@@ -1,6 +1,6 @@
 # AGENTS.md — rules for AI agents
 
-Read this before changing anything on `host-c`.
+Read this before changing anything on `main`.
 
 ## Before you start
 

@@ -15,7 +15,7 @@ If a step cannot be completed, stop and write down what is unknown. Never
 ## 0. Before touching anything
 
 ```sh
-git switch host-c
+git switch main
 git pull
 git status --short          # must be empty
 cmake --build build-static -j
@@ -138,8 +138,8 @@ Or run `build-engine.yml` with `generated-c.tar.zst` absent; its `generate_c`
 job does the same in CI and refuses to publish a bundle whose `WC.h` differs
 from `WC_H_SHA256` or whose compressed bytes differ from `GENERATED_C_SHA256`.
 (A standalone `generate-c.yml` dispatch is available because the file is on the
-repository default branch, `host-c`; it was not dispatchable while `main` was
-the default.) The invocation is
+repository default branch, `main`; it was not dispatchable while the old IWA
+`main` was the default.) The invocation is
 part of the CMake project (`--enable-threads --no-debug-names
 --module-name=WebClient --num-outputs=32`); no `--enable-exceptions`, because
 1.0.42 enables exception handling by default.
@@ -248,7 +248,7 @@ ctest --test-dir build-static --output-on-failure     # must print SMOKE_OK
 ldd build-static/weblox | grep -i webloxengine && echo "unexpected engine dep"
 ```
 
-Then push `host-c` and let `host-smoke` run on Linux, macOS and Windows. **All
+Then push `main` and let `host-smoke` run on Linux, macOS and Windows. **All
 three must pass.** The workflow no longer marks non-Linux legs
 `continue-on-error`; a green run that hides a Windows failure is not a gate.
 

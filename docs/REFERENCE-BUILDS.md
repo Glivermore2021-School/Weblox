@@ -11,10 +11,10 @@ today.
 
 ## Corrections to the earlier version of this document
 
-The Pluto copy said the `host-c` branch was gone and that the workflow built a
+The Pluto copy said the host branch was gone and that the workflow built a
 shared library. Both are out of date:
 
-- `host-c` is restored and is the working branch.
+- The host branch is restored; on 2026-12-05 `host-c` was renamed `main`.
 - The workflow is **static only**. It publishes
   `engine-<platform>-static-<opt>.tar.zst`; no `.so`, `.dylib`, `.dll`, `.def`
   or import library is produced.

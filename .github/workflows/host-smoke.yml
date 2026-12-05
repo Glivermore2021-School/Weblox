@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
   workflow_call:
   push:
-    branches: [host-c]
+    branches: [main]
     paths:
       - 'CMakeLists.txt'
       - 'cmake/**'

@@ -25,7 +25,7 @@ tables below.
 ## `host-smoke.yml`
 
 Portability gate for Linux, Windows and macOS. Runs on `workflow_dispatch`,
-`workflow_call`, and pushes to `host-c` that touch CMake sources, `cmake/`,
+`workflow_call`, and pushes to `main` that touch CMake sources, `cmake/`,
 `data/`, `deps/`, `src/`, `tools/`, `.github/actions/` or the workflow itself.
 Permissions are read-only and runs for the same ref are serialized without
 cancelling a running matrix: new pushes queue instead of killing the current
@@ -132,7 +132,7 @@ the job is a no-op. Otherwise it:
    `803ec4ba`), so the pin could never match a fresh generation.
 
 `workflow_dispatch` only appears for a workflow Actions has indexed, which means
-one that exists on the default branch. Since 2026-11-30 that is `host-c`, so a
+one that exists on the default branch. Since 2026-12-05 that is `main`, so a
 standalone dispatch of this file works. Before the flip it did not: the default
 was `main`, which has no `.github` directory at all. The other route still
 works — delete `generated-c.tar.zst` from the Release and run
@@ -215,29 +215,41 @@ If `force` is used, the new archive bytes change: update the corresponding
 `ENGINE_*_SHA256` value in `deps/pins.env` in the same commit, otherwise host
 downloads will fail hash verification.
 
-The package leg passes `-DWEBLOX_DAWN_PREBUILT=OFF`: `libwebloxhost.a` then has
-no unresolved `wgpu*` references and `weblox.pc` stays a self-contained static
-link line. `host-smoke` still downloads the prebuilt by default and proves that
-link separately. A consumer that wants WebGPU must link the matching
-`libwebgpu_dawn` itself until the host package carries it.
+The package leg builds with `-DWEBLOX_DAWN_PREBUILT=ON`. The SDK now carries
+the pinned Dawn library (`libwebgpu_dawn.*`, or `webgpu_dawn.lib` plus DLLs on
+Windows) and `weblox.pc` adds `-lwebgpu_dawn`; the archive's `wgpu*` references
+are expected and resolve from the same prefix. The runnable binary is linked
+with an `$ORIGIN`/`@loader_path` rpath and ships the shared library beside it,
+so the bundle needs no `LD_LIBRARY_PATH`. `host-smoke` uses the same default and
+proves the link separately.
 
 ## `build-host.yml`
 
-Packages the host as the two artifacts in `docs/RELEASE.md`. Manual
-(`workflow_dispatch`) and reusable (`workflow_call`); the three-leg matrix uses
-the shared `verify-toolchain` action and the same `data/meta.json` freshness
-check as `host-smoke`, configures with `CMAKE_INSTALL_PREFIX` pointed at a
-staging directory (the `.pc` bakes it), builds, runs `ctest`, installs and tars
-the result.
+Packages the host in the shapes described in `docs/RELEASE.md`. Manual
+(`workflow_dispatch`), reusable (`workflow_call`) and tag-driven
+(`weblox-v*`). The three-leg matrix uses the shared `verify-toolchain` action
+and the same `data/meta.json` freshness check as `host-smoke`, configures with
+`CMAKE_INSTALL_PREFIX` pointed at a staging directory (the `.pc` bakes it),
+builds, runs `ctest`, installs and packages the result.
 
-Artifact-only: no step uploads to a Release, so a dispatch cannot publish a
-host version. Tagging `weblox-vX.Y.Z` stays manual.
+The build is deliberately the shipping configuration, not the smoke one:
+Dawn is ON, `WEBLOX_USE_SYSTEM_DEPS=OFF` builds the pinned SDL3 and curl
+sources (so the bundle does not depend on the runner), and
+`WEBLOX_SDL3_CONSOLE=OFF` gives SDL3 a real X11/Wayland/macOS/Win32 video
+backend. The Linux leg installs the X11, Wayland, EGL/GLES and audio
+development headers those backends need. `host-smoke` keeps the console-only
+path, so it stays fast and needs no distro packages.
 
-Every leg then checks the installed package rather than the source tree: it
-copies `WC.h` into the staging prefix (the engine is a separate package),
-compiles a consumer that includes `<weblox/prepare.h>` from the installed
-headers alone, and requires `weblox.pc` to name both archives with the engine
-first.
+Publishing: a `weblox-vX.Y.Z` tag runs a final `publish` job that collects the
+three matrix artifacts and attaches every `.tar.zst` and `.zip` to that
+Release, creating it when new. A `workflow_dispatch` only uploads workflow
+artifacts, so it cannot publish by accident.
+
+Each leg checks the installed package rather than the source tree: it copies
+`WC.h` into the staging prefix (the engine is a separate package), compiles a
+consumer that includes `<weblox/prepare.h>` from the installed headers alone,
+requires `weblox.pc` to name both archives with the engine first, and requires
+it to name the Dawn backend.
 
 **`pkg-config` on `windows-latest` is Strawberry Perl's shim, not a working
 `pkg-config`.** It aborts before printing anything — `Can't locate Pod/Usage.pm
@@ -257,10 +269,12 @@ build SDL3 and curl from source, so a link through the `.pc` would resolve
 dependencies — testing the SDK layout rather than this package. The link is
 verified on Linux against system SDL3/curl/OpenSSL (`docs/HOST-PARITY.md`).
 
-Measured on run `46741730868` (`027341d`): linux-x64 3 m 26 s, windows-x64
-6 m 07 s and macos-arm64 7 m 23 s (after a 5-minute queue). The host tarballs
-were 236,507 B / 249,707 B / 225,832 B and the pre-linked binary tarballs
-98,911,458 B / 100,509,135 B / 131,847,934 B.
+Measured on run `46741730868` (`027341d`), before the Dawn/GUI change:
+linux-x64 3 m 26 s, windows-x64 6 m 07 s and macos-arm64 7 m 23 s (after a
+5-minute queue). The host tarballs were 236,507 B / 249,707 B / 225,832 B and
+the pre-linked binary tarballs 98,911,458 B / 100,509,135 B / 131,847,934 B.
+The Dawn data binary is larger; the first post-change run's sizes belong in
+this paragraph once it is green.
 
 ## Hash pinning
 

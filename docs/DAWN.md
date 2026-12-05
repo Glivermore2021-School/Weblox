@@ -68,18 +68,27 @@ optional backend rather than a required package.
 
 ## Packaging
 
-`cmake --install` does not copy the prebuilt library or its headers, and
-`weblox.pc` does not name it. A host archive built with
-`WEBLOX_DAWN_PREBUILT=ON` therefore contains unresolved `wgpu*` references:
-`nm -u build/libwebloxhost.a` lists `wgpuCreateInstance`,
-`wgpuDeviceCreateBuffer`, `wgpuQueueSubmit` and the rest. A consumer must link
-the matching `libwebgpu_dawn` itself.
+`cmake --install` now installs the pinned backend with the host:
+`lib/libwebgpu_dawn.so` (Linux), `lib/libwebgpu_dawn.dylib` (macOS), or
+`bin/webgpu_dawn.dll` + `bin/dxcompiler.dll` + `bin/dxil.dll` together with
+`lib/webgpu_dawn.lib` (Windows). `weblox.pc` adds `-lwebgpu_dawn`, so the
+archive's unresolved `wgpu*` references — expected, because a static host
+archive does not embed Dawn — resolve from the same prefix.
 
-`build-host.yml` avoids that trap by configuring the package leg with
-`-DWEBLOX_DAWN_PREBUILT=OFF`. `host-smoke.yml` keeps the default (`ON`) and
-proves the link and `SMOKE_OK` on all three platforms. A future host package
-that ships WebGPU must install the prebuilt library and add it to `weblox.pc`, or
-it must remain a separate Dawn package.
+The runnable binary is installed with `$ORIGIN` (Linux) or `@loader_path`
+(macOS) on its rpath, and the bundle keeps the shared library beside the
+executable, so no `LD_LIBRARY_PATH` is required. `build-host.yml` builds with
+`WEBLOX_DAWN_PREBUILT=ON`; it never turns the backend off for the shipped
+binary. `host-smoke.yml` also keeps the default and proves the link and
+`SMOKE_OK` on all three platforms.
+
+Measured on Linux 2026-12-05: the installed SDK tarball is 5,305,247 B with
+`zstd -19`, and an extracted bundle run from `/tmp` (no `WC_META`, repository
+not the cwd) joins place 1818 and reports `[gpu] shaders=129 pipelines=27
+command_buffers=20 submits=1 draws=793 presents=19`. A 40 s run with
+`WEBLOX_GPU_READBACK=1` reads `nonblack=954834/954834` on both the engine
+texture and the acquired surface. That run then hits the known RSL panic at
+30.7 s; the clean 20 s run is the one that exits 0.
 
 ## What the source build cost
 

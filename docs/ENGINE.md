@@ -63,11 +63,11 @@ with this header. The Linux archive grew from 97,517,327 B (2026-12-03) to
 126,355,803 B for that same header; see
 [the toolchain note](#the-toolchain-is-not-pinned).
 
-**Dispatch 0.749 builds with `--ref engine/aef21dbb`.** `host-c` still pins
-`version-1ef59424f70d4932`, so a `workflow_dispatch` without `--ref` checks out
-`host-c` and resolves the **1ef** Release. Measured 2026-12-03: run
-`47144121872` did exactly that, logged `TAG: version-1ef59424f70d4932`, and
-skipped both platform jobs in 16 s with
+**Dispatch from `main`.** `main` carries the 0.749 pins; before 2026-12-05
+the default `host-c` still pinned `version-1ef59424f70d4932`, so a
+`workflow_dispatch` without `--ref` resolved the **1ef** Release. Measured
+2026-12-03: run `47144121872` did exactly that, logged
+`TAG: version-1ef59424f70d4932`, and skipped both platform jobs in 16 s with
 `engine-linux-x64-static-o3.tar.zst is already published`. The 0.749 Release
 held five assets — O0 for linux/macos/windows, `generated-c.tar.zst`,
 `simde-v0.8.2.tar.gz` — and no O3 asset. The working dispatch is

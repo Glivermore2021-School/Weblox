@@ -5,6 +5,15 @@
 include(FetchContent)
 find_program(WEBLOX_CURL curl REQUIRED)
 
+# A shipped bundle must not inherit whatever SDL3/curl the build machine has:
+# `bundle` presets set this OFF so the pinned sources are built in, and
+# WEBLOX_SDL3_CONSOLE stays OFF so SDL3 has a real video backend.  CI's smoke
+# test keeps both defaults (system packages when present, console SDL).
+option(WEBLOX_USE_SYSTEM_DEPS
+  "use system SDL3/curl when found; OFF builds the pinned sources" ON)
+option(WEBLOX_SDL3_CONSOLE
+  "build a console-only SDL3 when SDL3 comes from source" ON)
+
 # CMake's internal downloader is fragile on codeload.github.com; download and
 # verify with our own helper, then give FetchContent a local SOURCE_DIR.
 # `fatal` distinguishes required dependencies (curl, SDL3) from the optional
@@ -135,7 +144,9 @@ endfunction()
 # ---------------------------------------------------------------------------
 # libcurl (HTTP + URL API)
 # ---------------------------------------------------------------------------
-find_package(CURL QUIET)
+if(WEBLOX_USE_SYSTEM_DEPS)
+  find_package(CURL QUIET)
+endif()
 if(CURL_FOUND)
   set(WEBLOX_CURL_LIB CURL::libcurl)
 else()
@@ -170,15 +181,18 @@ endif()
 # ---------------------------------------------------------------------------
 # SDL3 (window, input, audio, threads, sync, timers)
 # ---------------------------------------------------------------------------
-find_package(SDL3 QUIET)
+if(WEBLOX_USE_SYSTEM_DEPS)
+  find_package(SDL3 QUIET)
+endif()
 if(SDL3_FOUND)
   set(WEBLOX_SDL3_LIB SDL3::SDL3)
 else()
   message(STATUS "SDL3 not found; building pinned SDL ${PIN_SDL3_VERSION}")
   set(SDL_SHARED OFF CACHE BOOL "" FORCE)
   set(SDL_STATIC ON CACHE BOOL "" FORCE)
-  # CI runners lack X11/Wayland dev headers; the smoke test does not window.
-  set(SDL_UNIX_CONSOLE_BUILD ON CACHE BOOL "" FORCE)
+  # CI smoke runners lack X11/Wayland dev headers and do not open a window;
+  # the bundle build installs those headers and sets WEBLOX_SDL3_CONSOLE=OFF.
+  set(SDL_UNIX_CONSOLE_BUILD ${WEBLOX_SDL3_CONSOLE} CACHE BOOL "" FORCE)
   set(SDL_TESTS OFF CACHE BOOL "" FORCE)
   set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
   set(SDL_INSTALL OFF CACHE BOOL "" FORCE)

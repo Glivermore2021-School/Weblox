@@ -19,6 +19,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#else
+#include <unistd.h>
+#endif
+
 #if defined(WEBLOX_HAVE_SDL3)
 #include <SDL3/SDL.h>
 #endif
@@ -126,6 +134,43 @@ static int parse_manifest(w2c_WebClient* inst, const char* json, size_t len,
   return 1;
 }
 
+static int try_manifest(w2c_WebClient* inst, const char* path, char* buf,
+                        size_t cap, int* count) {
+  long n = weblox_fs_read_file(path, buf, cap - 1);
+  if (n <= 0) return 0;
+  buf[n] = 0;
+  parse_manifest(inst, buf, (size_t)n, count);
+  fprintf(stderr, "[vfs] meta=%s\n", path);
+  return 1;
+}
+
+/* Directory of the running executable, without a trailing separator.  The
+ * runnable bundle keeps `data/` beside the executable, so double-clicking it
+ * must not depend on the working directory. */
+static int executable_dir(char* out, size_t cap) {
+  if (!out || cap == 0) return 0;
+  out[0] = 0;
+#if defined(_WIN32)
+  DWORD n = GetModuleFileNameA(NULL, out, (DWORD)cap);
+  if (n == 0 || n >= (DWORD)cap) return 0;
+#elif defined(__APPLE__)
+  uint32_t size = (uint32_t)cap;
+  if (_NSGetExecutablePath(out, &size) != 0) return 0;
+#else
+  ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+  if (n <= 0 || (size_t)n >= cap) return 0;
+  out[n] = 0;
+#endif
+  char* slash = strrchr(out, '/');
+#if defined(_WIN32)
+  char* backslash = strrchr(out, '\\');
+  if (!slash || (backslash && backslash > slash)) slash = backslash;
+#endif
+  if (!slash) return 0;
+  *slash = 0;
+  return 1;
+}
+
 static int register_metadata(w2c_WebClient* inst) {
   const char* no_reg = getenv("WC_NOREG");
   int count = 0;
@@ -135,24 +180,26 @@ static int register_metadata(w2c_WebClient* inst) {
     if (buf) {
       const char* custom = getenv("WC_META");
       int found = 0;
-      if (custom && *custom) {
-        long n = weblox_fs_read_file(custom, buf, CAP - 1);
-        if (n > 0) {
-          buf[n] = 0;
-          parse_manifest(inst, buf, (size_t)n, &count);
-          found = 1;
+      if (custom && *custom)
+        found = try_manifest(inst, custom, buf, CAP, &count);
+      char exe[1024];
+      if (!found && executable_dir(exe, sizeof exe)) {
+        static const char* const kRelative[] = {
+            "/data/meta.json",
+            "/../share/weblox/data/meta.json",
+        };
+        for (size_t i = 0; !found && i < sizeof kRelative / sizeof *kRelative;
+             ++i) {
+          char path[1200];
+          int n = snprintf(path, sizeof path, "%s%s", exe, kRelative[i]);
+          if (n <= 0 || (size_t)n >= sizeof path) continue;
+          found = try_manifest(inst, path, buf, CAP, &count);
         }
       }
-      for (size_t i = 0; !found && i < sizeof kMetaCandidates / sizeof *kMetaCandidates;
-           ++i) {
-        const char* path = kMetaCandidates[i];
-        long n = weblox_fs_read_file(path, buf, CAP - 1);
-        if (n <= 0) continue;
-        buf[n] = 0;
-        parse_manifest(inst, buf, (size_t)n, &count);
-        fprintf(stderr, "[vfs] meta=%s\n", path);
-        found = 1;
-      }
+      for (size_t i = 0;
+           !found && i < sizeof kMetaCandidates / sizeof *kMetaCandidates;
+           ++i)
+        found = try_manifest(inst, kMetaCandidates[i], buf, CAP, &count);
       if (!found)
         fprintf(stderr, "[vfs] no asset metadata found; using manifest\n");
       free(buf);

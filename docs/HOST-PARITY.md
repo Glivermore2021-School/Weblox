@@ -66,22 +66,25 @@ has one now.
 yyjson are compiled **into** the archive: a static archive carries its own
 objects, and CMake cannot fold a linked OBJECT library into one. Install rules
 write headers, the archive, `weblox.pc` and `meta.json`, and
-`.github/workflows/build-host.yml` packages `host-<platform>.tar.zst` and
-`weblox-<platform>.tar.zst` on all three legs.
+`.github/workflows/build-host.yml` packages `host-<platform>.tar.zst`,
+`weblox-<platform>.tar.zst` and `weblox-<platform>.zip` on all three legs; a
+`weblox-vX.Y.Z` tag publishes them.
 
 ### What installs
 
-Measured on Linux x86-64 (GNU 14.2.0, CMake 3.31.6, Release, pinned `1ef` O3
-archive): 24 files, `libwebloxhost.a` 726,224 B.
+Measured on Linux x86-64 (GNU 14.2.0, CMake 3.31.6, Release, pinned 0.749 O3
+archive, Dawn enabled): 27 files, `libwebloxhost.a` 995,822 B. This is the
+Dawn-enabled package; the pre-Dawn tree was 24 files / 726,224 B.
 
 ```
 prefix/
   bin/weblox
   include/wasm-rt.h                 # WC.h includes these two by name
   include/wasm-rt-exceptions.h
-  include/weblox/*.h                # 16 host headers
+  include/weblox/*.h                # 18 host headers
   include/weblox/wasm-rt-impl.h     # included by deferred.h and fibers.h
   lib/libwebloxhost.a
+  lib/libwebgpu_dawn.so             # the pinned backend
   lib/pkgconfig/weblox.pc
   share/weblox/meta.json            # host/engine pairing + toolchain
   share/weblox/data/meta.json       # the asset list registered at boot
@@ -94,7 +97,7 @@ runners, curl's own install rules, which put `libcurl.so*` in `lib/`.
 tarring the prefix — the first run packed the 369 MB binary into the host
 tarball that way, which made a 1 MB library package into a 99 MB download.
 
-With system SDL3 and curl, `cmake --install` writes exactly the 24 files below.
+With system SDL3 and curl, `cmake --install` writes exactly the 27 files above.
 
 The engine is **not** in this package. `weblox.pc` names
 `${libdir}/libwebloxengine.a`, so the engine tarball is extracted into the same
@@ -110,7 +113,7 @@ Cflags: -I${includedir}/weblox -I${includedir}
 Libs: -L${libdir} -Wl,--whole-archive ${libdir}/libwebloxengine.a
       -Wl,--no-whole-archive -Wl,--whole-archive ${libdir}/libwebloxhost.a
       -Wl,--no-whole-archive -lSDL3 -lcurl -lngtcp2 -lnghttp3
-      -lngtcp2_crypto_ossl -lssl -lcrypto -lpthread -lm -ldl
+      -lngtcp2_crypto_ossl -lssl -lcrypto -lwebgpu_dawn -lpthread -lm -ldl
 ```
 
 Both archives are force-loaded. The engine needs it because it reaches its own
@@ -188,11 +191,13 @@ that backend. Not reproduced here. The same build reports no QUIC backend — se
 - **Third-party libraries are the consumer's.** `weblox.pc` names SDL3, curl,
   ngtcp2, nghttp3 and OpenSSL but neither bundles nor locates them. Without
   them on the default search path the link fails rather than falling back.
-- **The pre-linked binary finds `data/meta.json` relative to its working
-  directory** (`WC_META` overrides it). The tarball ships it next to `bin/`, so
-  run from the unpacked root; there is no executable-relative lookup.
-- **Nothing is published.** `build-host` uploads workflow artifacts only;
-  tagging `weblox-vX.Y.Z` is manual.
+- **The pre-linked binary finds `data/meta.json` beside itself.** `vfs.c`
+  checks the executable's directory first, then `../share/weblox/data`, then
+  the working directory; `WC_META` still overrides all of them. The bundle
+  keeps `data/meta.json` next to the executable, so any cwd works.
+- **A `weblox-vX.Y.Z` tag publishes.** `build-host`'s final job attaches the
+  SDK and runnable archives to that Release (creating it when new); a dispatch
+  only uploads workflow artifacts.
 
 `host-smoke` is still the portability gate, and it now links the same library
 the package ships, so the split is covered on all three platforms by every

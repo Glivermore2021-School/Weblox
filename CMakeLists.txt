@@ -572,6 +572,18 @@ if(NOT WIN32)
   target_link_libraries(weblox PRIVATE m)
 endif()
 
+# The installed binary carries Dawn as a shared library.  Look for it next to
+# the executable (the runnable bundle layout) and in ../lib (the install
+# prefix).  Windows searches the executable's directory first, so it needs no
+# rpath entry.
+if(APPLE)
+  set_target_properties(weblox PROPERTIES
+    INSTALL_RPATH "@loader_path;@loader_path/../lib")
+elseif(UNIX)
+  set_target_properties(weblox PROPERTIES
+    INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib")
+endif()
+
 # ---------------------------------------------------------------------------
 # Install: the host package described in docs/RELEASE.md.
 #
@@ -615,6 +627,12 @@ endif()
 if(WEBLOX_HAVE_NGTCP2_TLS)
   string(APPEND WEBLOX_PC_SYSTEM_LIBS " -lngtcp2_crypto_ossl -lssl -lcrypto")
 endif()
+# A Dawn-enabled host archive has unresolved wgpu* references, and this file is
+# the only link line a consumer gets.  The matching library is installed next
+# to the archive (libwebgpu_dawn.so/.dylib, webgpu_dawn.lib on Windows).
+if(WEBLOX_HAVE_DAWN)
+  string(APPEND WEBLOX_PC_SYSTEM_LIBS " -lwebgpu_dawn")
+endif()
 if(WIN32)
   set(WEBLOX_PC_WHOLE_ENGINE "-Wl,/WHOLEARCHIVE:\${libdir}/webloxengine.lib")
   set(WEBLOX_PC_WHOLE_HOST "-Wl,/WHOLEARCHIVE:\${libdir}/webloxhost.lib")
@@ -642,6 +660,25 @@ set(WEBLOX_PUBLIC_HEADERS
 
 install(TARGETS webloxhost ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(TARGETS weblox RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
+# The Dawn backend is not vendored into the static archives.  Install the
+# library (and the Windows DLLs) so both the host package and the runnable
+# bundle are complete; weblox.pc names -lwebgpu_dawn above.
+if(WEBLOX_HAVE_DAWN)
+  if(WIN32)
+    if(WEBLOX_DAWN_RUNTIME_DLLS)
+      install(FILES ${WEBLOX_DAWN_RUNTIME_DLLS}
+        DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    endif()
+    if(WEBLOX_DAWN_LIBRARY AND EXISTS "${WEBLOX_DAWN_LIBRARY}")
+      install(FILES "${WEBLOX_DAWN_LIBRARY}"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    endif()
+  elseif(WEBLOX_WEBGPU_DAWN_LIB AND EXISTS "${WEBLOX_WEBGPU_DAWN_LIB}")
+    install(FILES "${WEBLOX_WEBGPU_DAWN_LIB}"
+      DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  endif()
+endif()
 install(FILES ${WEBLOX_PUBLIC_HEADERS}
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/weblox")
 # WC.h includes these two by name, so they install next to it, not next to the
@@ -662,3 +699,9 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/meta.json"
 
 enable_testing()
 add_test(NAME smoke COMMAND weblox)
+
+# First unit test: the bounds rules every guest access goes through.  It links
+# the host archive because guest_ptr() reads g_mem through mem.c.
+add_executable(guest_bounds tests/guest_bounds.c)
+target_link_libraries(guest_bounds PRIVATE webloxhost)
+add_test(NAME guest_bounds COMMAND guest_bounds)
