@@ -341,13 +341,20 @@ These were fixed earlier on 2026-12-05 and are still in the path:
   ([ShaderModule], [EntryPoint "main"]) is not present in the VertexState`
   (five occurrences, then `Invalid RenderPipeline`). It did not stop the scene,
   but that variant does not draw.
+- One session died after 52 s of gameplay with `FatalRuntimeError (RSL -
+  panic: 4472ae0-Event,10)` while the player was moving (`W`/`A`/`D`/`S`),
+  after `join: initialized dm` and ~34 s of play; the host printed `RBXCRASH`
+  and exited. An untouched 82 s run survived, so the correlation is with input
+  or with a job it starts, not with elapsed time. Not diagnosed yet.
 - `WEBLOX_PRESENT_CLEAR=1` (solid-colour present test), `WEBLOX_GPU_TRACE=1`
   (pass/draw/window sizes), `WC_WINDOW_SIZE=WxH` (initial window size) and
   `WC_WT_DUMP_DIR=<dir>` (QUIC vs ring stream dumps) are the diagnostics added
   with these findings; all are opt-in.
 
 The 0.749 O3 rebuild (run `47445526632`) ended `failure` at
-2026-12-05T02:05:15Z: the `linux-x64` leg failed **Compile engine objects**;
-`macos-arm64` and `windows-x64` succeeded. The failing job's log is not
-readable anonymously, so the compile cause is unknown. Existing O3 pins are
-unchanged; macOS still has no O3 archive.
+2026-12-05T02:05:15Z: the `linux-x64` leg failed **Compile engine objects**
+after 1h12m; `macos-arm64` and `windows-x64` succeeded. The job's only
+annotation is `The hosted runner lost communication with the server`, and its
+log is empty even authenticated, so the runner died before uploading; the
+compile state at disconnect is unknown and Archive/Package/Publish were
+skipped. Existing O3 pins are unchanged; macOS still has no O3 archive.

@@ -170,10 +170,18 @@ the window; `xwd -root` still fails with `BadMatch` on this display.
 
 The 0.749 O3 rebuild (run `47445526632`, head `f7c9267`) ended **`failure`** at
 2026-12-05T02:05:15Z: the `linux-x64` leg failed its **Compile engine objects**
-step, while `macos-arm64` and `windows-x64` succeeded. The failing job's log is
-not readable anonymously (`GET /actions/jobs/145433991524/logs` returned 190 B),
-so the compile cause is unknown. No pin changed: Linux and Windows keep the
-2026-12-03 O3 archives (`6053487e…` / `0ef11079…`), and macOS still has none.
+step after 1h12m, while `macos-arm64` and `windows-x64` succeeded. The job's
+only annotation is `The hosted runner lost communication with the server`; its
+log is empty even with an authenticated `gh run view --job 145433991524`, so
+the runner died before uploading and the compile state at the disconnect is
+unknown. Archive, Package and Publish were skipped. No pin changed: Linux and
+Windows keep the 2026-12-03 O3 archives (`6053487e…` / `0ef11079…`), and macOS
+still has none.
+
+One open runtime crash: one session died after 52 s of gameplay with
+`FatalRuntimeError (RSL - panic: 4472ae0-Event,10)` while the player was moving
+(`W`/`A`/`D`/`S`); an untouched 82 s run survived. Not yet diagnosed, and the
+host has no O3 build to compare against.
 
 ### WebGPU decode fixes before the visible frame (2026-12-05, superseded)
 
