@@ -211,6 +211,27 @@ incomplete object set. The archive step checks that `rt-wasm-rt-impl.o` is in
 the library, because the host links the archive only and the runtime has no
 other carrier.
 
+### Compile cache
+
+Each matrix leg wraps the compiler in `ccache`. The key is
+`ccache-<platform>-<opt><variant>-<ccache version>-<hash of deps/pins.env and
+tools/make_overlay.py>`. A client update changes `WC_H_SHA256` in
+`deps/pins.env` and therefore starts cold by design. A runtime-only change
+(`deps/wabt/`) leaves all 32 generated TUs byte-identical, which is the case
+the cache exists for. The compiler is not a key input: `compiler_check=string`
+puts its identity into every object's hash, so a compiler upgrade misses each
+object instead of returning one built by a different compiler.
+
+`max_size` is 1.5 GB per platform, so three platforms and both opt levels stay
+inside the 10 GB per-repository Actions cache limit; overflow evicts
+oldest-first and costs time, never correctness. `CCACHE_NOHASHDIR` keeps the
+checkout path out of the hash, and the absolute `-ivfsoverlay` path is stable
+on hosted runners. A cache hit shows as roughly 0 s in the timings artifact, so
+the `ccache stats` block at the end of **Compile engine objects** is the record
+of hit rate; a run without it did not use the cache. The package is installed
+from apt, Homebrew or Chocolatey on the hosted image, and a missing `ccache`
+fails the step rather than silently compiling uncached.
+
 If `force` is used, the new archive bytes change: update the corresponding
 `ENGINE_*_SHA256` value in `deps/pins.env` in the same commit, otherwise host
 downloads will fail hash verification.

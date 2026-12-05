@@ -75,6 +75,19 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      # A compile cache turns a runtime-only rebuild into a no-op for the 32
+      # generated TUs, which are byte-identical to the previous run.  The key
+      # carries the module hash, so a client update starts cold by design.
+      # 1.5 GB per platform keeps three platforms (and both opt levels) inside
+      # the 10 GB Actions cache limit; overflow evicts oldest-first and costs
+      # time, never correctness.
+      CCACHE_MAXSIZE: 1500M
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPRESSLEVEL: "1"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: string
     steps:
       - uses: actions/checkout@v4
 
@@ -207,6 +220,48 @@ jobs:
           echo "WC.h matches WC_H_SHA256: $got"
           echo "generated translation units: $(find "$gen" -maxdepth 1 -name 'WC_*.c' | wc -l)"
 
+      - name: ccache
+        id: ccache
+        if: steps.asset.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          # Ubuntu ships ccache; Homebrew and Chocolatey are already present on
+          # the hosted macOS and Windows images.  A missing cache is a broken
+          # optimisation, not a broken build, so this step fails loudly instead
+          # of silently compiling uncached.
+          if ! command -v ccache >/dev/null 2>&1; then
+            case "${RUNNER_OS}" in
+              Linux)   sudo apt-get update -qq && sudo apt-get install -y -qq ccache ;;
+              macOS)   brew install ccache ;;
+              Windows) choco install ccache -y ;;
+              *) echo "unsupported runner OS: ${RUNNER_OS}" >&2; exit 1 ;;
+            esac
+          fi
+          command -v ccache >/dev/null 2>&1 || { echo "ccache is not available" >&2; exit 1; }
+          ccache --version | head -1
+          ccache --set-config=max_size=1500M
+          ccache --set-config=compression=true
+          ccache --set-config=compression_level=1
+          ccache --set-config=compiler_check=string
+          dir=$(ccache --get-config=cache_dir)
+          [ -n "$dir" ] || { echo "ccache reported an empty cache_dir" >&2; exit 1; }
+          echo "cache dir: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "version=$(ccache --version | head -1 | tr -c 'A-Za-z0-9._-' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        if: steps.asset.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          # The overlay and the module are inputs to every generated TU, so
+          # their hashes belong in the key.  The ccache version is in it too:
+          # a cache written by another ccache release may not be readable.
+          # The compiler is not a key input because compiler_check=string puts
+          # its identity into every object's hash; a compiler upgrade misses
+          # each object and repopulates the same directory.
+          path: ${{ steps.ccache.outputs.dir }}
+          key: ccache-${{ matrix.platform }}-${{ inputs.opt }}${{ steps.asset.outputs.suffix }}-${{ steps.ccache.outputs.version }}-${{ hashFiles('deps/pins.env', 'tools/make_overlay.py') }}
+
       - name: Compile engine objects
         if: steps.asset.outputs.skip != 'true'
         env:
@@ -234,6 +289,14 @@ jobs:
           if [ "$DEBUG" = true ]; then overlay_args="--trap-trace"; fi
           cc=$(command -v clang || command -v cc)
           [ -n "$cc" ] || { echo "clang not found" >&2; exit 1; }
+          # A cache hit reports ~0 s in the timings artifact.  The stats dump at
+          # the end of this step is what distinguishes a hit from a fast compile.
+          ccache_bin=$(command -v ccache || true)
+          ccmd=("$cc")
+          if [ -n "$ccache_bin" ]; then
+            ccmd=("$ccache_bin" "$cc")
+            echo "ccache: $("$ccache_bin" --version | head -1)"
+          fi
 
           # SIMDE supplies the wasm SIMD intrinsics used by the generated C.
           # Use gh release download for the mirrored tarball.  Raw curl to
@@ -310,7 +373,7 @@ jobs:
               if [ -n "$wc0_opt" ] && [ "$(basename "$f")" = "WC_0.c" ]; then
                 tu_opt="$wc0_opt"
               fi
-              if "$cc" $tu_opt $flags -c "$f" -o "$out"; then
+              if "${ccmd[@]}" $tu_opt $flags -c "$f" -o "$out"; then
                 echo "$((SECONDS - start)) $size $(basename "$f")" >> "$timings"
               else
                 echo "$((SECONDS - start)) $size $(basename "$f") FAILED" >> "$timings"
@@ -333,6 +396,10 @@ jobs:
           [ "$compile_failed" -eq 0 ] \
             || { echo "a translation unit failed to compile" >&2; exit 1; }
           echo "compiled $(ls "$obj"/*.o | wc -l) objects"
+          if [ -n "$ccache_bin" ]; then
+            echo "ccache stats"
+            "$ccache_bin" --show-stats
+          fi
 
       - name: Upload compile timings
         if: always() && steps.asset.outputs.skip != 'true'
