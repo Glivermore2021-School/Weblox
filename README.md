@@ -52,9 +52,10 @@ leaves `libwebgpu_dawn` external; `build-host.yml` passes
 at O3 by `build-engine.yml`. The 0.749 O3 archives exist for Linux
 (97,517,327 B, SHA-256 `6053487e…`) and Windows (103,342,482 B, `0ef11079…`)
 and their extracted `WC.h` hashes to `5f58ea91…`, the same module as the
-generated C. macOS O3 is being rebuilt; until it is published, `prebuilt`
-falls back to the next published level (O2, then O1, then O0) instead of
-downloading the incompatible 1ef archive. The O0 archives remain for the debug loop. A host
+generated C. macOS O3 is unpublished: the 2026-12-04 rebuild (run
+`47445526632`) failed its linux-x64 compile, and no macOS asset was published.
+Until one is, `prebuilt` falls back to the next published level (O2, then O1,
+then O0) instead of downloading the incompatible 1ef archive. The O0 archives remain for the debug loop. A host
 built with `build-o3` (`cmake -S . -B build-o3`, default `auto`) boots to
 `SMOKE_OK mem=4294967296`, `startup_ms=552`, `join: initialized dm` and exits
 0.
@@ -167,9 +168,12 @@ CopyDst|RenderAttachment. A probe of a texture without CopySrc is now skipped
 instead of submitting an invalid command buffer. `xwd -id <client>` captures
 the window; `xwd -root` still fails with `BadMatch` on this display.
 
-The O3 all-platform build (run `47445526632`) is still `in_progress`
-(`updatedAt=2026-12-04T23:17:48Z`, checked 2026-12-05T02:20Z); no O3 asset or
-hash is claimed.
+The 0.749 O3 rebuild (run `47445526632`, head `f7c9267`) ended **`failure`** at
+2026-12-05T02:05:15Z: the `linux-x64` leg failed its **Compile engine objects**
+step, while `macos-arm64` and `windows-x64` succeeded. The failing job's log is
+not readable anonymously (`GET /actions/jobs/145433991524/logs` returned 190 B),
+so the compile cause is unknown. No pin changed: Linux and Windows keep the
+2026-12-03 O3 archives (`6053487e…` / `0ef11079…`), and macOS still has none.
 
 ### WebGPU decode fixes before the visible frame (2026-12-05, superseded)
 
@@ -402,8 +406,10 @@ pin) and `build-749` extracts `engine-linux-x64-static-o0.tar.zst`
 2026-12-04 runtime rebuild), and their executables measure **375,194,368 B**
 and **984,010,672 B**. The 296,473,616 B executable in `docs/ENGINE.md` is the
 `1ef` O3 one. The macOS leg of run `47145531396` was cancelled before it
-started, so there was no 0.749 O3 archive for macOS; the 2026-12-04 rebuild
-will publish it, and `prebuilt` falls back to O0 until then. See
+started, so there was no 0.749 O3 archive for macOS. The 2026-12-04 rebuild
+(run `47445526632`) failed at `Compile engine objects` on linux-x64
+(`macos-15` and `windows-2022` succeeded), so there is still no macOS O3 pin
+and `prebuilt` falls back to O0. See
 [`docs/ENGINE.md`](docs/ENGINE.md#where-the-wasm-comes-from).
 
 ### The SignalR upgrade needs the cookie, and the engine still sends nothing

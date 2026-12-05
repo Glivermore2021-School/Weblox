@@ -346,6 +346,8 @@ These were fixed earlier on 2026-12-05 and are still in the path:
   `WC_WT_DUMP_DIR=<dir>` (QUIC vs ring stream dumps) are the diagnostics added
   with these findings; all are opt-in.
 
-The O3 all-platform build (run `47445526632`) was still `in_progress` at
-2026-12-05T02:20Z (`updatedAt=2026-12-04T23:17:48Z`); no O3 asset or hash is
-claimed.
+The 0.749 O3 rebuild (run `47445526632`) ended `failure` at
+2026-12-05T02:05:15Z: the `linux-x64` leg failed **Compile engine objects**;
+`macos-arm64` and `windows-x64` succeeded. The failing job's log is not
+readable anonymously, so the compile cause is unknown. Existing O3 pins are
+unchanged; macOS still has no O3 archive.
