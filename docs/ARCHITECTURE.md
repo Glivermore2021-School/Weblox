@@ -65,7 +65,14 @@ browser normally provides. Here it is emulated:
 
 - `fibers.c` — stackful coroutines via minicoro. Each fiber saves and restores
   WABT's trap, unwind and exception state, so a trap inside a fiber does not
-  corrupt the caller.
+  corrupt the caller. It also emulates JSPI's stack isolation: every fiber owns
+  a fixed `[base, end)` window and its stack pointer; on suspend the live
+  `[sp, base)` bytes are copied to host memory and on resume they are restored.
+  Without this the host's HTTP pump, running engine code on the host stack
+  between turns, overwrote a parked root's task boxes and the next
+  `call_indirect` read a string as a funcref index. Worker roots are not
+  stack-copied: doing so made the engine's Rust start routine hit
+  `unreachable` (see `docs/RENDERING.md`).
 - `atomics.c` / `futex.c` — wait/notify on SDL3 atomics. The old `f807`
   generated C ships no-op stubs; `tools/make_overlay.py` redirects them through
   a clang VFS overlay. The new `1ef` header declares the functions and

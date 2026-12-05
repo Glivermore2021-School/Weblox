@@ -359,10 +359,15 @@ static void pump_sdl_events(void) {
       case SDL_EVENT_QUIT:
         g_should_close = 1;
         return;
-      case SDL_EVENT_WINDOW_RESIZED:
+      case SDL_EVENT_WINDOW_RESIZED: {
+        int pw = 0, ph = 0;
+        if (g_window) SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+        fprintf(stderr, "[window] resized %dx%d pixels=%dx%d\n",
+                (int)event.window.data1, (int)event.window.data2, pw, ph);
         g_width = event.window.data1;
         g_height = event.window.data2;
         break;
+      }
       case SDL_EVENT_TEXT_INPUT: {
         if (weblox_text_input_focused())
           weblox_text_input_set_pending(event.text.text);
@@ -604,6 +609,14 @@ u32 w2c_env_emscripten_get_gamepad_status(struct w2c_env* env, u32 index, u32 ou
 bool weblox_window_init(int width, int height) {
   if (width > 0) g_width = width;
   if (height > 0) g_height = height;
+  /* WC_WINDOW_SIZE=WxH overrides the initial canvas/window size.  Useful when
+   * diagnosing swapchain recreation after the engine resizes the canvas. */
+  const char* want = getenv("WC_WINDOW_SIZE");
+  int ow = 0, oh = 0;
+  if (want && sscanf(want, "%dx%d", &ow, &oh) == 2 && ow > 1 && oh > 1) {
+    g_width = ow;
+    g_height = oh;
+  }
 #if defined(WEBLOX_HAVE_SDL3)
   // Keep SIGTERM/SIGINT available to the host so bounded test runs can be
   // killed; SDL otherwise installs graceful shutdown handlers for them.
@@ -740,6 +753,11 @@ static void screenshot_if_requested(void) {
 
 void weblox_window_present(void) {
 #if defined(WEBLOX_HAVE_SDL3)
+  /* With WebGPU the engine presented into the Vulkan surface already.  A GL
+   * swap here would put a black GL backbuffer in front of it; the GL drawable
+   * was created at the initial window width, which is why only the rightmost
+   * 1366-1280 = 86 px of the Vulkan image used to show (measured 2026-12-05). */
+  if (webgpu_surface_active()) return;
   screenshot_if_requested();
   if (g_ready && g_window) SDL_GL_SwapWindow(g_window);
 #else
@@ -750,6 +768,15 @@ void weblox_window_present(void) {
 void weblox_window_size(int* width, int* height) {
   if (width) *width = g_width;
   if (height) *height = g_height;
+}
+
+void weblox_window_pixel_size(int* width, int* height) {
+  int w = 0, h = 0;
+#if defined(WEBLOX_HAVE_SDL3)
+  if (g_window) SDL_GetWindowSizeInPixels(g_window, &w, &h);
+#endif
+  if (width) *width = w;
+  if (height) *height = h;
 }
 
 void* weblox_window_handle(void) {

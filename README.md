@@ -98,7 +98,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/CI.md`](docs/CI.md) | all workflows in detail, dependency pinning |
 | [`docs/WEBTRANSPORT-STACK.md`](docs/WEBTRANSPORT-STACK.md) | libwtf/picoquic comparison and why ngtcp2 + nghttp3 stays |
 | [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md) | what is inside the wasm, the JS loader contract, the WebGPU discrepancy |
-| [`docs/JOIN.md`](docs/JOIN.md) | gamejoin request, loader handoff, host pre-join, the black-frame blocker |
+| [`docs/JOIN.md`](docs/JOIN.md) | gamejoin request, loader handoff, host pre-join, the replication stream |
 | [`docs/RENDERING.md`](docs/RENDERING.md) | WebGPU-first decision, GL fallback gate, the Deno client as oracle |
 | [`docs/ENGINE-UPDATE.md`](docs/ENGINE-UPDATE.md) | the per-client engine update runbook |
 | [`data/README.md`](data/README.md) | the client asset index and how to regenerate it |
@@ -118,9 +118,60 @@ under `docs/`.
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 findings recorded before 2026-12-03 name `version-1ef59424f70d4932` where they
-used it.
+used it. Entries are chronological: any entry below that says the window or
+frame is still black predates the 2026-12-05 visible-frame entry at the top and
+was true for the build it names.
 
-### WebGPU: shaders compile and the loader draws, but the inspected frame is still black (2026-12-05)
+### WebGPU renders a visible Crossroads frame (2026-12-05)
+
+The 0.749 O0 host now renders place 1818 on WebGPU: the window shows the
+Crossroads scene, its UI, leaderboard and hotbar. An 85 s run reports **166
+shader modules, 42 pipelines, 104 command buffers, 12,204 draws and 103
+presents**, with 99 and 40 draws in the two 1366x699 passes. Both the engine
+texture and the acquired surface texture read back
+**`nonblack=954834/954834`** (`WEBLOX_GPU_READBACK=1`), and a capture of the
+client window (`xwd -id <client>`) is the full frame.
+
+Three independent bugs produced the black window; each is detailed in
+[docs/RENDERING.md](docs/RENDERING.md#webgpu-renders-a-visible-frame-2026-12-05):
+
+1. **A parked fiber's guest stack was overwritten by the host pump.** A gdb
+   hardware watchpoint on the parked main-loop root's task box (`0xf78938 + 4`)
+   caught an `i64_store_shared` inside `w2c_WebClient_f152292`, called from
+   `weblox_http_pump` on the host stack while the root was suspended. It zeroed
+   the task-box copies, and the next `call_indirect` read ASCII `.com` as a
+   table index. `fibers.c` now copies the live `[sp, base)` bytes out on
+   suspend and back on resume (JSPI semantics) for **main-thread roots**, and a
+   fiber keeps the `base`/`end` window it was created with instead of
+   inheriting whichever window is currently installed. Worker roots are
+   excluded: saving them made every worker start routine panic in the engine's
+   Rust code (`f996 -> f1000 -> f153221`, unreachable); the cause is unknown.
+2. **The GL swap covered the Vulkan image.** `main.c` calls
+   `weblox_window_present()` every turn, which called `SDL_GL_SwapWindow` even
+   in WebGPU mode. The GL drawable stayed at the initial 1280 width, so it
+   covered all but the rightmost 1366-1280 = 86 px of the Vulkan frame — the
+   strip that was visible. Clearing the swapchain to a solid colour showed
+   exactly that 86 px strip, and starting the window at 1366 px made the strip
+   disappear. The swap is now skipped when a WebGPU surface is active.
+3. **The cross-thread signal queue dropped replication chunks.** The queue was
+   a fixed 64 slots with silent drops when full. A measured join received
+   964,420 B on the replication stream but wrote 963,395 B into the engine's
+   ring; the missing chunk made zstd report `Expected to decompress 14891
+   bytes but got -20` and the client disconnect. The queue now grows and drains
+   the whole backlog per mailbox turn; the ring stream is byte-identical to the
+   QUIC stream and the connection stays up.
+
+The surface readback needs `CopySrc` in the surface usage; it is added only
+when `WEBLOX_GPU_READBACK=1` is set, because a canvas texture is normally
+CopyDst|RenderAttachment. A probe of a texture without CopySrc is now skipped
+instead of submitting an invalid command buffer. `xwd -id <client>` captures
+the window; `xwd -root` still fails with `BadMatch` on this display.
+
+The O3 all-platform build (run `47445526632`) is still `in_progress`
+(`updatedAt=2026-12-04T23:17:48Z`, checked 2026-12-05T02:20Z); no O3 asset or
+hash is claimed.
+
+### WebGPU decode fixes before the visible frame (2026-12-05, superseded)
 
 Relinked `build-749` against the pinned Linux O0 archive (`9b769095…`,
 136,928,796 B) and ran place 1818 with `FFlagWasmPreferWebGPU=True` for 45 s
@@ -134,7 +185,7 @@ to **865 / 704 / 5,101 / 7,596 B**, and the `Entry point "main" does not
 exist` errors disappear.
 
 Five accompanying fixes are recorded in
-[docs/RENDERING.md](docs/RENDERING.md#current-webgpu-state-shaders-compile-present-runs-frame-still-black-2026-12-05):
+[docs/RENDERING.md](docs/RENDERING.md#webgpu-renders-a-visible-frame-2026-12-05):
 compute-pass descriptors are decoded instead of passed as wasm32 guest
 pointers (the old path walked a 32-bit `nextInChain` as a native pointer and
 trapped with `Call stack exhausted`); `WGPU_STRLEN` (`0xFFFFFFFF`) is treated
@@ -149,19 +200,16 @@ colour attachment with a non-null view and clear+store. Their targets were
 **4096x7680 and 128x128** (font/glyph atlases), not the 1366x699 scene target;
 no scene pass appears before the trap. A host readback of the
 presented 1366x699 texture (`WEBLOX_GPU_READBACK=1`, 256-byte rows) returned
-**`nonblack=0/954834` on presented frames 2 and 3**. Draws are issued, but the
-presented image is still black. The run also still ends with
+**`nonblack=0/954834` on presented frames 2 and 3**. At that point the
+presented image was still black; the three causes above were found after this
+measurement. The run also still ended with
 `[def] main_loop_iteration trapped: Unreachable instruction executed` and then
 `Invalid call_indirect or return_call_indirect` in the loader/event loop.
 The earlier “table index 0 with a null entry” description did **not**
-reproduce; gdb now lands in `func_types_eq_slowpath` via
+reproduce; gdb landed in `func_types_eq_slowpath` via
 `w2c_WebClient_f4569`, and the frame's reported index decodes to ASCII
-`.com`, so that frame read is not a reliable table index. No visible-frame
-claim is made.
-
-The O3 all-platform build (run `47445526632`) was still `in_progress` at
-2026-12-05T00:50Z (`updatedAt=2026-12-04T23:17:48Z`); no O3 asset or hash is
-claimed.
+`.com`, so that frame read is not a reliable table index. The first entry
+above supersedes this one.
 
 ### WebGPU is selected; the older pinned archive trapped before the shader pack (2026-12-04, fixed)
 
@@ -211,7 +259,7 @@ In GL mode the same run loads 1,827 shaders, reaches `SceneManager`, and makes
 `DefaultUnifiedPlasticVS*` variants are still absent. The WebGPU surface/callback
 trap is the nearer blocker because the real 0.749 settings prefer WebGPU.
 
-Details in [`docs/RENDERING.md`](docs/RENDERING.md#current-webgpu-state-shaders-compile-present-runs-frame-still-black-2026-12-05).
+Details in [`docs/RENDERING.md`](docs/RENDERING.md#webgpu-renders-a-visible-frame-2026-12-05).
 
 ### The browser's extension list, the task-box trap, and a local DM smoke (2026-12-04)
 

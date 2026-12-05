@@ -67,6 +67,11 @@ typedef struct weblox_fiber {
   struct {
     u32 sp, base, end;
   } guest;
+  // JSPI keeps a suspended fiber's stack private.  Here every fiber shares the
+  // one linear-memory stack window, so the live bytes of a fiber that is not
+  // running are copied out on suspend and restored on resume.
+  unsigned char* saved_stack;
+  u32 saved_cap, saved_sp, saved_len;
   weblox_runtime_state rt;
   struct weblox_fiber* next;
 } weblox_fiber;
@@ -135,11 +140,20 @@ static weblox_runtime_state fresh_runtime(void) {
   return state;
 }
 
+// Only the stack pointer moves with execution.  For a real fiber `base`/`end`
+// are its own window, fixed when it was created: the instance's g7/g6
+// describe whichever window is currently installed, so copying them here made
+// a root inherit a guest fiber's limits (measured 2026-12-05: a worker root
+// acquired base=0x23fd3e0 from a suspended fiber, then trapped on resume).
+// The host pseudo-fiber is the exception: its window *is* the thread's main
+// stack limits, so it re-reads them whenever control returns to it.
 static void capture_guest(weblox_fiber* fiber) {
   if (!fiber || !fiber->inst) return;
   fiber->guest.sp = w2c_WebClient_get_stack_ptr(fiber->inst);
-  fiber->guest.base = w2c_WebClient_get_stack_base(fiber->inst);
-  fiber->guest.end = w2c_WebClient_get_stack_end(fiber->inst);
+  if (fiber == &g_ft.host) {
+    fiber->guest.base = w2c_WebClient_get_stack_base(fiber->inst);
+    fiber->guest.end = w2c_WebClient_get_stack_end(fiber->inst);
+  }
 }
 
 static void restore_guest(const weblox_fiber* fiber) {
@@ -184,9 +198,80 @@ static weblox_fiber* alloc_fiber(void) {
   return fiber;
 }
 
+/* A fiber that is not running must not lose its stack bytes: host callbacks
+ * (the HTTP pump, timers, a worker's mailbox) run engine code on the host
+ * stack while another fiber is parked, and their frames grow down through the
+ * parked fiber's live region.  Measured 2026-12-05: an `i64_store_shared` in
+ * `w2c_WebClient_f152292`, called from `weblox_http_pump`, zeroed the parked
+ * main-loop root's task-box copies at 0xf78938, which made the next
+ * `call_indirect` read a string as a funcref index.  JSPI copies a suspended
+ * fiber's stack out and back; this is the same thing. */
+static int stack_save_enabled(void) {
+  static int cached = -1;
+  if (cached < 0) cached = getenv("WC_NO_FIB_STACK_SAVE") ? 0 : 1;
+  return cached;
+}
+
+static void save_guest_stack(weblox_fiber* fiber) {
+  if (!stack_save_enabled()) return;
+  // Engine guest fibers (root == 0) get their own window from
+  // create_suspended_fiber_js, outside the thread's main stack, so nothing
+  // overlaps them.  A root runs on the thread's main stack, whose top is also
+  // where host callbacks allocate: that is the window that must be preserved.
+  if (!fiber || !fiber->root || !fiber->co || !fiber->inst) return;
+  /* Worker roots are excluded: saving and restoring a worker root's stack made
+   * every worker start routine panic in the engine's Rust code (f996 -> f1000
+   * -> f153221, "unreachable", measured 2026-12-05).  The main thread is the
+   * one where `weblox_http_pump` runs engine code between turns and overwrites
+   * a parked root's task boxes, which is the corruption this guards against. */
+  if (!weblox_fiber_on_main_thread()) return;
+  if (fiber->dead || fiber->state == FSTATE_DEAD) return;
+  u32 sp = w2c_WebClient_get_stack_ptr(fiber->inst);
+  u32 base = fiber->guest.base;
+  if (!base) base = w2c_WebClient_get_stack_base(fiber->inst);
+  if (!base || sp >= base) return;
+  u32 len = base - sp;
+  // A window this large is not a real live stack; do not allocate for it.
+  if (len > (16u << 20)) return;
+  if (fiber->saved_cap < len) {
+    unsigned char* grown = realloc(fiber->saved_stack, len);
+    if (!grown) return;
+    fiber->saved_stack = grown;
+    fiber->saved_cap = len;
+  }
+  const unsigned char* src = guest_ptr(sp, len);
+  if (!src) return;
+  memcpy(fiber->saved_stack, src, len);
+  fiber->saved_sp = sp;
+  fiber->saved_len = len;
+  if (verbose())
+    fprintf(stderr, "[fib] save key=%u sp=%u len=%u\n", fiber->key, sp, len);
+}
+
+static void restore_guest_stack(weblox_fiber* fiber) {
+  if (!stack_save_enabled()) return;
+  if (!fiber || !fiber->root || !fiber->saved_len || !fiber->inst) return;
+  if (!weblox_fiber_on_main_thread()) return;
+  unsigned char* dst = guest_ptr(fiber->saved_sp, fiber->saved_len);
+  if (dst && fiber->saved_stack)
+    memcpy(dst, fiber->saved_stack, fiber->saved_len);
+  if (verbose())
+    fprintf(stderr, "[fib] restore key=%u sp=%u len=%u\n", fiber->key,
+            fiber->saved_sp, fiber->saved_len);
+  fiber->saved_len = 0;
+}
+
+static void free_guest_stack(weblox_fiber* fiber) {
+  if (!fiber) return;
+  free(fiber->saved_stack);
+  fiber->saved_stack = NULL;
+  fiber->saved_cap = fiber->saved_len = fiber->saved_sp = 0;
+}
+
 static void install_fiber(weblox_fiber* fiber) {
   weblox_runtime_restore(&fiber->rt);
   restore_guest(fiber);
+  restore_guest_stack(fiber);
   g_ft.current = fiber;
 }
 
@@ -232,6 +317,7 @@ static u32 switch_away(weblox_fiber* target, u32 key, fstate state,
   }
   weblox_runtime_capture(&self->rt);
   capture_guest(self);
+  save_guest_stack(self);
   self->key = key;
   self->state = state;
   if (verbose())
@@ -272,6 +358,7 @@ u32 weblox_fiber_park(void) {
   if (!self->co) return 0;  // native host stack: nothing to suspend
   weblox_runtime_capture(&self->rt);
   capture_guest(self);
+  save_guest_stack(self);
   self->prev_state = self->state;
   self->prev_key = self->key;
   self->state = FSTATE_PARKED;
@@ -517,6 +604,7 @@ void weblox_root_free(void* handle) {
   }
   if (g_ft.root == root) g_ft.root = NULL;
   root->used = 0;
+  free_guest_stack(root);
   free(root);
 }
 
@@ -565,6 +653,7 @@ u32 w2c_env_0x5F_asyncjs_0x5Fcreate_suspended_fiber_js(
       fiber->co = NULL;
     }
     unlink_fiber(fiber);
+    free_guest_stack(fiber);
     free(fiber);
   }
   return result;
@@ -617,6 +706,7 @@ void w2c_env_fiber_destroy_js(struct w2c_env* env, u32 h) {
   }
   fiber->used = 0;
   fiber->state = FSTATE_DEAD;
+  free_guest_stack(fiber);
   free(fiber);
 }
 

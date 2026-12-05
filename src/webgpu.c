@@ -25,6 +25,7 @@
 #include "host.h"
 #include "guest.h"
 #include "webgpu.h"
+#include "window.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -49,6 +50,15 @@ static WGPUDevice g_device;
 static WGPUQueue g_queue;
 static u32 g_preinit_device;
 static u64 g_shaders, g_pipelines, g_command_buffers, g_submits, g_draws, g_presents;
+static u64 g_pass_draws;      /* draws recorded in the current render pass */
+static u32 g_pass_w, g_pass_h, g_pass_samples;
+static int g_pass_big;        /* current pass matches the canvas size range */
+
+static int gpu_trace(void) {
+  static int cached = -1;
+  if (cached < 0) cached = getenv("WEBLOX_GPU_TRACE") ? 1 : 0;
+  return cached;
+}
 static volatile int g_adapter_done, g_device_done;
 static int g_adapter_status = -1, g_device_status = -1;
 #endif
@@ -678,6 +688,9 @@ static WGPUSurfaceConfiguration gpu_surface_config(u32 p, WGPUTextureFormat* fmt
   c.viewFormats = count ? fmt : NULL;
   c.alphaMode = (WGPUCompositeAlphaMode)g_u32(p + 40);
   c.presentMode = WGPUPresentMode_Fifo;
+  /* The debug readback copies the presented image back to a host buffer.  A
+   * surface texture only exposes CopySrc when it is configured with it. */
+  if (getenv("WEBLOX_GPU_READBACK")) c.usage |= WGPUTextureUsage_CopySrc;
   return c;
 }
 
@@ -970,6 +983,8 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
 }
 
 void* webgpu_surface_handle(void) { return g_surface; }
+
+bool webgpu_surface_active(void) { return g_surface != NULL; }
 
 #if defined(WEBLOX_HAVE_DAWN)
 typedef struct {
@@ -1483,6 +1498,9 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     WGPUTextureFormat fmts[8];
     size_t nf = 0;
     WGPUSurfaceConfiguration c = gpu_surface_config(a1, fmts, &nf);
+    if (gpu_trace())
+      fprintf(stderr, "[gpu] surface configure %ux%u fmt=%d usage=%x\n",
+              c.width, c.height, (int)c.format, (unsigned)c.usage);
     wgpuSurfaceConfigure(s, &c);
     return 0;
   }
@@ -1516,22 +1534,38 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     WGPURenderPassColorAttachment colors[8];
     WGPURenderPassDepthStencilAttachment depth;
     WGPURenderPassDescriptor d = gpu_render_pass_desc(a1, colors, 8, &depth);
-    static unsigned pass_logs = 0;
-    if (pass_logs < 6) {
-      ++pass_logs;
-      WGPUTexture pass_tex =
-          d.colorAttachmentCount ? gpu_view_texture(d.colorAttachments[0].view)
-                                 : NULL;
+    WGPUTexture pass_tex =
+        d.colorAttachmentCount ? gpu_view_texture(d.colorAttachments[0].view)
+                               : NULL;
+    g_pass_draws = 0;
+    g_pass_w = pass_tex ? wgpuTextureGetWidth(pass_tex) : 0;
+    g_pass_h = pass_tex ? wgpuTextureGetHeight(pass_tex) : 0;
+    g_pass_samples = pass_tex ? wgpuTextureGetSampleCount(pass_tex) : 0;
+    g_pass_big = g_pass_w >= 512 || g_pass_h >= 512;
+    if (g_pass_big && gpu_trace())
       fprintf(stderr,
-              "[gpu] pass colors=%zu view0=%p target=%ux%u load0=%d "
-              "store0=%d depth=%p\n",
-              d.colorAttachmentCount,
-              d.colorAttachmentCount ? (void*)d.colorAttachments[0].view : NULL,
-              pass_tex ? wgpuTextureGetWidth(pass_tex) : 0,
-              pass_tex ? wgpuTextureGetHeight(pass_tex) : 0,
+              "[gpu] pass target=%ux%u samples=%u fmt=%d load0=%d store0=%d "
+              "resolve0=%p depth=%p clear=%.3f,%.3f,%.3f,%.3f\n",
+              g_pass_w, g_pass_h, g_pass_samples,
+              pass_tex ? (int)wgpuTextureGetFormat(pass_tex) : -1,
               d.colorAttachmentCount ? (int)d.colorAttachments[0].loadOp : -1,
               d.colorAttachmentCount ? (int)d.colorAttachments[0].storeOp : -1,
-              (void*)d.depthStencilAttachment);
+              d.colorAttachmentCount
+                  ? (void*)d.colorAttachments[0].resolveTarget
+                  : NULL,
+              (void*)d.depthStencilAttachment,
+              d.colorAttachmentCount ? d.colorAttachments[0].clearValue.r : 0.0,
+              d.colorAttachmentCount ? d.colorAttachments[0].clearValue.g : 0.0,
+              d.colorAttachmentCount ? d.colorAttachments[0].clearValue.b : 0.0,
+              d.colorAttachmentCount ? d.colorAttachments[0].clearValue.a : 0.0);
+    if (!g_pass_big && g_pass_w && g_pass_h && gpu_trace()) {
+      static unsigned small_logs = 0;
+      if (small_logs < 6) {
+        ++small_logs;
+        fprintf(stderr, "[gpu] pass target=%ux%u samples=%u depth=%p\n",
+                g_pass_w, g_pass_h, g_pass_samples,
+                (void*)d.depthStencilAttachment);
+      }
     }
     return gpu_wrapped_at(wgpuCommandEncoderBeginRenderPass(e, &d),
                           w2c_WebClient_emwgpuCreateRenderPassEncoder,
@@ -1601,19 +1635,34 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   if (!strcmp(n, "RenderPassEncoderEnd")) {
     WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
     if (p) wgpuRenderPassEncoderEnd(p);
+    if (g_pass_big && gpu_trace())
+      fprintf(stderr, "[gpu] pass end target=%ux%u draws=%llu\n", g_pass_w,
+              g_pass_h, (unsigned long long)g_pass_draws);
+    g_pass_big = 0;
     return 0;
   }
   if (!strcmp(n, "RenderPassEncoderDraw")) {
     WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
     if (p) { wgpuRenderPassEncoderDraw(p, (u32)args[1], (u32)args[2],
-                                       (u32)args[3], (u32)args[4]); ++g_draws; }
+                                       (u32)args[3], (u32)args[4]);
+             if (g_pass_big && gpu_trace() && g_pass_draws < 8)
+               fprintf(stderr, "[gpu] draw target=%ux%u v=%u/%u inst=%u/%u\n",
+                       g_pass_w, g_pass_h, (u32)args[1], (u32)args[2],
+                       (u32)args[3], (u32)args[4]);
+             ++g_draws; ++g_pass_draws; }
     return 0;
   }
   if (!strcmp(n, "RenderPassEncoderDrawIndexed")) {
     WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
     if (p) { wgpuRenderPassEncoderDrawIndexed(p, (u32)args[1], (u32)args[2],
                                              (u32)args[3], (u32)args[4],
-                                             (u32)args[5]); ++g_draws; }
+                                             (u32)args[5]);
+             if (g_pass_big && gpu_trace() && g_pass_draws < 8)
+               fprintf(stderr,
+                       "[gpu] drawidx target=%ux%u i=%u/%u vbase=%u inst=%u/%u\n",
+                       g_pass_w, g_pass_h, (u32)args[1], (u32)args[2],
+                       (u32)args[3], (u32)args[4], (u32)args[5]);
+             ++g_draws; ++g_pass_draws; }
     return 0;
   }
   if (!strcmp(n, "RenderPassEncoderSetPipeline")) {
@@ -1790,10 +1839,16 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
 /* One-shot frame probe: copy the presented engine texture into a host buffer
  * and count non-black pixels.  This is the only way to verify a frame on a
  * display where X11 screen capture is unavailable. */
-static void gpu_probe_texture(WGPUTexture tex) {
+static void gpu_probe_texture_tagged(WGPUTexture tex, const char* tag) {
   if (!getenv("WEBLOX_GPU_READBACK")) return;
-  if (g_presents < 1 || g_presents > 5) return;
+  if (g_presents < 1 || g_presents > 40) return;
   if (!tex || !g_device || !g_queue) return;
+  /* A surface texture is configured CopyDst|RenderAttachment: copying *from*
+   * it is a validation error, so only probe textures that allow CopySrc. */
+  if (!(wgpuTextureGetUsage(tex) & WGPUTextureUsage_CopySrc)) {
+    fprintf(stderr, "[gpu] readback %s skipped: no CopySrc usage\n", tag);
+    return;
+  }
   u32 w = wgpuTextureGetWidth(tex), h = wgpuTextureGetHeight(tex);
   if (!w || !h) return;
   u64 width_bytes = (u64)w * 4u;
@@ -1846,11 +1901,11 @@ static void gpu_probe_texture(WGPUTexture tex) {
       for (u32 x = 0; x < w; ++x)
         if (rowp[x * 4] || rowp[x * 4 + 1] || rowp[x * 4 + 2]) ++nonblack;
     }
-    fprintf(stderr, "[gpu] readback %ux%u nonblack=%llu/%llu\n", w, h,
+    fprintf(stderr, "[gpu] readback %s %ux%u nonblack=%llu/%llu\n", tag, w, h,
             (unsigned long long)nonblack, (unsigned long long)w * h);
     wgpuBufferUnmap(b);
   } else {
-    fprintf(stderr, "[gpu] readback failed status=%d\n", g_map_status);
+    fprintf(stderr, "[gpu] readback %s failed status=%d\n", tag, g_map_status);
     wgpuBufferUnmap(b);
   }
   if (cb) wgpuCommandBufferRelease(cb);
@@ -1858,9 +1913,52 @@ static void gpu_probe_texture(WGPUTexture tex) {
   wgpuBufferRelease(b);
 }
 
+static void gpu_probe_texture(WGPUTexture tex) {
+  gpu_probe_texture_tagged(tex, "src");
+}
+
 /* presentBrowserFrame(device, texture, commandBuffer): the engine has already
  * recorded a copy into `texture`; the browser copies that texture to the canvas
  * swap-chain image.  Here the canvas is the Dawn surface. */
+/* WEBLOX_PRESENT_CLEAR=1: paint the acquired swapchain image a solid colour
+ * and present it, skipping the engine frame.  This separates "the surface
+ * presents what we write" from "the engine texture has the frame". */
+static void gpu_present_clear(WGPUTexture tex) {
+  WGPUTextureView view = wgpuTextureCreateView(tex, NULL);
+  WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+  if (!view || !enc) {
+    if (view) wgpuTextureViewRelease(view);
+    if (enc) wgpuCommandEncoderRelease(enc);
+    return;
+  }
+  WGPURenderPassColorAttachment ca;
+  memset(&ca, 0, sizeof ca);
+  ca.view = view;
+  ca.depthSlice = 0xFFFFFFFFu; /* WGPU_DEPTH_SLICE_UNDEFINED for a 2D view */
+  ca.loadOp = WGPULoadOp_Clear;
+  ca.storeOp = WGPUStoreOp_Store;
+  ca.clearValue.r = 0.1;
+  ca.clearValue.g = 0.6;
+  ca.clearValue.b = 0.2;
+  ca.clearValue.a = 1.0;
+  WGPURenderPassDescriptor d;
+  memset(&d, 0, sizeof d);
+  d.colorAttachmentCount = 1;
+  d.colorAttachments = &ca;
+  WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &d);
+  if (pass) {
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+  }
+  WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+  if (cb) {
+    wgpuQueueSubmit(g_queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+  }
+  wgpuCommandEncoderRelease(enc);
+  wgpuTextureViewRelease(view);
+}
+
 void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
 #if defined(WEBLOX_HAVE_DAWN) && defined(WEBLOX_HAVE_DAWN_SURFACE)
   (void)device;
@@ -1881,6 +1979,13 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
 #else
   if (st.status != WGPUSurfaceGetCurrentTextureStatus_Success) return;
 #endif
+  if (getenv("WEBLOX_PRESENT_CLEAR")) {
+    gpu_present_clear(st.texture);
+    wgpuSurfacePresent((WGPUSurface)g_surface);
+    ++g_presents;
+    wgpuTextureRelease(st.texture);
+    return;
+  }
   WGPUTexture src = (WGPUTexture)gpu_get(texture);
   WGPUCommandBuffer cmd = (WGPUCommandBuffer)gpu_get(command_buffer);
   if (!src || !cmd || !g_queue) return;
@@ -1900,6 +2005,12 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
     fprintf(stderr, "[gpu] present src=%ux%u surface=%ux%u\n", src_w, src_h,
             dst_w, dst_h);
   }
+  if (gpu_trace()) {
+    int ww = 0, wh = 0;
+    weblox_window_pixel_size(&ww, &wh);
+    fprintf(stderr, "[gpu] present src=%ux%u surface=%ux%u window=%dx%d\n",
+            src_w, src_h, dst_w, dst_h, ww, wh);
+  }
   WGPUTexelCopyTextureInfo from;
   memset(&from, 0, sizeof from);
   from.texture = src;
@@ -1912,7 +2023,18 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   WGPUCommandBuffer copy = wgpuCommandEncoderFinish(enc, NULL);
   wgpuQueueSubmit(g_queue, 1, &cmd);
   if (copy) wgpuQueueSubmit(g_queue, 1, &copy);
+  {
+    static int desc_logged = 0;
+    if (!desc_logged) {
+      desc_logged = 1;
+      fprintf(stderr,
+              "[gpu] present src fmt=%d usage=%x samples=%u mips=%u\n",
+              (int)wgpuTextureGetFormat(src), (unsigned)wgpuTextureGetUsage(src),
+              wgpuTextureGetSampleCount(src), wgpuTextureGetMipLevelCount(src));
+    }
+  }
   gpu_probe_texture(src);
+  gpu_probe_texture_tagged(st.texture, "surface");
   wgpuSurfacePresent((WGPUSurface)g_surface);
   ++g_presents;
   if (copy) wgpuCommandBufferRelease(copy);

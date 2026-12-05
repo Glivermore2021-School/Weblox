@@ -25,6 +25,11 @@ void weblox_window_present(void);
 // Current drawable size, in pixels.
 void weblox_window_size(int* width, int* height);
 
+// The SDL window's real drawable size, in pixels, independent of the canvas
+// size the engine asked for.  Used by the present path to detect a swapchain
+// that no longer matches the window.
+void weblox_window_pixel_size(int* width, int* height);
+
 // Native SDL_Window pointer, or NULL in headless builds.  Used by the text
 // input layer to start/stop SDL text events; callers must not free it.
 void* weblox_window_handle(void);

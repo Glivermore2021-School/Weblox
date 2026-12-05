@@ -127,6 +127,36 @@ typedef struct wt_raw {
  * chunk arrived at the engine marked as a datagram. */
 #define WT_RING_STREAM 0
 #define WT_RING_DATAGRAM 1
+
+/* WC_WT_DUMP_DIR=<dir>: append the exact stream bytes seen at the QUIC layer
+ * (`quic-<sid>.bin`) and the bytes copied into the engine's receive ring
+ * (`ring-<sid>.bin`).  Comparing the two files isolates transport corruption
+ * from an engine-side decode bug. */
+static FILE* wt_dump_file(const char* tag, u32 sid) {
+  static FILE* files[128][2];
+  static char dir[256];
+  static int init;
+  if (!init) {
+    init = 1;
+    const char* d = getenv("WC_WT_DUMP_DIR");
+    if (d) snprintf(dir, sizeof dir, "%s", d);
+  }
+  if (!dir[0] || sid >= 64) return NULL;
+  int t = tag[0] == 'q' ? 0 : 1;
+  if (!files[sid][t]) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s-%u.bin", dir, t ? "ring" : "quic",
+             sid);
+    files[sid][t] = fopen(path, "wb");
+  }
+  return files[sid][t];
+}
+
+static void wt_dump(const char* tag, u32 sid, const unsigned char* p, u32 n) {
+  if (!getenv("WC_WT_DUMP_DIR")) return;
+  FILE* f = wt_dump_file(tag, sid);
+  if (f) { fwrite(p, 1, n, f); fflush(f); }
+}
 #define WT_CHUNK_LIMIT (8u << 20)
 
 /* A stream chunk that did not fit the guest ring.  WebClient.js keeps the
@@ -242,7 +272,6 @@ static SDL_Mutex* g_wt_lock;
 /* Callbacks for a connection owned by another thread.  The pump queues them
  * and rings that thread's mailbox; the owner's service loop calls the embind
  * function on its own instance. */
-#define WT_SIG_MAX 64
 typedef struct {
   u32 owner;
   const char* name;
@@ -257,9 +286,24 @@ typedef struct {
   unsigned char* data;
   u32 len;
 } wt_sig;
-static wt_sig g_sigs[WT_SIG_MAX];
-static int g_sig_count;
+/* A fixed 64-slot queue silently discarded whole replication chunks when a
+ * snapshot burst outran the owner thread; losing one chunk corrupts the zstd
+ * packet stream (measured 2026-12-05: 964420 stream bytes in, 963395 into the
+ * ring, "Expected to decompress 14891 bytes but got -20").  Grow instead. */
+static wt_sig* g_sigs;
+static int g_sig_count, g_sig_cap;
 static SDL_Mutex* g_sig_lock;
+
+/* Caller holds g_sig_lock. */
+static int wt_sig_reserve(void) {
+  if (g_sig_count < g_sig_cap) return 1;
+  int cap = g_sig_cap ? g_sig_cap * 2 : 128;
+  wt_sig* grown = (wt_sig*)realloc(g_sigs, (size_t)cap * sizeof *grown);
+  if (!grown) return 0;
+  g_sigs = grown;
+  g_sig_cap = cap;
+  return 1;
+}
 
 static void wt_deliver_local(wt_conn* c, u32 kind, u32 sid,
                              const unsigned char* buf, u32 len);
@@ -352,7 +396,7 @@ static void wt_signal_owner(wt_conn* c, const char* name, const u32* args,
   if (!g_sig_lock) g_sig_lock = SDL_CreateMutex();
   if (g_sig_lock) {
     SDL_LockMutex(g_sig_lock);
-    if (g_sig_count < WT_SIG_MAX) {
+    if (wt_sig_reserve()) {
       wt_sig* s = &g_sigs[g_sig_count++];
       s->owner = c->owner;
       s->name = name;  // all callers pass string literals
@@ -361,7 +405,7 @@ static void wt_signal_owner(wt_conn* c, const char* name, const u32* args,
       s->data = NULL;
       for (u32 i = 0; i < argc && i < 5; ++i) s->args[i] = args[i];
     } else {
-      fprintf(stderr, "[wt] signal queue full: %s\n", name);
+      fprintf(stderr, "[wt] signal queue alloc failed: %s\n", name);
     }
     SDL_UnlockMutex(g_sig_lock);
   }
@@ -550,12 +594,19 @@ void weblox_wt_dispatch_pending(void) {
   w2c_WebClient* inst = weblox_fiber_instance();
   if (!inst || !g_sig_lock) return;
   u32 self = w2c_WebClient_pthread_self(inst);
-  wt_sig local[8];
-  int n = 0;
   SDL_LockMutex(g_sig_lock);
+  int n = 0;
+  for (int i = 0; i < g_sig_count; ++i)
+    if (g_sigs[i].owner == self) ++n;
+  wt_sig* local = n ? (wt_sig*)malloc((size_t)n * sizeof *local) : NULL;
+  if (n && !local) {
+    SDL_UnlockMutex(g_sig_lock);
+    return;
+  }
   int w = 0;
+  n = 0;
   for (int i = 0; i < g_sig_count; ++i) {
-    if (g_sigs[i].owner == self && n < 8) {
+    if (g_sigs[i].owner == self) {
       local[n++] = g_sigs[i];
     } else {
       g_sigs[w++] = g_sigs[i];
@@ -577,6 +628,7 @@ void weblox_wt_dispatch_pending(void) {
     }
     wt_signal_embind(inst, local[i].name, local[i].args, local[i].argc);
   }
+  free(local);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -603,6 +655,10 @@ static u32 ring_try_put(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
   if (!dst) return 0;
   memcpy(dst, buf, n);
   guest_put_u32(c->ring_head, head_bytes + 1);
+  if (kind == WT_RING_STREAM) wt_dump("ring", sid, buf, n);
+  if (getenv("WC_WT_STREAM_LOG"))
+    fprintf(stderr, "[wt] ring put kind=%u sid=%u idx=%u len=%u\n", kind, sid,
+            idx, n);
   u32 args[5] = {c->id, kind, sid, idx, n};
   wt_signal_owner(c, "rbx_wasm_rna_on_receive_ring_slot", args, 5);
   return n;
@@ -648,9 +704,20 @@ static u32 stream_try_put(wt_conn* c, u32 sid, const unsigned char* buf,
   if (slot >= 0 && (c->in_paused[slot] || c->in_outstanding[slot])) return 0;
   if (!len || !c->ring_slot) return 0;
   u32 n = len > c->ring_slot ? c->ring_slot : len;
-  u32 w = ring_try_put(c, WT_RING_STREAM, sid, buf, n);
-  if (!w) return 0;
+  /* Mark the slot outstanding *before* the write: ring_try_put signals the
+   * owner synchronously when it is already on the owner thread, and the
+   * engine's ring-slot handler can consume the slot and call
+   * receive_ring_consumed_js before ring_try_put returns.  Setting the flag
+   * afterwards then left it stuck on a slot the engine had already released,
+   * so each incoming stream got exactly one 64 KiB ring slot and then
+   * stalled (measured 2026-12-05: 8 ring_consumed callbacks for 14 accepted
+   * streams, then "Bad packet contents" / "Error while receiving data"). */
   if (slot >= 0) c->in_outstanding[slot] = 1;
+  u32 w = ring_try_put(c, WT_RING_STREAM, sid, buf, n);
+  if (!w) {
+    if (slot >= 0) c->in_outstanding[slot] = 0;
+    return 0;
+  }
   return w;
 }
 
@@ -755,7 +822,7 @@ static void wt_deliver(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
   }
   memcpy(copy, buf, len);
   SDL_LockMutex(g_sig_lock);
-  if (g_sig_count < WT_SIG_MAX) {
+  if (wt_sig_reserve()) {
     wt_sig* s = &g_sigs[g_sig_count++];
     s->owner = c->owner;
     s->name = "rbx_wasm_rna_on_receive_ring_slot";
@@ -772,6 +839,8 @@ static void wt_deliver(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
   if (copy) {
     free(copy);
     ++c->dropped;
+    fprintf(stderr, "[wt] signal queue alloc failed: data sid=%u len=%u\n",
+            sid, len);
     return;
   }
   weblox_mailbox_signal(c->owner);
@@ -1014,7 +1083,10 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
   }
   if (c->in_state[slot] == 2) {
     u32 guest = wt_in_guest(c, slot);
-    if (len) wt_deliver(c, WT_RING_STREAM, guest, data, (u32)len);
+    if (len) {
+      wt_dump("quic", guest, data, (u32)len);
+      wt_deliver(c, WT_RING_STREAM, guest, data, (u32)len);
+    }
     wt_stream_consume(conn, sid, len);
     if (fin) wt_stream_accept(c, slot, 1);
     return 1;
@@ -1036,9 +1108,11 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
     if (type == 0x54) {
       c->in_state[slot] = 2;
       wt_stream_accept(c, slot, 0);
-      if (len > pos)
+      if (len > pos) {
+        wt_dump("quic", wt_in_guest(c, slot), data + pos, (u32)(len - pos));
         wt_deliver(c, WT_RING_STREAM, wt_in_guest(c, slot), data + pos,
                    (u32)(len - pos));
+      }
       wt_stream_consume(conn, sid, len);
       if (fin) wt_stream_accept(c, slot, 1);
     } else {
@@ -1075,9 +1149,12 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
   if (type == 0x54) {
     c->in_state[slot] = 2;
     wt_stream_accept(c, slot, 0);
-    if (n > pos)
+    if (n > pos) {
+      wt_dump("quic", wt_in_guest(c, slot), c->in_buf[slot] + pos,
+              (u32)(n - pos));
       wt_deliver(c, WT_RING_STREAM, wt_in_guest(c, slot),
                  c->in_buf[slot] + pos, (u32)(n - pos));
+    }
     wt_stream_consume(conn, sid, n);
     if (fin) wt_stream_accept(c, slot, 1);
   } else {
@@ -2255,12 +2332,14 @@ void w2c_env_rbx_wasm_rna_close_js(struct w2c_env* env, u32 id) {
       if (!g_sig_lock) g_sig_lock = SDL_CreateMutex();
       if (g_sig_lock) {
         SDL_LockMutex(g_sig_lock);
-        if (g_sig_count < WT_SIG_MAX) {
+        if (wt_sig_reserve()) {
           wt_sig* s = &g_sigs[g_sig_count++];
           s->owner = owner;
           s->name = "rbx_wasm_rna_on_close_complete";
           s->args[0] = id;
           s->argc = 1;
+          s->is_data = 0;
+          s->data = NULL;
         }
         SDL_UnlockMutex(g_sig_lock);
       }

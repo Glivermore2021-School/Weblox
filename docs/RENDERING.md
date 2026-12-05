@@ -2,8 +2,9 @@
 
 The engine has two renderer backends and picks one at start-up from
 `applicationSettings.FFlagWasmPreferWebGPU`. This host has code for both, one
-of them has run real GL calls, and neither has produced a visible frame. The
-decision below is about **order**, not about dropping one.
+of them has run real GL calls. WebGPU produced the first visible frame on
+2026-12-05 (Crossroads, place 1818); GL remains the fallback. The decision
+below is about **order**, not about dropping one.
 
 ## The two paths
 
@@ -50,7 +51,8 @@ surface underneath. A native SDL window therefore cannot show that overlay; it
 would need the browser page. Capture switches for this check:
 `WEBLOX_CAPTURE_PPM=<prefix>` and `WEBLOX_CAPTURE_EVERY=<turns>`.
 
-**WebGPU is used, but stops before the shader pack.** Corrected 2026-12-04:
+**WebGPU is used, but stopped before the shader pack (fixed 2026-12-05).**
+Corrected 2026-12-04:
 with `FFlagWasmPreferWebGPU=True` the engine calls
 `emscripten_webgpu_get_device`, creates a device/queue and a 1×1 dummy texture,
 logs `RenderView created[1]` and the `[channel] Caps` block, then traps on an
@@ -113,8 +115,8 @@ bundle, not run. It is the page's own escape hatch, not a host decision.
 
 ## Decision
 
-1. **WebGPU is the primary renderer.** Finish the join and the first visible
-   frame on WebGPU.
+1. **WebGPU is the primary renderer.** It produced the first visible frame on
+   2026-12-05; keep it the shipping path.
 2. **GL stays as a documented fallback, added later** behind a single
    `weblox_renderer` choice. It is not a second renderer to develop in
    parallel; it is the same engine with a different import table and present
@@ -248,85 +250,102 @@ same header.  Sizes: Linux 136,928,796 B (`9b769095...`), macOS 139,891,981 B
 The fix was an archive rebuild, not a host edit: `build-engine` with `opt=O0`,
 `platforms=linux-x64`, `force=true` recompiled `deps/wabt/wasm-rt-*.c` and
 republished `engine-linux-x64-static-o0.tar.zst`; `deps/pins.env` now carries
-its hash. Do not edit the archive or the generated C locally. A host relink on
-2026-12-04 is what exposed the current blocker below.
+its hash. Do not edit the archive or the generated C locally. The 2026-12-04
+host relink exposed the decode, fiber-stack and present bugs that the section
+below records as fixed.
 
-## Current WebGPU state: shaders compile, present runs, frame still black (2026-12-05)
+## WebGPU renders a visible frame (2026-12-05)
 
 Command: `SDL_VIDEODRIVER=x11 DISPLAY=:0 WC_COOKIE_FILE=$HOME/mizg.txt
-WC_PLACE=1818 WC_SETTINGS=/tmp/wcsettings-webgpu.json WEBLOX_RUN_MS=45000
+WC_PLACE=1818 WC_SETTINGS=/tmp/wcsettings-webgpu.json WEBLOX_RUN_MS=85000
 ./build-749/weblox`. The pinned Linux O0 archive is `9b769095…`
 (136,928,796 B).
 
-### What was wrong
+The window shows the Crossroads scene, its UI, leaderboard and hotbar.
+Measured on that run: **166 shader modules, 42 pipelines, 104 command buffers,
+12,204 draws, 103 presents**; the two 1366x699 passes record **99 and 40
+draws**. `WEBLOX_GPU_READBACK=1` reports
+`readback src 1366x699 nonblack=954834/954834` and the same for the acquired
+surface texture. `xwd -id <client>` captures the client window (1366x699) and
+shows the full frame; `xwd -root` still fails with `BadMatch` on this display.
 
-1. **WGSL source was decoded at the wrong offset.** `WebClient.js` `Tc` reads
-the shader chain as `{nextInChain, sType, code StringView}` and copies the
-code from `chain + 8`. The host used `g_label(chain + 8)`, which reads the
-label at `chain + 12`; that is the string **length**, so the code pointer was
-a small integer and the copied bytes were garbage. Dawn rejected every
-entry point (`Entry point "main" does not exist`). The host now uses
-`g_label_at(chain + 8)` and `g_copy_guest_string()` into a full-size buffer.
-Sampled source sizes are 865, 704, 5,101 and 7,596 bytes.
-2. **The compute-pass descriptor was passed through as a wasm32 guest
-pointer.** Native Dawn read the 32-bit `nextInChain` as a 64-bit pointer and
-the run died with `Call stack exhausted`. The descriptor is now decoded
-(label only; timestamp writes not yet translated).
-3. **`WGPU_STRLEN` was treated as a 4 GB length.** wasm32 passes `0xFFFFFFFF`
-for a NUL-terminated string. `g_label_at` and `g_copy_guest_string` now scan
-to the terminator for that sentinel.
-4. **Compilation-info completion was never signalled.**
-`emwgpuShaderModuleGetCompilationInfo(module, futureId, resultPtr)` fills
-`count` at `resultPtr + 4` and the array pointer at `+8`, then must call
-`emwgpuOnCompilationInfoCompleted(futureId, 1, resultPtr)`. The old handler
-wrote at the future id (wrong argument) and returned silently, leaving the
-render job on a future that never resolved.
-5. **Object-table keys are engine wrapper pointers.** The engine's
-`emwgpuCreate*` exports return guest wrapper pointers; those pointers are what
-the engine stores and passes back. A dense `1,2,3…` host index used as a
-`WGPUTextureView`/pass/pipeline pointer makes the engine make an indirect
-call through an integer address. Buffer/texture/shader imports receive the
-engine key directly; the remaining `wgpu*` creates obtain one from
-`emwgpuCreate*`. A failed wrapper allocation now returns null instead of a
-dense index.
-6. **Present did not clamp the copy.** `WebClient.js` `yi` copies
-`min(srcW, canvasW) × min(srcH, canvasH)`. The host now clamps the extent to
-the acquired surface texture before `CopyTextureToTexture`.
+### The three blockers
 
-### What is measured now
+1. **A parked fiber's guest stack was overwritten by the host pump.** A gdb
+   hardware watchpoint on the parked main-loop root's task box
+   (`0xf78938 + 4`) caught an `i64_store_shared` in `w2c_WebClient_f152292`,
+   reached from `weblox_http_pump` on the host stack while the root was
+   suspended. It zeroed the task-box copies and the next `call_indirect` read
+   ASCII `.com` as a table index. `fibers.c` now copies the live `[sp, base)`
+   bytes to host memory on every suspend and restores them on resume (the JSPI
+   contract). `capture_guest()` only updates the stack pointer; `base`/`end`
+   are fixed when a fiber is created, because the instance's `g7`/`g6` describe
+   whichever window is currently installed. Worker roots are excluded: saving
+   and restoring them made every worker start routine panic in the engine's
+   Rust code (`f996 -> f1000 -> f153221`, unreachable); the cause is unknown
+   and is listed under open issues.
+2. **The GL swap covered the Vulkan image.** `main.c` calls
+   `weblox_window_present()` every turn, and that called `SDL_GL_SwapWindow`
+   even when the engine had presented through WebGPU. The GL drawable stayed at
+   the initial 1280 width, so it covered all but the rightmost
+   `1366 - 1280 = 86` px of the Vulkan frame — exactly the strip that was
+   visible. Clearing the acquired swapchain image to a solid colour showed the
+   same 86 px strip, and starting the window at 1366 px made it disappear.
+   `weblox_window_present()` now returns early when `webgpu_surface_active()`.
+3. **The cross-thread signal queue dropped replication chunks.** The queue was
+   a fixed 64 slots and silently discarded data when full. One join received
+   **964,420 B** on the replication stream but wrote **963,395 B** into the
+   engine's ring (`WC_WT_DUMP_DIR` dumps both); the missing chunk made zstd
+   report `Expected to decompress 14891 bytes but got -20` and the client
+   disconnect with "Error while receiving data". The queue now grows with
+   `realloc` and `weblox_wt_dispatch_pending` drains the whole backlog in one
+   turn. After the fix the ring file is a byte-identical prefix of the QUIC
+   file and the 85 s run has no decompression error or disconnect.
 
-A 45 s run (pass-1 log) reports **81 shader modules, 5 pipelines, 4 command
-buffers, 177 draws, 4 presents**. Six sampled render passes each have one
-colour attachment with a non-null view, `loadOp=Clear` and `storeOp=Store`;
-one also carries a depth attachment. Their targets are **4096x7680** and
-**128x128** (font/glyph atlases), not 1366x699; no scene pass appears before
-the trap. There are no Dawn validation errors from shader creation at this
-stage.
+### Present probe
 
-A separate run with `WEBLOX_GPU_READBACK=1` copies the presented engine
-texture into a host buffer (256-byte row pitch, mapped and counted) and
-reports **`readback 1366x699 nonblack=0/954834`** for presented frames 2 and
-3, while the engine made 175 draws and 3 presents. The frame is therefore
-still black: the draws/passes are issued, but the sampled presented texture
-has no non-zero RGB pixels. No X11 screenshot exists on this display
-(`xwd`/Pillow `X_GetImage` return `BadMatch`); this readback is the pixel
-evidence.
+`WEBLOX_GPU_READBACK=1` copies a presented texture into a host buffer and
+counts non-zero RGB pixels. A surface texture is configured
+CopyDst|RenderAttachment, so the probe adds `CopySrc` to the surface usage only
+in this debug mode; a texture without CopySrc is skipped rather than submitting
+an invalid command buffer. The present copy itself is the engine's
+`CopyTextureToTexture` into the acquired surface, clamped to
+`min(src, surface)`.
 
-The loader/event loop still traps, nondeterministically:
-`[def] main_loop_iteration trapped: Unreachable instruction executed`, then
-`Invalid call_indirect or return_call_indirect`. gdb at `wasm_rt_trap(6)`
-lands in `func_types_eq_slowpath` via `w2c_WebClient_f4569`. The earlier
-“table index 0 / null callback” reading did **not** reproduce; the frame read
-currently decodes to `0x6d6f632e` (ASCII `.com`), so gdb's frame/index read is
-not reliable and no table-index claim is made.
+### Earlier decode fixes (what got the shader pack running)
 
-### Next
+These were fixed earlier on 2026-12-05 and are still in the path:
 
-Trace the callback/table entry that `f4569` dispatches after a network/fiber
-resume. The trap is in the loader/event loop rather than a Dawn validation
-error, and it is what prevents a stable sequence of post-load frames. The
-readback probe is the gate for any visible-frame claim: it must report a
-non-zero pixel count on a scene frame, not a loading frame.
+1. WGSL code is at `chain + 8`; the host used `g_label(chain + 8)`, which reads
+   the length as a pointer. With `g_label_at(chain + 8)` four sampled modules
+   decode to 865 / 704 / 5,101 / 7,596 B and the `Entry point "main" does not
+   exist` errors disappear.
+2. Compute-pass descriptors are decoded instead of passed as wasm32 guest
+   pointers (the old path read a 32-bit `nextInChain` as native and trapped
+   with `Call stack exhausted`).
+3. `WGPU_STRLEN` (`0xFFFFFFFF`) is treated as a NUL-terminated guest string.
+4. `emwgpuShaderModuleGetCompilationInfo(module, futureId, resultPtr)` writes
+   the count at `resultPtr + 4`, the array at `+8`, then calls
+   `emwgpuOnCompilationInfoCompleted(futureId, 1, resultPtr)`.
+5. Object-table keys are the engine's `emwgpuCreate*` wrapper pointers, never
+   dense host indices.
+6. The present copy extent is clamped to the acquired surface texture.
+
+### Open issues
+
+- Saving a **worker** root's stack makes the engine's Rust start routine hit
+  `unreachable` (`f996 -> f1000 -> f153221`, line 546/545). Worker roots are
+  therefore not stack-protected across worker mailbox pumps. The main thread,
+  where `weblox_http_pump` runs, is protected.
+- Dawn rejects one pipeline variant: `Vertex attribute slot 11 used in
+  ([ShaderModule], [EntryPoint "main"]) is not present in the VertexState`
+  (five occurrences, then `Invalid RenderPipeline`). It did not stop the scene,
+  but that variant does not draw.
+- `WEBLOX_PRESENT_CLEAR=1` (solid-colour present test), `WEBLOX_GPU_TRACE=1`
+  (pass/draw/window sizes), `WC_WINDOW_SIZE=WxH` (initial window size) and
+  `WC_WT_DUMP_DIR=<dir>` (QUIC vs ring stream dumps) are the diagnostics added
+  with these findings; all are opt-in.
 
 The O3 all-platform build (run `47445526632`) was still `in_progress` at
-2026-12-05T00:50Z; no O3 asset or hash is claimed.
+2026-12-05T02:20Z (`updatedAt=2026-12-04T23:17:48Z`); no O3 asset or hash is
+claimed.

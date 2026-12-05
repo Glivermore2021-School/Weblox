@@ -1,4 +1,4 @@
-# Game join: the loader contract, the host pre-join, and the black frame
+# Game join: the loader contract, the host pre-join, and the replication stream
 
 Measured 2026-12-02 against `version-1ef59424f70d4932`, Linux x64, Mesa Intel
 UHD 620, live `WebClientApp` settings. Nothing in this file is inferred from a
@@ -7,6 +7,16 @@ previous client build.
 The final section is a separate 0.749 O0 measurement against
 `version-aef21dbbee1e453e` on the same machine. It supersedes the 1ef result
 only where it says so.
+
+**Update 2026-12-05:** the 0.749 host now joins and renders place 1818 on
+WebGPU; the window shows the Crossroads scene and its UI
+([docs/RENDERING.md](RENDERING.md#webgpu-renders-a-visible-frame-2026-12-05)).
+The replication stream's last failure was host-side: a fixed 64-slot
+cross-thread signal queue dropped a chunk, the engine's zstd decoder saw a
+corrupt packet and the client disconnected. The queue now grows and drains
+fully; the engine ring is byte-identical to the received QUIC stream. The
+sections below that say “still black” are the earlier 1ef/0.749 measurements,
+kept as history.
 
 ## Draft-02 is the client contract, not a server admission rule
 
@@ -253,10 +263,17 @@ loader URL left to fetch. The host must do the join itself.
 | `joinScript` + `JoinTicket` + `JobId` + empty `AuthenticationTicket` | `join: initialized dm`; no "Waiting"; 14,294 draws / 7,302 clears / 3,274 turns in 60 s; **still black** |
 | 0.749: the same keys plus `joinScriptUrl`, `set_authenticated_user_id(UserId)` | `join: initialized dm`; `No DM yet` once, then `Bind workspace`; 191 draws / 124 clears / 118 turns in 60 s; no `[wt]` connect; **still black** |
 
+The “still black” rows were measured before the WebGPU join and the three
+2026-12-05 render/stack/queue fixes; see the update at the top.
+
 The whole-response rejection is the measured contract: `JoinScript` is the
 `joinScript` object, not the wrapper.
 
-## Current result and the blocker
+## Current result and the blocker (measured 2026-12-02/03; closed 2026-12-05)
+
+This section records the GL/1ef-era result. The 0.749 WebGPU join now renders
+a visible frame, and `rbx_wasm_rna_connect_js` is called (see the 2026-12-05
+sections and `docs/RENDERING.md`). The measurements below are kept as history.
 
 With the host pre-join:
 
@@ -1657,9 +1674,11 @@ browser reports.
 #### Local gates added (2026-12-04)
 
 - **`tools/dm_smoke.py`** runs a real join and asserts join, schema, DM and a
-  non-black frame. Measured now: `DM_SMOKE_FAIL: nonblack`, with
+  non-black frame. Measured on 2026-12-04: `DM_SMOKE_FAIL: nonblack`, with
   `join/schema(peer=1024)/dm/draws=25` passing and `nonblack=0 of 954834`.
-  It needs a session cookie, so it is not a hosted-CI leg.
+  On 2026-12-05 the host readback reports `nonblack=954834/954834` and the
+  window shows the scene; `tools/dm_smoke.py` itself was not re-run in this
+  session. It needs a session cookie, so it is not a hosted-CI leg.
 - **Source mode.** `build-o0` is configured `WEBLOX_ENGINE_MODE=source`,
   `WEBLOX_ENGINE_OPT=O0`, with the generated C extracted (2.3 GB, 96 TUs).
   `cmake --build build-o0 --target webloxhost -j 4` builds `libwebloxhost.a`
