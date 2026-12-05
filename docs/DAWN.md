@@ -82,11 +82,11 @@ executable, so no `LD_LIBRARY_PATH` is required. `build-host.yml` builds with
 binary. `host-smoke.yml` also keeps the default and proves the link and
 `SMOKE_OK` on all three platforms.
 
-Measured by `build-host` run `47534425327` (`d848238`, 2026-12-05): the Linux
-SDK tarball is 5,291,856 B, the runnable tarball 139,285,546 B and the zip
-188,842,228 B. The exact tarball extracted under `/tmp` and run from `/tmp`
+Measured by `build-host` run `47535516860` (`f03e0ec`, 2026-12-05): the Linux
+SDK tarball is 5,291,852 B, the runnable tarball 139,285,135 B and the zip
+188,842,229 B. The exact tarball extracted under `/tmp` and run from `/tmp`
 (no `WC_META`, repository not the cwd) exits 0 with `EXPERIENCE JOINED` and
-`[gpu] shaders=84 pipelines=15 command_buffers=16 draws=430 presents=16` over
+`[gpu] shaders=84 pipelines=15 command_buffers=15 draws=404 presents=15` over
 20 s. A separate 40 s local run with `WEBLOX_GPU_READBACK=1` reads
 `nonblack=954834/954834` on both the engine texture and the acquired surface;
 that run then hits the known RSL panic at 30.7 s.

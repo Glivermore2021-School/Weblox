@@ -186,25 +186,26 @@ builds SDL3 and curl from the pinned sources. Measured locally from that
 extracted directory: exit 0 and `[gpu] shaders=114 pipelines=15
 command_buffers=11 draws=318 presents=11`.
 
-Run `47534425327` (`d848238`, 2026-12-05) is green on all three legs. Real
+Run `47535516860` (`f03e0ec`, 2026-12-05) is green on all three legs. Real
 artifact sizes:
 
 | Platform | SDK `host-*.tar.zst` | `weblox-*.tar.zst` | `weblox-*.zip` |
 | --- | ---: | ---: | ---: |
-| linux-x64 | 5,291,856 | 139,285,546 | 188,842,228 |
-| windows-x64 | 9,804,463 | 147,215,709 | 201,405,438 |
-| macos-arm64 | 1,984,405 | 130,173,413 | 180,618,906 |
+| linux-x64 | 5,291,852 | 139,285,135 | 188,842,229 |
+| windows-x64 | 9,997,260 | 147,413,472 | 201,682,345 |
+| macos-arm64 | 1,984,405 | 130,173,567 | 180,618,915 |
 
 The exact Linux tarball from that run, extracted under `/tmp` and run from
 `/tmp` for 20 s, exits 0 with `[vfs]
-meta=/tmp/ci-run/weblox-linux-x64/data/meta.json`, `EXPERIENCE JOINED`, and
-`[gpu] shaders=84 pipelines=15 command_buffers=16 draws=430 presents=16`.
+meta=/tmp/ci3-run/weblox-linux-x64/data/meta.json`, `EXPERIENCE JOINED`, and
+`[gpu] shaders=84 pipelines=15 command_buffers=15 draws=404 presents=15`.
 The extracted bundle is 8 files: `weblox`, Dawn, OpenSSL, zlib, zstd and
 `data/meta.json`; `ldd` resolves only Dawn, `libssl` and `libcrypto` from the
 bundle. Windows carries `weblox.exe` + `webgpu_dawn.dll` + `dxcompiler.dll` +
-`dxil.dll`; macOS carries `weblox` + `libwebgpu_dawn.dylib`. The Windows SDK
-(9.8 MB, versus 338 KB without them) now carries the same three DLLs in
-`lib/`, so a consumer built with `-lwebgpu_dawn` can actually run.
+`dxil.dll` plus `msvcp140.dll`, `msvcp140_atomic_wait.dll`, `vcruntime140.dll`
+and `vcruntime140_1.dll`; macOS carries `weblox` + `libwebgpu_dawn.dylib`. The
+Windows SDK (9,997,260 B, versus 338,199 B before the DLLs) carries the same
+seven DLLs in `lib/`, so a consumer built with `-lwebgpu_dawn` can run.
 
 ### WebGPU renders a visible Crossroads frame (2026-12-05)
 
@@ -1377,7 +1378,7 @@ Measured on this Linux x86-64 box (GNU 14.2.0, CMake 3.31.6, Release, pinned
 (19), `lib/libwebloxhost.a`, `lib/libwebgpu_dawn.so`,
 `lib/pkgconfig/weblox.pc`, and `share/weblox/{meta.json,data/meta.json}`. The
 engine archive and `WC.h` are not in it. The packaged SDK tarball is
-5,291,856 B with `zstd -19` in CI run `47534425327` (`5,305,247 B` locally).
+5,291,852 B with `zstd -19` in CI run `47535516860` (`5,305,247 B` locally).
 
 `weblox.pc` is exercised, not printed. A consumer that includes
 `<weblox/prepare.h>` and links with only the installed headers, the `.pc` and
@@ -1408,8 +1409,8 @@ tag publishes all three per platform to that Release; a dispatch only uploads
 workflow artifacts. Run `46741730868` (`027341d`) recorded the pre-Dawn
 package: host tarballs **236,507 B** (linux), **249,707 B** (windows) and
 **225,832 B** (macOS); binary tarballs 98.9 MB, 100.5 MB and 131.8 MB. The
-Dawn/GUI bundle is larger; run `47534425327` measured it at 139,285,546 B
-(linux), 147,215,709 B (windows) and 130,173,413 B (macOS) on `tar.zst`.
+Dawn/GUI bundle is larger; run `47535516860` measured it at 139,285,135 B
+(linux), 147,413,472 B (windows) and 130,173,567 B (macOS) on `tar.zst`.
 
 Getting three legs green caught three packaging bugs: tarring the whole install
 prefix packed the 369 MB binary into the host tarball (99 MB instead of 236 KB);
@@ -1425,8 +1426,9 @@ forced `OFF`). `ldd` printed Dawn's absolute path while the bundle path was
 relative, so the same-file guard missed and `cp` aborted the Linux leg. And
 `install_name_tool` invalidated the arm64 signature, so macOS packaging now
 re-signs and verifies the binary and dylib. The Windows SDK also silently
-omitted the three Dawn runtime DLLs (`9.8 MB` once added, `338 KB` before),
-which instal to `bin/` while the import library is in `lib/`.
+omitted the three Dawn runtime DLLs, which install to `bin/` while the import
+library is in `lib/`, and the exe plus Dawn need four VC++ runtime DLLs; both
+sets are now in the bundle (`338,199 B` SDK before, `9,997,260 B` after).
 
 ### macOS links 370 MB of arm64 text through a thunk budget
 

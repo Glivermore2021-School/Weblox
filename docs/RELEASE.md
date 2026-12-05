@@ -26,13 +26,17 @@ host-linux-x64.tar.zst
   include/weblox/*.h
   lib/libwebloxhost.a
   lib/libwebgpu_dawn.so      # the pinned backend; webgpu_dawn.lib on Windows
+  # Windows also: webgpu_dawn.dll, dxcompiler.dll, dxil.dll,
+  #               msvcp140*.dll, vcruntime140*.dll
   lib/pkgconfig/weblox.pc    # prints the full, correct link line
   meta.json                  # engine version it was built against
 
 weblox-linux-x64.tar.zst     # also published as .zip
   weblox-linux-x64/
     weblox                   # WebGPU + GUI SDL3, rpath $ORIGIN
-    libwebgpu_dawn.so        # Linux/macOS; webgpu_dawn.dll + DLLs on Windows
+    libwebgpu_dawn.so        # Linux/macOS
+    # Windows: weblox.exe + webgpu_dawn.dll, dxcompiler.dll, dxil.dll,
+    #          msvcp140*.dll, vcruntime140*.dll
     data/meta.json           # found beside the executable
     meta.json
 ```
@@ -44,9 +48,11 @@ weblox-linux-x64.tar.zst     # also published as .zip
 > ([`docs/ENGINE.md`](ENGINE.md#the-toolchain-is-not-pinned)).
 
 macOS swaps `.a` for `.a` + conventions (`libwebloxengine.a`, `.dylib` dropped),
-Windows uses `webloxengine.lib` / `webloxhost.lib`. **Static only** — no shared
-libraries are shipped. That removes the PE 65,535-export ceiling entirely and
-makes the consumer's link line the only interface.
+Windows uses `webloxengine.lib` / `webloxhost.lib`. **The engine and host
+archives are static only** — no shared versions of them are shipped. Dawn is
+the one shared runtime, because the pinned backend is a shared library. The
+static host removes the PE 65,535-export ceiling and makes the consumer's link
+line the only interface.
 
 `weblox.pc` is not optional decoration. A consumer linking
 `host.a` + `engine.a` needs both archives force-loaded, in that order, with the

@@ -279,17 +279,18 @@ linux-x64 3 m 26 s, windows-x64 6 m 07 s and macos-arm64 7 m 23 s (after a
 5-minute queue). The host tarballs were 236,507 B / 249,707 B / 225,832 B and
 the pre-linked binary tarballs 98,911,458 B / 100,509,135 B / 131,847,934 B.
 
-Measured on run `47534425327` (`d848238`, 2026-12-05), the Dawn + GUI shipping
-configuration: linux-x64 4 m 53 s, windows-x64 7 m 15 s and macos-arm64
-6 m 57 s. Host tarballs: 5,291,856 B / 9,804,463 B / 1,984,405 B. Runnable
-tarballs: 139,285,546 B / 147,215,709 B / 130,173,413 B; zips: 188,842,228 B /
-201,405,438 B / 180,618,906 B. The Windows SDK includes the three Dawn DLLs
-(`webgpu_dawn.dll`, `dxcompiler.dll`, `dxil.dll`) in `lib/`; without them it
-was only 338,199 B and could link but not run. The macOS leg re-signs the
-`install_name_tool`-edited binary and dylib and requires `codesign --verify`
-to pass. The exact Linux tarball was extracted under `/tmp` and run from
-`/tmp`: exit 0, `EXPERIENCE JOINED`, `[gpu] shaders=84 pipelines=15
-command_buffers=16 draws=430 presents=16` after 20 s.
+Measured on run `47535516860` (`f03e0ec`, 2026-12-05), the Dawn + GUI shipping
+configuration: linux-x64 5 m 05 s, windows-x64 7 m 04 s and macos-arm64
+5 m 51 s. Host tarballs: 5,291,852 B / 9,997,260 B / 1,984,405 B. Runnable
+tarballs: 139,285,135 B / 147,413,472 B / 130,173,567 B; zips: 188,842,229 B /
+201,682,345 B / 180,618,915 B. The Windows SDK includes the three Dawn DLLs
+(`webgpu_dawn.dll`, `dxcompiler.dll`, `dxil.dll`) and the four VC++ runtime
+DLLs (`msvcp140.dll`, `msvcp140_atomic_wait.dll`, `vcruntime140.dll`,
+`vcruntime140_1.dll`) in `lib/`; without them it was only 338,199 B and could
+link but not run. The macOS leg re-signs the `install_name_tool`-edited binary
+and dylib and requires `codesign --verify` to pass. The exact Linux tarball was
+extracted under `/tmp` and run from `/tmp`: exit 0, `EXPERIENCE JOINED`, `[gpu]
+shaders=84 pipelines=15 command_buffers=15 draws=404 presents=15` after 20 s.
 
 ## Hash pinning
 
