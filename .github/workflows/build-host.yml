@@ -167,6 +167,10 @@ jobs:
           # weblox.pc names -lwebgpu_dawn, so the library travels with the SDK.
           cp stage/lib/libwebgpu_dawn.* "$host/lib/" 2>/dev/null || true
           cp stage/lib/webgpu_dawn.lib "$host/lib/" 2>/dev/null || true
+          # On Windows the Dawn runtime DLLs install to bin/, not lib/.  The
+          # import library alone links but cannot run, so the SDK carries them.
+          cp stage/bin/webgpu_dawn.dll stage/bin/dxcompiler.dll stage/bin/dxil.dll \
+            "$host/lib/" 2>/dev/null || true
           tar -C "$host" -cf - . | zstd -T0 -19 -q > "dist/host-$PLATFORM.tar.zst"
 
           # Runnable bundle: one directory, executable at its root, data/ beside
@@ -202,6 +206,9 @@ jobs:
 
           # macOS: the prebuilt dylib records an absolute install name.  Point
           # the binary at the copy in the bundle and make the copy relocatable.
+          # install_name_tool invalidates the arm64 code signature, so every
+          # edited Mach-O is re-signed ad hoc and verified before packaging;
+          # without this, macOS refuses to launch the binary.
           if [ "$RUNNER_OS" = "macOS" ]; then
             otool -L "$app/weblox" | tail -n +2 | awk '{print $1}' \
               | while read -r dep; do
@@ -213,7 +220,11 @@ jobs:
             for lib in "$app"/*.dylib; do
               [ -e "$lib" ] || continue
               install_name_tool -id "@loader_path/$(basename "$lib")" "$lib"
+              codesign --force --sign - "$lib"
+              codesign --verify "$lib"
             done
+            codesign --force --sign - "$app/weblox"
+            codesign --verify "$app/weblox"
           fi
 
           tar -C dist -cf - "weblox-$PLATFORM" \
