@@ -188,7 +188,9 @@ jobs:
             ldd "$app/weblox" | awk '/=> \// {print $3}' | while read -r lib; do
               base=$(basename "$lib")
               dest="$app/$base"
-              [ "$lib" = "$dest" ] && continue
+              # ldd prints an absolute path; $app may be relative, so compare
+              # by the bundled file existing rather than by string equality.
+              [ -e "$dest" ] && continue
               case "$base" in
                 libc.so.*|libm.so.*|libpthread*|libdl.so.*|librt.so.*|ld-linux*|libgcc_s*|libstdc++*) continue ;;
                 libX*|libxcb*|libwayland*|libGL*|libEGL*|libGLES*|libdrm*|libgbm*|libasound*|libpulse*|libpipewire*|libudev*|libdbus*|libsystemd*|libselinux*|libmount*|libblkid*) continue ;;
