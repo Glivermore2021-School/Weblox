@@ -199,7 +199,8 @@ The exact Linux tarball from that run, extracted under `/tmp` and run from
 `/tmp` for 20 s, exits 0 with `[vfs]
 meta=/tmp/ci3-run/weblox-linux-x64/data/meta.json`, `EXPERIENCE JOINED`, and
 `[gpu] shaders=84 pipelines=15 command_buffers=15 draws=404 presents=15`.
-The extracted bundle is 8 files: `weblox`, Dawn, OpenSSL, zlib, zstd and
+The extracted bundle is 8 files: `weblox`, `libwebgpu_dawn.so`, `libssl.so.3`,
+`libcrypto.so.3`, `libz.so.1`, `libzstd.so.1`, `meta.json` and
 `data/meta.json`; `ldd` resolves only Dawn, `libssl` and `libcrypto` from the
 bundle. Windows carries `weblox.exe` + `webgpu_dawn.dll` + `dxcompiler.dll` +
 `dxil.dll` plus `msvcp140.dll`, `msvcp140_atomic_wait.dll`, `vcruntime140.dll`
