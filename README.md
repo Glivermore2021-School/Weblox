@@ -163,6 +163,12 @@ and `data/meta.json`. `vfs.c` now checks the executable's directory before the
 working directory, so a double-click or a run from `/tmp` still finds the
 asset list.
 
+One Windows-only bug came with the line-ending policy:
+`tools/fsindex_to_meta.py` used `Path.write_text`, which writes CRLF on
+Windows, while `.gitattributes` now checks `data/meta.json` out with LF. The
+Windows leg of host-smoke run `47532587605` failed its asset-index comparison
+for exactly that reason. The generator now writes bytes and always emits LF.
+
 Measured on Linux x64 (GNU 14.2.0, system SDL3 3.2.10 and curl 8.14.1, pinned
 0.749 O3 archive `3de3e78f…`). Extracted to `/tmp/weblox-linux-x64` and run
 from `/tmp` with `WC_COOKIE_FILE`, place 1818 and

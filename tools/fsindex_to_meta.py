@@ -86,8 +86,10 @@ def main() -> int:
         print("error: index contains no assets", file=sys.stderr)
         return 1
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(assets, separators=(",", ":")) + "\n",
-                   encoding="utf-8")
+    # Bytes, not write_text: on Windows text mode translates "\n" to CRLF,
+    # while .gitattributes checks data/meta.json out with LF.  Run 47532587605
+    # failed the Windows asset-index comparison for exactly that reason.
+    out.write_bytes((json.dumps(assets, separators=(",", ":")) + "\n").encode())
     total = sum(int(a["size"]) for a in assets)
     print(f"assets={len(assets)} total_bytes={total}", file=sys.stderr)
     return 0
