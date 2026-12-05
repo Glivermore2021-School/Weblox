@@ -13,6 +13,12 @@ option(WEBLOX_USE_SYSTEM_DEPS
   "use system SDL3/curl when found; OFF builds the pinned sources" ON)
 option(WEBLOX_SDL3_CONSOLE
   "build a console-only SDL3 when SDL3 comes from source" ON)
+# FetchContent dependencies (curl, SDL3) must not inherit BUILD_SHARED_LIBS
+# from the environment or a parent project: a bundle with a shared libcurl in
+# the build tree records a DT_NEEDED that the install tree does not carry.
+# Measured 2026-12-05: without this, curl 8.14.1 built libcurl_shared and the
+# packaged binary failed to find libcurl.so.4.
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 # CMake's internal downloader is fragile on codeload.github.com; download and
 # verify with our own helper, then give FetchContent a local SOURCE_DIR.
