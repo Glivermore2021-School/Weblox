@@ -86,23 +86,29 @@ WASM_RT_THREAD_LOCAL wasm_rt_jmp_buf g_wasm_rt_jmp_buf;
 extern void WASM_RT_TRAP_HANDLER(wasm_rt_trap_t code);
 #endif
 
-void wasm_rt_trap(wasm_rt_trap_t code) {
+/* Called at the fault site, before the unwind discards the trapping stack.
+ * The host's import ring is a rolling window, so a dump taken from the unwind
+ * path can name imports the engine called after the fault; this hook is the
+ * only point that still has the faulting call at the head of the ring.
+ *
+ * The reference is weak so the vendored runtime still links on its own (unit
+ * tests, tools) and so a prebuilt engine archive can resolve it against the
+ * host that links the archive.  Where the compiler has no weak symbols the
+ * call compiles away; the host keeps its other diagnostics. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) void weblox_wasm_trap_notify(int code);
+#define WEBLOX_TRAP_NOTIFY(code)            \
+  do {                                      \
+    if (weblox_wasm_trap_notify)            \
+      weblox_wasm_trap_notify((int)(code)); \
+  } while (0)
+#else
+#define WEBLOX_TRAP_NOTIFY(code) ((void)0)
+#endif
+
+WASM_RT_NO_RETURN void wasm_rt_trap(wasm_rt_trap_t code) {
   assert(code != WASM_RT_TRAP_NONE);
-  /* The engine executes naturally-unaligned atomic accesses: a 1,500-turn run
-   * on 2026-12-03 trapped in i32.atomic.rmw.add and i64.atomic.load at guest
-   * addresses whose low bits were 2 (main_loop_iteration: "Unaligned atomic
-   * memory access"), and that was the last engine turn of the run.  The x86
-   * host performs those accesses without complaint, and the generated atomic
-   * helper falls through to the operation after this call, so returning here
-   * keeps the engine's turn loop alive.  Every other trap still unwinds. */
-  if (code == WASM_RT_TRAP_UNALIGNED) {
-    static unsigned ignored;
-    if (ignored < 8) {
-      ++ignored;
-      fprintf(stderr, "[trap] unaligned atomic ignored\n");
-    }
-    return;
-  }
+  WEBLOX_TRAP_NOTIFY(code);
 #if WASM_RT_STACK_DEPTH_COUNT
   wasm_rt_call_stack_depth = wasm_rt_saved_call_stack_depth;
 #endif

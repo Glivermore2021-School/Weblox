@@ -171,6 +171,48 @@ static int executable_dir(char* out, size_t cap) {
   return 1;
 }
 
+/* The manifest weblox_vfs_bootstrap() would read, or NULL.  This mirrors the
+ * search order in register_metadata() but only checks readability: --self-test
+ * must not parse or register anything. */
+const char* weblox_vfs_manifest_path(void) {
+  static char out[1200];
+  const char* custom = getenv("WC_META");
+  if (custom && *custom) {
+    FILE* f = fopen(custom, "rb");
+    if (f) {
+      fclose(f);
+      snprintf(out, sizeof out, "%s", custom);
+      return out;
+    }
+  }
+  char exe[1024];
+  if (executable_dir(exe, sizeof exe)) {
+    static const char* const kRelative[] = {
+        "/data/meta.json",
+        "/../share/weblox/data/meta.json",
+    };
+    for (size_t i = 0; i < sizeof kRelative / sizeof *kRelative; ++i) {
+      const int n = snprintf(out, sizeof out, "%s%s", exe, kRelative[i]);
+      if (n <= 0 || (size_t)n >= sizeof out) continue;
+      FILE* f = fopen(out, "rb");
+      if (f) {
+        fclose(f);
+        return out;
+      }
+    }
+  }
+  for (size_t i = 0; i < sizeof kMetaCandidates / sizeof *kMetaCandidates;
+       ++i) {
+    FILE* f = fopen(kMetaCandidates[i], "rb");
+    if (f) {
+      fclose(f);
+      snprintf(out, sizeof out, "%s", kMetaCandidates[i]);
+      return out;
+    }
+  }
+  return NULL;
+}
+
 static int register_metadata(w2c_WebClient* inst) {
   const char* no_reg = getenv("WC_NOREG");
   int count = 0;

@@ -13,13 +13,14 @@ below is about **order**, not about dropping one.
 | GL ES 3 | `src/gl.c`, 1,317 lines, 103 `w2c_env_gl*` definitions | `gl*` imports, `shaders_glsles3_web.pack` | `FFlagWasmPreferWebGPU=False` |
 | WebGPU | `src/webgpu.c`, 1,610 lines, 57 `wgpu*`/`emwgpu*` names through `webgpu_dispatch()` | `wgpu*` imports, WGSL pipelines | `FFlagWasmPreferWebGPU=True` |
 
-`WasmPlayer.js` (`38,371 B`, SHA-256 `6e4ae863…`) reads
+`WasmPlayer.js` (`43,618 B`, SHA-256 `9bb9474d…`) reads
 `?renderer=webgpu|webgl` behind `WebClientRenderQueryParams` and writes the
 flag; the `/v2/settings/application/WebClientApp` blob for 0.749 already
 carries **`FFlagWasmPreferWebGPU=True`**, so a real 0.749 client prefers
-WebGPU. `src/prepare.c` forces `"False"` on this host until a WebGPU draw is
-measured — the GL path is therefore a **host-side deviation**, not the shape
-the client uses.
+WebGPU. `src/prepare.c` still defaults to `"False"` even though the WebGPU
+path draws a visible frame (measured 2026-12-05, below) — the GL default is a
+**host-side deviation**, not the shape the client uses. `WC_SETTINGS` with
+the flag set to `"True"` selects WebGPU.
 
 ## What is measured today
 
@@ -150,25 +151,21 @@ Three measured facts outweigh it:
 Those are reasons for the order, not for deleting `src/gl.c`. The GL code is
 what makes the fallback cheap later.
 
-## The Deno client is an oracle, not a dependency
+## Chrome is the only oracle; Deno is retired (2026-12-05)
 
 `build/deno-old/` is an out-of-tree extraction of the older Deno client. It is
-**not linked, not shipped and not a build input**: no CMake target reads it,
-`tools/implemented.txt` does not come from it, and the pinned engine is the
-only engine. Keep it that way.
+**not linked, not shipped and not a build input**, and since 2026-12-05 it is
+**not consulted**: it predates the pinned 0.749 client, so it cannot answer
+questions about it. Chrome runs the same wasm under V8 and is the oracle —
+procedure, outputs and rules of evidence are in
+[`ORACLE.md`](ORACLE.md).
 
-As an oracle it answers questions this host cannot answer alone: which backend
-the live client picks, which imports the engine actually calls and in what
-order, and what values it expects back (the `rbx_wasm_rna_connect_js`
-argument list, the WebGPU device handoff, the join identity). Port the
-**behaviour** into `src/`, never the file.
-
-Do not copy `page/gl.ts` or replace host code with it. It reports capabilities
-the host does not have, which is exactly the failure mode this repo avoids
-elsewhere: a stub that claims success hides the real gap. Licence is moot for
-oracle use because nothing is distributed or linked; it becomes a real question
-only if the code itself is copied into this repository, and the answer there is
-"do not".
+Port the **behaviour** into `src/`, never a file. Do not copy `page/gl.ts` or
+replace host code with it: it reports capabilities the host does not have,
+which is the failure mode this repo avoids everywhere else — a stub that
+claims success hides the real gap. Licence is moot for oracle use because
+nothing is distributed or linked; it becomes a real question only if the code
+is copied into this repository, and the answer there is "do not".
 
 ## When the fallback is added
 
@@ -228,15 +225,20 @@ The sequence with the four host fixes:
    after relinking against that archive the run continues to the current
    blocker below.
 
-Why it traps: the then-pinned O0 archive (`914990cc...`, built 2026-12-02 by
-run 46934440397) carries `rt-wasm-rt-impl.o`. `deps/wabt/wasm-rt-impl.c` was
-patched on 2026-12-03 to return for `WASM_RT_TRAP_UNALIGNED` (the generated
-helper performs the x86 access after the call; a 1,500-turn run trapped at
-`i64.atomic.load` and `i32.atomic.rmw.add`). But `CMakeLists.txt` deliberately
+Why it trapped: the then-pinned O0 archive (`914990cc...`, built 2026-12-02 by
+run 46934440397) carries `rt-wasm-rt-impl.o`. `CMakeLists.txt` deliberately
 does not link `wc_runtime` in prebuilt static mode - the archive is the only
 carrier of the WABT runtime - so the archive's unpatched `wasm_rt_trap`
-longjmps and the renderer iteration dies. Source mode links the patched
-runtime.
+longjmped and the renderer iteration died.
+
+A 2026-12-03 patch made `deps/wabt/wasm-rt-impl.c` return for
+`WASM_RT_TRAP_UNALIGNED` instead (a 1,500-turn run had trapped at
+`i64.atomic.load` and `i32.atomic.rmw.add`). **That patch was removed on
+2026-12-05:** Chrome rejects those accesses, so the engine never performs one
+there, and ignoring it here turned a located fault into a delayed Rust panic.
+`WASM_RT_TRAP_UNALIGNED` unwinds again. The pinned archives still carry the
+old runtime until `build-engine` republishes them; source mode is the faithful
+one until then (README Findings).
 
 **Corrected 2026-12-04:** the first rebuild still aborted. `wasm_rt_trap` was
 declared `WASM_RT_NO_RETURN`, so the compiler discarded the patch's `return`;
@@ -282,8 +284,9 @@ shows the full frame; `xwd -root` still fails with `BadMatch` on this display.
    are fixed when a fiber is created, because the instance's `g7`/`g6` describe
    whichever window is currently installed. Worker roots are excluded: saving
    and restoring them made every worker start routine panic in the engine's
-   Rust code (`f996 -> f1000 -> f153221`, unreachable); the cause is unknown
-   and is listed under open issues.
+   Rust code (`f996 -> f1000 -> f153221`, unreachable; reproduce with
+   `WC_FIB_STACK_SAVE_WORKERS=1`); the cause is unknown and is listed under
+   open issues.
 2. **The GL swap covered the Vulkan image.** `main.c` calls
    `weblox_window_present()` every turn, and that called `SDL_GL_SwapWindow`
    even when the engine had presented through WebGPU. The GL drawable stayed at
@@ -333,10 +336,13 @@ These were fixed earlier on 2026-12-05 and are still in the path:
 
 ### Open issues
 
-- Saving a **worker** root's stack makes the engine's Rust start routine hit
-  `unreachable` (`f996 -> f1000 -> f153221`, line 546/545). Worker roots are
-  therefore not stack-protected across worker mailbox pumps. The main thread,
-  where `weblox_http_pump` runs, is protected.
+- Saving a **worker** root's stack breaks every worker: with
+  `WC_FIB_STACK_SAVE_WORKERS=1`, a 70 s place-1818 run logged eight
+  `unreachable` traps on worker roots, made 3 HTTP requests and never joined;
+  the same run without the switch joined and made 51 HTTP requests. The
+  earlier Rust panic (`f996 -> f1000 -> f153221`, line 546/545) is one form of
+  this failure. Worker roots are therefore not stack-protected across worker
+  mailbox pumps. The main thread, where `weblox_http_pump` runs, is protected.
 - Dawn rejects one pipeline variant: `Vertex attribute slot 11 used in
   ([ShaderModule], [EntryPoint "main"]) is not present in the VertexState`
   (five occurrences, then `Invalid RenderPipeline`). It did not stop the scene,

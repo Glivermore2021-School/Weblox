@@ -27,9 +27,10 @@ whole-archive link, O0, 1.1 GB archive -> 962 MB executable: 18.96 s
 
 Nineteen seconds is acceptable for a host edit. The remaining cost is **size**,
 not link time: the O0 archive produces a 962 MB executable. The O3 set is now
-published and pinned (`engine-<platform>-static-o3.tar.zst`: 70.4 MB linux,
-72.2 MB macOS, 102.3 MB Windows), so this is solved by optimisation, not by
-keeping a shared library.
+published and pinned: `engine-linux-x64-static-o3.tar.zst` is 126,355,803 B
+(`3de3e78f…`), macOS 120,740,121 B (`95621875…`) and Windows 136,035,737 B
+(`82c82e2d…`), all built 2026-12-05. Optimisation solves the size problem; a
+shared library is not needed for it.
 
 There is also no consumer that needs shared: the executor is a separate private
 build that links the host and engine libraries, and there is one engine instance
@@ -58,9 +59,12 @@ Each platform builds on its own native runner with clang, not MSVC:
 
 | Runner | Platform | Output |
 | --- | --- | --- |
-| `ubuntu-latest` | `linux-x64` | `libwebloxengine.a` |
-| `macos-latest` | `macos-arm64` | `libwebloxengine.a` |
-| `windows-latest` | `windows-x64` | `webloxengine.lib` |
+| `ubuntu-24.04` | `linux-x64` | `libwebloxengine.a` |
+| `macos-15` | `macos-arm64` | `libwebloxengine.a` |
+| `windows-2022` | `windows-x64` | `webloxengine.lib` |
+
+Runner images are pinned rather than `-latest`; the labels moved during 2026
+(README, "Runner images are pinned").
 
 MSVC cannot parse the C11 `_Atomic` in the vendored WABT headers. `CC=clang` is
 forced on every platform, and `bash` is the shell on all runners.

@@ -1,19 +1,22 @@
 # Release plan
 
-Two release streams, because two different things dictate their versions.
+One release stream. The host is rebuilt whenever the engine pin moves, so it has
+no version and no tag of its own: its archives are attached to the engine
+Release, and `meta.json` records the commit they were built from.
 
-| Stream | Tag | Driven by | Contents |
-| --- | --- | --- | --- |
-| **Engine** | `version-<clientVersionUpload>-RobloxWebClient` | Roblox shipping a new web client | engine static lib + `WC.h` |
-| **Host** | `weblox-vX.Y.Z` | your commits | host static lib, headers, pkg-config, pre-linked binary |
+| Tag | Driven by | Contents |
+| --- | --- | --- |
+| `version-<clientVersionUpload>-RobloxWebClient` | Roblox shipping a new web client | engine static lib + `WC.h`, then `host-<platform>.tar.zst` and `weblox-<platform>.tar.zst` built against it |
 
-They are separate on purpose. The engine version is not yours to choose; the
-host version is. A host release records the exact engine version it was built
-and tested against in its `meta.json`, so the pairing is never ambiguous.
+There is no `weblox-vX.Y.Z`. A host-only fix (a bug that is not an engine move)
+replaces `host-<platform>.tar.zst` and `weblox-<platform>.tar.zst` on the same
+engine tag; the `host.commit` in the new `meta.json` is what tells the two
+builds apart. `weblox --version` prints the same commit.
 
-> **Build scope.** `1ef` appears here as the current example only. The engine
-> stream moves with every client update; a host package names whichever engine
-> it was built against, and its counts are not reusable across pins.
+> **Build scope.** `1ef` appears in older findings as the then-current example
+> only. The engine stream moves with every client update; a host package names
+> whichever engine it was built against, and its counts are not reusable across
+> pins.
 
 ## Artifacts, per platform
 
@@ -29,9 +32,9 @@ host-linux-x64.tar.zst
   # Windows also: webgpu_dawn.dll, dxcompiler.dll, dxil.dll,
   #               msvcp140*.dll, vcruntime140*.dll
   lib/pkgconfig/weblox.pc    # prints the full, correct link line
-  meta.json                  # engine version it was built against
+  meta.json                  # commit, engine pin and toolchain
 
-weblox-linux-x64.tar.zst     # also published as .zip
+weblox-linux-x64.tar.zst
   weblox-linux-x64/
     weblox                   # WebGPU + GUI SDL3, rpath $ORIGIN
     libwebgpu_dawn.so        # Linux/macOS
@@ -41,11 +44,15 @@ weblox-linux-x64.tar.zst     # also published as .zip
     meta.json
 ```
 
+Both host archives are `.tar.zst` only. Zip was dropped once the next step after
+extracting a client became a terminal command, and it is 34–39% larger for the
+same contents (measured run `47535516860`, README).
+
 > **Measured 2026-12-05:** the engine archive (`3de3e78f…`) contains exactly
 > those two files. No published engine archive carries a `meta.json`, so the
-> "record the toolchain" rule below is not implemented yet: the compiler
-> appears only in the run log, and it is not pinned
-> ([`docs/ENGINE.md`](ENGINE.md#the-toolchain-is-not-pinned)).
+> engine side of the "record the toolchain" rule below is still not implemented:
+> the compiler appears only in the run log, and it is not pinned
+> ([`docs/ENGINE.md`](ENGINE.md#the-toolchain-is-not-pinned)). The host side is.
 
 macOS swaps `.a` for `.a` + conventions (`libwebloxengine.a`, `.dylib` dropped),
 Windows uses `webloxengine.lib` / `webloxhost.lib`. **The engine and host
@@ -73,6 +80,10 @@ reaches its own code through function tables, and the host is searched after it
 so its import stubs answer the engine's unresolved imports. Without the file,
 "static library" means "wall of undefined symbols".
 
+`Version:` in `weblox.pc` is the **numeric client version** (`0.749.0.7491426`
+today, `CLIENT_VERSION` in `deps/pins.env`), not a host version. A packager
+needs a comparable number, and the client version is the only one that is real.
+
 ## Required dependencies
 
 Not optional for a working client, only optional at configure time for
@@ -90,17 +101,26 @@ bisecting:
 
 ```
 1. build-engine, opt=O0        all platforms   → static engine libs
-2. host on Linux, locally       against the .a  → iterate until robust
-3. push host                    host-smoke ×3   → proves link + run on all OSes
-4. build-engine, opt=O3, force  all platforms   → release engine libs
-5. build-host, opt=O3           all platforms   → host SDK + runnable bundles
-6. tag weblox-vX.Y.Z            → build-host publishes all three per platform
+2. host on Linux, locally      against the .a  → iterate until robust
+3. push host                   host-smoke ×3   → proves link + run on all OSes
+4. build-engine, opt=O3, force all platforms   → release engine libs
+5. build-host, opt=O3          all platforms   → host SDK + runnable bundles
+6. build-host, publish=true    one dispatch    → attaches both to the engine tag
 ```
 
-Downloading a host release means extracting one archive and running the
-executable: `./weblox-linux-x64/weblox`, `weblox-windows-x64/weblox.exe`, or
+Step 6 only works once the engine Release for the pinned `WASM_VERSION` exists.
+The job refuses to create one, and it checks every archive's `meta.json` against
+that pin before uploading.
+
+Downloading a host means extracting one archive and running the executable:
+`./weblox-linux-x64/weblox`, `weblox-windows-x64/weblox.exe`, or
 `weblox-macos-arm64/weblox`. The bundle carries its shared libraries and
 `data/meta.json`; no installer, prefix or environment variable is involved.
+
+The macOS bundle is ad-hoc signed, not notarized, so Gatekeeper blocks a
+double-click on a downloaded copy. Run
+`xattr -dr com.apple.quarantine weblox-macos-arm64` once after extracting (or
+right-click → Open).
 
 Steps 1 and 4 are the same workflow at different `opt`. O0 exists so the loop
 during development is minutes, not two hours; O3 is only ever for something
@@ -111,20 +131,31 @@ Step 3 is the gate that matters: a host that compiles is not a host that runs.
 
 ## Rules
 
-- **Never overwrite a published asset.** Rebuild `--clobber` only while a
-  release is still in development, and update the hash in `deps/pins.env` in the
-  same commit when you do.
+- **Engine assets are immutable.** Once an `engine-*` archive is published, its
+  bytes never change: its SHA-256 is pinned in `deps/pins.env`, and a mismatch
+  breaks every consumer's configure. Rebuilds go to a new client version.
+- **Host assets are replaceable.** Nothing pins `host-*` or `weblox-*`; the
+  publish job uploads them with `--clobber` on purpose. A replacement must come
+  from a clean tree (`host.dirty` is 0) and must name the same engine pin as the
+  tag it lands on.
 - **One release per client version.** If Roblox ships twice in a week, that is
   two engine releases, not an edit to the first.
-- **Record the toolchain** in `meta.json` — clang version, `opt`, `wasm2c`
-  version. Codegen differs between compiler releases; without it "rebuild and
-  diff" is not reproducible.
+- **Record the toolchain** in `meta.json` — clang version, `opt`, the commit and
+  the engine asset hash. Codegen differs between compiler releases; without it
+  "rebuild and diff" is not reproducible. The engine archives still do not carry
+  this record; see the measured note above.
 - **The executor is never in these releases.** It is a separate private build
   that consumes the host and engine libraries.
+- **The engine is not ours to license.** `LICENSE` covers the host sources;
+  `NOTICE` states that the engine archives and `WC.h` are Roblox's.
 
 ## Current state
 
-- Branch `main` (formerly `host-c`) restored and building; `host-smoke` green on Linux and macOS.
+- Branch `main` (formerly `host-c`) restored and building; `host-smoke` runs
+  on Linux, Windows and macOS against the pinned O3 archives. It tests the
+  built tree; `build-host` now also extracts each packaged tarball and runs
+  `weblox --self-test` from `/` on all three legs, so the package itself is
+  exercised.
 - `build-engine.yml` is **static only** and publishes
   `engine-<platform>-static-<opt>.tar.zst`; the host pins the O3 archive.
 - The switch is complete: static SHAs are pinned in `deps/pins.env`, a
@@ -141,8 +172,7 @@ Step 3 is the gate that matters: a host that compiles is not a host that runs.
   `docs/ENGINE-ARTIFACTS.md`.
 - **`build-host` packages and publishes the host.** `cmake --install` writes
   `libwebloxhost.a`, the headers, `weblox.pc`, Dawn's library and `meta.json`.
-  `.github/workflows/build-host.yml` produces `host-<platform>.tar.zst` plus
-  `weblox-<platform>.tar.zst` and `.zip`; pushing a `weblox-vX.Y.Z` tag
-  publishes them to that Release. The bundle is built with Dawn and GUI SDL3,
-  and Linux is additionally verified end to end with a consumer link through
-  `pkg-config`. See `docs/HOST-PARITY.md`.
+  `.github/workflows/build-host.yml` produces `host-<platform>.tar.zst` and
+  `weblox-<platform>.tar.zst`; a dispatch with `publish=true` attaches them to
+  the engine tag. As of 2026-12-05 no host archive has been published. See
+  `docs/HOST-PARITY.md`.

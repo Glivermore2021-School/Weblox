@@ -25,9 +25,9 @@
  * transport, matching v2-wasmtime/src/main.rs::settings.
  *
  * WasmPlayer.js maps ?renderer=webgpu|webgl to FFlagWasmPreferWebGPU.  The
- * prebuilt Dawn surface is live, but the engine still draws nothing with the
- * WebGPU preference (`draws=0`), so keep the loader's WebGL value until a
- * WebGPU draw is measured. */
+ * host default stays on the loader's WebGL value; the WebGPU path draws a
+ * visible frame when WC_SETTINGS overrides the flag to "True" against the
+ * prebuilt Dawn library (measured 2026-12-05, place 1818). */
 #define WEBLOX_SETTINGS_MIN                                                   \
   "{\"applicationSettings\":{\"BaseUrl\":\"https://www.roblox.com/\","        \
   "\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\"False\"},"  \

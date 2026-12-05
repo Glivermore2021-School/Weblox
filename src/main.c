@@ -7,16 +7,19 @@
 #include "prepare.h"
 #include "window.h"
 #include "gl.h"
+#include "vfs.h"
 #include "webgpu.h"
 #include "webtransport.h"
+#include "weblox_build_info.h"
 #ifdef WEBLOX_HAVE_SDL3
-#include "fibers.h"
 #include "deferred.h"
+#include "fibers.h"
 #endif
 #ifdef WEBLOX_USE_HTTP
 #include "http.h"
 #endif
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,9 +29,220 @@
 #include <windows.h>
 #endif
 
+/* The vendored WABT runtime calls this from the top of wasm_rt_trap (see
+ * deps/wabt/wasm-rt-impl.c), while the trapping stack still exists.  The
+ * import ring is a rolling window: by the time the host's unwind path prints
+ * the trap, the engine has usually called more imports.  The symbol is weak
+ * in the runtime, so a prebuilt archive built before this hook existed simply
+ * never calls it. */
+void weblox_wasm_trap_notify(int code) {
+  static unsigned reports;
+  if (reports >= 16) return;
+  ++reports;
+  fprintf(stderr, "[trap] code=%d %s\n", code,
+          wasm_rt_strerror((wasm_rt_trap_t)code));
+#ifdef WEBLOX_IMPORT_TRACE
+  extern void weblox_import_trace_dump(void);
+  weblox_import_trace_dump();
+#endif
+  fflush(stderr);
+}
+
 // g_mem, g_env and g_wasi are defined by the generated stubs.c;
 // weblox_instance lives in mem.c, with the rest of the shared host state, so a
 // consumer of libwebloxhost.a does not have to define it.
+
+/* ------------------------------------------------------------------------- */
+/* Command line                                                              */
+/*                                                                            */
+/* The flag names are the ones the sibling clients already use (~/Boblox,     */
+/* ~/Rum): --place-id and --roblosecurity mean the same thing there, and      */
+/* --help/-h is spelled the same way.  A flag only sets the environment       */
+/* variable the host already reads, so every WC_* / WEBLOX_* knob keeps       */
+/* working unchanged.                                                         */
+/* ------------------------------------------------------------------------- */
+
+#define WEBLOX_EXIT_USAGE 2
+#define WEBLOX_EXIT_STARTUP 3
+
+static int set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+  return _putenv_s(name, value) == 0;
+#else
+  return setenv(name, value, 1) == 0;
+#endif
+}
+
+// A cookie on argv is visible in `ps`; zero it once it has been copied.
+static void scrub(char* s) {
+  volatile char* p = (volatile char*)s;
+  while (*p) *p++ = 0;
+}
+
+// Accepts a bare cookie value or the `.ROBLOSECURITY=<value>` form a browser
+// shows.  A value with whitespace or a semicolon would become a second header
+// or corrupt the cookie jar, so it is rejected here instead of failing as an
+// anonymous session later.
+static int normalize_cookie(const char* in, char* out, size_t cap) {
+  const char* s = in;
+  while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+  static const char kPrefix[] = ".ROBLOSECURITY=";
+  if (!strncmp(s, kPrefix, sizeof kPrefix - 1)) s += sizeof kPrefix - 1;
+  size_t n = strlen(s);
+  while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' ||
+               s[n - 1] == '\n'))
+    --n;
+  if (n == 0 || n >= cap) return 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (s[i] == ';' || s[i] == ' ' || s[i] == '\t' || s[i] == '\r' ||
+        s[i] == '\n')
+      return 0;
+  }
+  memcpy(out, s, n);
+  out[n] = 0;
+  return 1;
+}
+
+typedef struct {
+  int self_test;
+} cli_options;
+
+static void print_usage(const char* program) {
+  const char* p = (program && *program) ? program : "weblox";
+  printf(
+      "Usage: %s [options]\n"
+      "\n"
+      "Runs the Roblox web client.  Without --self-test it runs until the\n"
+      "window closes or Ctrl+C; WEBLOX_RUN_MS and WEBLOX_RUN_TURNS bound a\n"
+      "run, and every WC_* variable still configures it.\n"
+      "\n"
+      "  --place-id N          place to join (default 189707)\n"
+      "  --roblosecurity V     .ROBLOSECURITY value, or a \".ROBLOSECURITY=\"\n"
+      "                        header (or $ROBLOX_ROBLOSECURITY)\n"
+      "  --self-test           instantiate the engine, check that the asset\n"
+      "                        list is findable, print SMOKE_OK and exit\n"
+      "  --version             print the build stamp and engine pin\n"
+      "  --help, -h            show this help\n"
+      "\n"
+      "Exit codes: 0 success, 2 bad option, 3 startup failed.\n",
+      p);
+}
+
+static void print_version(void) {
+  printf("weblox (%s)\n", WEBLOX_PLATFORM);
+  printf("  commit  %s%s\n", WEBLOX_BUILD_COMMIT,
+         WEBLOX_BUILD_DIRTY ? " (dirty)" : "");
+  printf("  client  %s\n", WEBLOX_CLIENT_VERSION);
+  printf("  engine  %s %s %s\n", WEBLOX_ENGINE_VERSION, WEBLOX_ENGINE_LINKAGE,
+         WEBLOX_ENGINE_OPT);
+  printf("  wc.h    %s\n", WEBLOX_WC_H_SHA256);
+}
+
+// 0 = continue, 1 = help/version already printed, 2 = bad option.
+static int parse_args(int argc, char** argv, cli_options* opt) {
+  for (int i = 1; i < argc; ++i) {
+    char* arg = argv[i];
+    char* value = NULL;
+    // --opt=value, the spelling the sibling clients accept too.
+    if (arg[0] == '-' && arg[1] == '-') {
+      char* eq = strchr(arg, '=');
+      if (eq) {
+        *eq = 0;
+        value = eq + 1;
+      }
+    }
+    const char* name = arg;
+
+    if (!strcmp(name, "--help") || !strcmp(name, "-h")) {
+      if (value) {
+        fprintf(stderr, "%s takes no value\n", name);
+        return WEBLOX_EXIT_USAGE;
+      }
+      print_usage(argv[0]);
+      return 1;
+    }
+    if (!strcmp(name, "--version")) {
+      if (value) {
+        fprintf(stderr, "%s takes no value\n", name);
+        return WEBLOX_EXIT_USAGE;
+      }
+      print_version();
+      return 1;
+    }
+    if (!strcmp(name, "--self-test")) {
+      if (value) {
+        fprintf(stderr, "%s takes no value\n", name);
+        return WEBLOX_EXIT_USAGE;
+      }
+      opt->self_test = 1;
+      continue;
+    }
+    if (!strcmp(name, "--place-id")) {
+      if (!value) {
+        if (i + 1 >= argc) {
+          fprintf(stderr, "%s needs a value\n", name);
+          return WEBLOX_EXIT_USAGE;
+        }
+        value = argv[++i];
+      }
+      errno = 0;
+      char* end = NULL;
+      const long long place = strtoll(value, &end, 10);
+      if (errno == ERANGE || end == value || *end || place <= 0) {
+        fprintf(stderr, "invalid --place-id: expected a positive place ID\n");
+        return WEBLOX_EXIT_USAGE;
+      }
+      char buf[32];
+      snprintf(buf, sizeof buf, "%lld", place);
+      if (!set_env("WC_PLACE", buf)) {
+        fprintf(stderr, "could not apply --place-id\n");
+        return WEBLOX_EXIT_USAGE;
+      }
+      continue;
+    }
+    if (!strcmp(name, "--roblosecurity")) {
+      if (!value) {
+        if (i + 1 >= argc) {
+          fprintf(stderr, "%s needs a value\n", name);
+          return WEBLOX_EXIT_USAGE;
+        }
+        value = argv[++i];
+      }
+      char cookie[4096];
+      if (!normalize_cookie(value, cookie, sizeof cookie)) {
+        fprintf(stderr, "invalid --roblosecurity: expected a cookie value\n");
+        return WEBLOX_EXIT_USAGE;
+      }
+      const int ok = set_env("WC_COOKIE", cookie);
+      memset(cookie, 0, sizeof cookie);
+      scrub(value);
+      if (!ok) {
+        fprintf(stderr, "could not apply --roblosecurity\n");
+        return WEBLOX_EXIT_USAGE;
+      }
+      continue;
+    }
+    fprintf(stderr, "unknown option: %s\n", arg);
+    fprintf(stderr, "try --help\n");
+    return WEBLOX_EXIT_USAGE;
+  }
+  return 0;
+}
+
+// Boblox and Rum both accept the cookie from the environment.  WC_COOKIE and
+// WC_COOKIE_FILE stay the host's own spelling and win over this fallback.
+static void cookie_from_environment(void) {
+  if (getenv("WC_COOKIE") || getenv("WC_COOKIE_FILE")) return;
+  const char* e = getenv("ROBLOX_ROBLOSECURITY");
+  if (!e || !*e) e = getenv("RBX_ROBLOSECURITY");
+  if (e && *e) {
+    set_env("WC_COOKIE", e);
+    return;
+  }
+  fprintf(stderr,
+          "[host] no cookie: pass --roblosecurity or set WC_COOKIE_FILE; "
+          "joining as a guest\n");
+}
 
 #ifdef WEBLOX_HAVE_SDL3
 static void main_turn(void* arg) {
@@ -157,9 +371,19 @@ static long long percentile_us(const long long* values, int count, int pct) {
   return at;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
   const long long t_start = now_ns();
   setvbuf(stdout, NULL, _IONBF, 0);
+
+  cli_options opt;
+  memset(&opt, 0, sizeof opt);
+  {
+    const int parsed = parse_args(argc, argv, &opt);
+    if (parsed == 1) return 0;  // --help / --version already printed
+    if (parsed != 0) return parsed;
+  }
+  if (!opt.self_test) cookie_from_environment();
+
   printf("CPP_BEGIN\n");
   wasm_rt_init();
   printf("RT_INIT\n");
@@ -168,15 +392,20 @@ int main(void) {
   weblox_asm_const_init();
 #ifdef WEBLOX_HAVE_SDL3
   weblox_fibers_init();
+  int have_window = 0;
+  if (!opt.self_test) {
+    /* Ask for a WebGPU adapter before SDL creates its EGL/GLES context: some
+     * WebGPU implementations (wgpu-native's GLES backend) fail with BadAccess
+     * once another EGL context exists on the thread.  Dawn/Vulkan does not care
+     * either way, so this order is safe for both. */
+    webgpu_init();
+    have_window = weblox_window_init(1280, 720);
+    gl_init(weblox_window_gl_loader());
+    wt_init();
+    if (!have_window)
+      fprintf(stderr, "[host] no window; running without a surface\n");
+  }
 #endif
-  /* Ask for a WebGPU adapter before SDL creates its EGL/GLES context: some
-   * WebGPU implementations (wgpu-native's GLES backend) fail with BadAccess
-   * once another EGL context exists on the thread.  Dawn/Vulkan does not care
-   * either way, so this order is safe for both. */
-  webgpu_init();
-  weblox_window_init(1280, 720);
-  gl_init(weblox_window_gl_loader());
-  wt_init();
   const long long t_preinit = now_ns();
 
   w2c_WebClient inst;
@@ -193,6 +422,28 @@ int main(void) {
          (t_preinit - t_start) / 1000000,
          (t_instantiate - t_preinit) / 1000000);
 
+  /* CI gate: prove the engine instantiates and the packaged asset list is
+   * findable, without a display, a GPU or a network.  This is what `ctest` and
+   * the packaged-bundle leg run; a bundle whose data/meta.json did not travel
+   * with the executable fails here instead of at the first asset fetch. */
+  if (opt.self_test) {
+    const char* meta = weblox_vfs_manifest_path();
+    if (!meta) {
+      fprintf(stderr,
+              "[host] self-test: no asset metadata (data/meta.json belongs "
+              "beside the executable)\n");
+      _Exit(WEBLOX_EXIT_STARTUP);
+    }
+    printf("SELFTEST meta=%s\n", meta);
+    _Exit(0);
+  }
+
+#ifndef WEBLOX_HAVE_SDL3
+  fprintf(stderr,
+          "[host] this build has no window/SDL3 support; only --self-test "
+          "can run\n");
+  return WEBLOX_EXIT_STARTUP;
+#else
   const char* run_ms = getenv("WEBLOX_RUN_MS");
   const char* run_turns_env = getenv("WEBLOX_RUN_TURNS");
   const char* warm_env = getenv("WEBLOX_WARMUP_TURNS");
@@ -206,113 +457,114 @@ int main(void) {
   const char* capture_every_env = getenv("WEBLOX_CAPTURE_EVERY");
   const int capture_every =
       (capture_every_env && *capture_every_env) ? atoi(capture_every_env) : 0;
-  if (((run_ms && *run_ms) || run_turns > 0) && weblox_instance) {
-#ifdef WEBLOX_HAVE_SDL3
-    // ctors is the one 1.2 M-line run-once function; timing it separately is
-    // what tells an opt-level change on that function apart from the run loop.
-    const long long t_ctors_begin = now_ns();
-    w2c_WebClient_0x5F_wasm_call_ctors(&inst);
-    const long long t_ctors = now_ns();
-    weblox_thread_maybe_init_main(&inst);
-    if (weblox_prepare(&inst) != 0) fprintf(stderr, "prepare failed\n");
-#ifdef WEBLOX_USE_HTTP
-    // WC_WT_CONNECT=1 drives the host's own WebTransport client against the
-    // join the host just prefetched.  The real client starts that connection
-    // from the engine's network thread instead (measured 2026-12-03), so this
-    // is the probe that tells the host's transport apart from its trigger.
-    if (getenv("WC_WT_CONNECT") && weblox_http_wt_connect() != 0)
-      fprintf(stderr, "[http] wt connect failed\n");
-#endif
-    const long long t_prepare = now_ns();
-    void* root = weblox_run_on_root(&inst, main_turn, &inst);
-    const long long t_root = now_ns();
-    // A fixed turn count is the comparable workload: with a wall-clock budget
-    // the number of turns itself depends on frame time, which is the quantity
-    // under test.
-    const int sample_cap = run_turns > 0 && run_turns < BENCH_SAMPLE_LIMIT
-                               ? run_turns
-                               : BENCH_SAMPLE_LIMIT;
-    long long* sample_buf =
-        malloc((size_t)sample_cap * 3 * sizeof *sample_buf);
-    long long* engine_us = sample_buf;
-    long long* present_us = sample_buf ? sample_buf + sample_cap : NULL;
-    long long* host_us = sample_buf ? sample_buf + 2 * sample_cap : NULL;
-    int samples = 0;
-    int turns = 0;
-    long long first_frame_ns = 0;
-    const long long t_loop = now_ns();
-    const long long deadline =
-        wall_ms() + (run_ms && *run_ms ? atoi(run_ms) : 0);
-    while (run_turns > 0 ? turns < run_turns : wall_ms() < deadline) {
-      const long long p_start = now_ns();
-      weblox_window_pump();
-      webgpu_pump();
-      const long long p_pump = now_ns();
-      // The engine's rAF turn and any deferred callbacks run here.
-      weblox_deferred_pump(&inst);
-      const long long p_engine = now_ns();
-#ifdef WEBLOX_USE_HTTP
-      weblox_http_pump(&inst);
-#endif
-      wt_pump();
-      if (capture_path && *capture_path && capture_every > 0 && turns > 0 &&
-          turns % capture_every == 0) {
-        char cap[1024];
-        int n = snprintf(cap, sizeof cap, "%s-%d.ppm", capture_path, turns);
-        if (n > 0 && (size_t)n < sizeof cap) gl_capture_ppm(cap);
-      }
-      const long long p_host = now_ns();
-      // window_sdl.c sets SDL_GL_SetSwapInterval(1), so this can block on the
-      // display.  Measuring it apart from the engine turn is what makes the
-      // engine number comparable between two builds.
-      weblox_window_present();
-      const long long p_present = now_ns();
-      if (first_frame_ns == 0) first_frame_ns = p_present - t_root;
-      if (sample_buf && turns >= warmup_turns && samples < sample_cap) {
-        engine_us[samples] = (p_engine - p_pump) / 1000;
-        host_us[samples] = (p_pump - p_start + p_host - p_engine) / 1000;
-        present_us[samples] = (p_present - p_host) / 1000;
-        ++samples;
-      }
-      ++turns;
-      if (weblox_window_should_close()) break;
-#ifdef WEBLOX_HAVE_SDL3
-      // main() usually exits via the engine's "live runtime" wasm exception;
-      // the browser keeps calling rAF after that, so do not stop the loop.
-      if (root && weblox_root_done(root)) {
-        weblox_root_free(root);
-        root = NULL;
-      }
-#endif
-    }
-    printf("RUN_TURNS=%d\n", turns);
-    {
-      const long long loop_ns = now_ns() - t_loop;
-      printf("BENCH ctors_ms=%lld prepare_ms=%lld first_frame_ms=%lld"
-             " loop_ms=%lld frame_us=%lld turns=%d"
-             " engine_us_median=%lld engine_us_p95=%lld"
-             " present_us_median=%lld host_us_median=%lld samples=%d\n",
-             (t_ctors - t_ctors_begin) / 1000000,
-             (t_prepare - t_ctors) / 1000000,
-             first_frame_ns / 1000000,
-             loop_ns / 1000000,
-             turns > 0 ? loop_ns / (1000 * (long long)turns) : 0,
-             turns,
-             percentile_us(engine_us, samples, 50),
-             percentile_us(engine_us, samples, 95),
-             percentile_us(present_us, samples, 50),
-             percentile_us(host_us, samples, 50),
-             samples);
-      free(sample_buf);
-    }
-#ifdef WEBLOX_HAVE_SDL3
-    if (root) weblox_root_free(root);
-#endif
+
+  // ctors is the one 1.2 M-line run-once function; timing it separately is
+  // what tells an opt-level change on that function apart from the run loop.
+  const long long t_ctors_begin = now_ns();
+  w2c_WebClient_0x5F_wasm_call_ctors(&inst);
+  const long long t_ctors = now_ns();
+  weblox_thread_maybe_init_main(&inst);
+  if (weblox_prepare(&inst) != 0) {
+    fprintf(stderr,
+            "[host] prepare failed; refusing to run an unconfigured client\n");
     weblox_window_shutdown();
-#else
-    fprintf(stderr, "WEBLOX_RUN_MS needs SDL3/fiber support\n");
-#endif
+    return WEBLOX_EXIT_STARTUP;
   }
+#ifdef WEBLOX_USE_HTTP
+  // WC_WT_CONNECT=1 drives the host's own WebTransport client against the
+  // join the host just prefetched.  The real client starts that connection
+  // from the engine's network thread instead (measured 2026-12-03), so this
+  // is the probe that tells the host's transport apart from its trigger.
+  if (getenv("WC_WT_CONNECT") && weblox_http_wt_connect() != 0)
+    fprintf(stderr, "[http] wt connect failed\n");
+#endif
+  const long long t_prepare = now_ns();
+  void* root = weblox_run_on_root(&inst, main_turn, &inst);
+  const long long t_root = now_ns();
+  // A fixed turn count is the comparable workload: with a wall-clock budget
+  // the number of turns itself depends on frame time, which is the quantity
+  // under test.
+  const int sample_cap = run_turns > 0 && run_turns < BENCH_SAMPLE_LIMIT
+                             ? run_turns
+                             : BENCH_SAMPLE_LIMIT;
+  long long* sample_buf =
+      malloc((size_t)sample_cap * 3 * sizeof *sample_buf);
+  long long* engine_us = sample_buf;
+  long long* present_us = sample_buf ? sample_buf + sample_cap : NULL;
+  long long* host_us = sample_buf ? sample_buf + 2 * sample_cap : NULL;
+  int samples = 0;
+  int turns = 0;
+  long long first_frame_ns = 0;
+  const long long t_loop = now_ns();
+  /* No budget means run until the window closes or Ctrl+C, the same default
+   * the sibling clients have.  A budget of 0 also means unbounded. */
+  const long long budget_ms =
+      (run_ms && *run_ms) ? strtoll(run_ms, NULL, 10) : 0;
+  const long long deadline = budget_ms > 0 ? wall_ms() + budget_ms : 0;
+  while (run_turns > 0 ? turns < run_turns
+                       : (deadline == 0 || wall_ms() < deadline)) {
+    const long long p_start = now_ns();
+    weblox_window_pump();
+    webgpu_pump();
+    const long long p_pump = now_ns();
+    // The engine's rAF turn and any deferred callbacks run here.
+    weblox_deferred_pump(&inst);
+    const long long p_engine = now_ns();
+#ifdef WEBLOX_USE_HTTP
+    weblox_http_pump(&inst);
+#endif
+    wt_pump();
+    if (capture_path && *capture_path && capture_every > 0 && turns > 0 &&
+        turns % capture_every == 0) {
+      char cap[1024];
+      int n = snprintf(cap, sizeof cap, "%s-%d.ppm", capture_path, turns);
+      if (n > 0 && (size_t)n < sizeof cap) gl_capture_ppm(cap);
+    }
+    const long long p_host = now_ns();
+    // window_sdl.c sets SDL_GL_SetSwapInterval(1), so this can block on the
+    // display.  Measuring it apart from the engine turn is what makes the
+    // engine number comparable between two builds.
+    weblox_window_present();
+    const long long p_present = now_ns();
+    if (first_frame_ns == 0) first_frame_ns = p_present - t_root;
+    if (sample_buf && turns >= warmup_turns && samples < sample_cap) {
+      engine_us[samples] = (p_engine - p_pump) / 1000;
+      host_us[samples] = (p_pump - p_start + p_host - p_engine) / 1000;
+      present_us[samples] = (p_present - p_host) / 1000;
+      ++samples;
+    }
+    ++turns;
+    if (weblox_window_should_close()) break;
+    // main() usually exits via the engine's "live runtime" wasm exception;
+    // the browser keeps calling rAF after that, so do not stop the loop.
+    if (root && weblox_root_done(root)) {
+      weblox_root_free(root);
+      root = NULL;
+    }
+  }
+  printf("RUN_TURNS=%d\n", turns);
+  {
+    const long long loop_ns = now_ns() - t_loop;
+    printf("BENCH ctors_ms=%lld prepare_ms=%lld first_frame_ms=%lld"
+           " loop_ms=%lld frame_us=%lld turns=%d"
+           " engine_us_median=%lld engine_us_p95=%lld"
+           " present_us_median=%lld host_us_median=%lld samples=%d\n",
+           (t_ctors - t_ctors_begin) / 1000000,
+           (t_prepare - t_ctors) / 1000000,
+           first_frame_ns / 1000000,
+           loop_ns / 1000000,
+           turns > 0 ? loop_ns / (1000 * (long long)turns) : 0,
+           turns,
+           percentile_us(engine_us, samples, 50),
+           percentile_us(engine_us, samples, 95),
+           percentile_us(present_us, samples, 50),
+           percentile_us(host_us, samples, 50),
+           samples);
+    free(sample_buf);
+  }
+  if (root) weblox_root_free(root);
+  weblox_window_shutdown();
+#endif
 
 #ifdef WEBLOX_IMPORT_TRACE
   extern void weblox_import_trace_dump(void);
@@ -335,5 +587,4 @@ int main(void) {
   // Worker threads and SDL's atexit handlers can keep the process alive after
   // the host is finished; bounded runs must always terminate.
   _Exit(0);
-  abort();  // unreachable, keeps compilers honest
 }

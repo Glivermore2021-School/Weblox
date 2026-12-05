@@ -66,9 +66,9 @@ has one now.
 yyjson are compiled **into** the archive: a static archive carries its own
 objects, and CMake cannot fold a linked OBJECT library into one. Install rules
 write headers, the archive, `weblox.pc` and `meta.json`, and
-`.github/workflows/build-host.yml` packages `host-<platform>.tar.zst`,
-`weblox-<platform>.tar.zst` and `weblox-<platform>.zip` on all three legs; a
-`weblox-vX.Y.Z` tag publishes them.
+`.github/workflows/build-host.yml` packages `host-<platform>.tar.zst` and
+`weblox-<platform>.tar.zst` on all three legs; a dispatch with `publish=true`
+attaches both to the engine tag the host was built against.
 
 ### What installs
 
@@ -160,11 +160,14 @@ workflow artifacts; nothing was published.
 That was the pre-Dawn package. The Dawn + GUI run is `47535516860` (`f03e0ec`,
 2026-12-05), green on all three legs:
 
-| Leg | SDK | `weblox-*.tar.zst` | `weblox-*.zip` |
-| --- | ---: | ---: | ---: |
-| linux-x64 | 5,291,852 B | 139,285,135 B | 188,842,229 B |
-| windows-x64 | 9,997,260 B | 147,413,472 B | 201,682,345 B |
-| macos-arm64 | 1,984,405 B | 130,173,567 B | 180,618,915 B |
+| Leg | SDK | `weblox-*.tar.zst` |
+| --- | ---: | ---: |
+| linux-x64 | 5,291,852 B | 139,285,135 B |
+| windows-x64 | 9,997,260 B | 147,413,472 B |
+| macos-arm64 | 1,984,405 B | 130,173,567 B |
+
+The same run also produced `.zip` copies (188,842,229 / 201,682,345 /
+180,618,915 B); they are no longer published.
 
 The exact Linux tarball was extracted under `/tmp`, run from `/tmp` with place
 1818, and exited 0 after 20 s: `EXPERIENCE JOINED`, `[gpu] shaders=84
@@ -212,9 +215,11 @@ that backend. Not reproduced here. The same build reports no QUIC backend — se
   checks the executable's directory first, then `../share/weblox/data`, then
   the working directory; `WC_META` still overrides all of them. The bundle
   keeps `data/meta.json` next to the executable, so any cwd works.
-- **A `weblox-vX.Y.Z` tag publishes.** `build-host`'s final job attaches the
-  SDK and runnable archives to that Release (creating it when new); a dispatch
-  only uploads workflow artifacts.
+- **A dispatch with `publish=true` publishes.** `build-host`'s final job
+  attaches the SDK and runnable archives to the pinned engine Release; it never
+  creates one, and a dispatch without `publish` only uploads workflow
+  artifacts. Host archives are replaceable (`--clobber`), engine archives are
+  not.
 
 `host-smoke` is still the portability gate, and it now links the same library
 the package ships, so the split is covered on all three platforms by every

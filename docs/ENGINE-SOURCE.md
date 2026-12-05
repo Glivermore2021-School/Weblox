@@ -22,8 +22,11 @@ https://setup.rbxcdn.com/webclient/version-<clientVersionUpload>-RobloxWebClient
 https://clientsettings.roblox.com/v2/client-version/WebClientApp
 ```
 
-Verified for the current pin (`version-1ef59424f70d4932`): 102,268,042 bytes,
-SHA-256 `be370a4446dcfce62635f7e6d271526b15e2099507fb7250b2d3360eacd4a61f`.
+Verified for the live pin on 2026-12-02 (`version-aef21dbbee1e453e`, 0.749):
+104,059,139 bytes, SHA-256
+`89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2`. The
+retired `version-1ef59424f70d4932` (0.748) was 102,268,042 bytes, SHA-256
+`be370a4446dcfce62635f7e6d271526b15e2099507fb7250b2d3360eacd4a61f`.
 
 Two traps, both verified:
 
@@ -35,7 +38,11 @@ Two traps, both verified:
 
 Download, hash, compare, abort on mismatch. Never inspect-then-continue.
 
-## 2. What is inside the wasm (measured on the current pin)
+## 2. What is inside the wasm (measured on `1ef`)
+
+These numbers are the retired `version-1ef59424f70d4932` build. The 0.749
+import section is 348 entries (342 `env` + 6 WASI) and 32 TUs; see
+[`ENGINE.md`](ENGINE.md).
 
 | Metric | Value |
 | --- | --- |

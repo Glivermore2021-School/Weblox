@@ -212,6 +212,17 @@ static int stack_save_enabled(void) {
   return cached;
 }
 
+/* Worker roots are excluded by default.  Enabling save/restore for them made
+ * every worker start routine panic in the engine's Rust code
+ * (f996 -> f1000 -> f153221, "unreachable", measured 2026-12-05).  The switch
+ * exists so that panic can be reproduced and bisected without a rebuild; the
+ * main thread is the one whose parked root `weblox_http_pump` overwrites. */
+static int stack_save_workers(void) {
+  static int cached = -1;
+  if (cached < 0) cached = getenv("WC_FIB_STACK_SAVE_WORKERS") ? 1 : 0;
+  return cached;
+}
+
 static void save_guest_stack(weblox_fiber* fiber) {
   if (!stack_save_enabled()) return;
   // Engine guest fibers (root == 0) get their own window from
@@ -219,12 +230,7 @@ static void save_guest_stack(weblox_fiber* fiber) {
   // overlaps them.  A root runs on the thread's main stack, whose top is also
   // where host callbacks allocate: that is the window that must be preserved.
   if (!fiber || !fiber->root || !fiber->co || !fiber->inst) return;
-  /* Worker roots are excluded: saving and restoring a worker root's stack made
-   * every worker start routine panic in the engine's Rust code (f996 -> f1000
-   * -> f153221, "unreachable", measured 2026-12-05).  The main thread is the
-   * one where `weblox_http_pump` runs engine code between turns and overwrites
-   * a parked root's task boxes, which is the corruption this guards against. */
-  if (!weblox_fiber_on_main_thread()) return;
+  if (!weblox_fiber_on_main_thread() && !stack_save_workers()) return;
   if (fiber->dead || fiber->state == FSTATE_DEAD) return;
   u32 sp = w2c_WebClient_get_stack_ptr(fiber->inst);
   u32 base = fiber->guest.base;
@@ -245,19 +251,21 @@ static void save_guest_stack(weblox_fiber* fiber) {
   fiber->saved_sp = sp;
   fiber->saved_len = len;
   if (verbose())
-    fprintf(stderr, "[fib] save key=%u sp=%u len=%u\n", fiber->key, sp, len);
+    fprintf(stderr, "[fib] save key=%u sp=%u len=%u tid=%llu\n", fiber->key, sp,
+            len, (unsigned long long)SDL_GetThreadID(NULL));
 }
 
 static void restore_guest_stack(weblox_fiber* fiber) {
   if (!stack_save_enabled()) return;
   if (!fiber || !fiber->root || !fiber->saved_len || !fiber->inst) return;
-  if (!weblox_fiber_on_main_thread()) return;
+  if (!weblox_fiber_on_main_thread() && !stack_save_workers()) return;
   unsigned char* dst = guest_ptr(fiber->saved_sp, fiber->saved_len);
   if (dst && fiber->saved_stack)
     memcpy(dst, fiber->saved_stack, fiber->saved_len);
   if (verbose())
-    fprintf(stderr, "[fib] restore key=%u sp=%u len=%u\n", fiber->key,
-            fiber->saved_sp, fiber->saved_len);
+    fprintf(stderr, "[fib] restore key=%u sp=%u len=%u tid=%llu\n", fiber->key,
+            fiber->saved_sp, fiber->saved_len,
+            (unsigned long long)SDL_GetThreadID(NULL));
   fiber->saved_len = 0;
 }
 

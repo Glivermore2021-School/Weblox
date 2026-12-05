@@ -49,16 +49,13 @@ directories are the host's equivalent of the browser's
 `rbx-storage-<category>` directories; `rbx_opfs_clear` removes them
 recursively.
 
-Symbol coverage is not semantic coverage. The WebGPU group now has the
-loader's object table, wasm32 struct decoding, render/compute pipeline
-construction and buffer mapping, but a live WebGPU frame on **this host** is
-still unmeasured (the engine reports `WebGPU browser device was not
-initialized`), so the renderer preference stays
-`FFlagWasmPreferWebGPU=False` (GL path). The browser client is a separate
-path and does draw with WebGPU (see
-[the joined client](#a-joined-browser-client-135-of-330-imports-no-connect_js));
-that measurement does not cover `src/webgpu.c`. Do not read "0 stubs" as
-"WebGPU works".
+Symbol coverage is not semantic coverage, but the WebGPU group is now
+frame-proven on this host: measured 2026-12-05, place 1818 on the 0.749 engine
+rendered a visible Crossroads frame on WebGPU (166 shader modules, 42
+pipelines, 12,204 draws, 103 presents; readback `nonblack=954834/954834`). The
+host still defaults to the loader's `FFlagWasmPreferWebGPU=False` GL path;
+`WC_SETTINGS` with the flag set to `True` selects WebGPU. See
+[`RENDERING.md`](RENDERING.md#webgpu-renders-a-visible-frame-2026-12-05).
 
 ### The 0.749 import implementations live in `WebClient.js`
 
@@ -347,10 +344,13 @@ the `native-dawn` v0.1.6 Linux x64 prebuilt (Dawn commit
 reports `surface created`, and the run exits 0. The engine reaches
 `launchUGCGame` and `initialize` returns 0, but it still draws nothing:
 `[gl] draws=0 clears=0 last_fbo=0 draw_fbo=0`; `emscripten_webgpu_get_device`
-was not called, so no pipeline or mapped buffer was exercised. This is a
-device-initialisation gap above the host facade, not a missing import or a
-Dawn surface failure. The old `Mode 4 failed` result is gone with the
-prebuilt.
+was not called, so no pipeline or mapped buffer was exercised. At that point
+this was a device-initialisation gap above the host facade, not a missing
+import or a Dawn surface failure. The old `Mode 4 failed` result is gone with
+the prebuilt. **Superseded 2026-12-05:** the 0.749 host does reach a WebGPU
+draw and a visible frame (see
+[`RENDERING.md`](RENDERING.md#webgpu-renders-a-visible-frame-2026-12-05));
+the default settings still select GL.
 
 ### Pipeline and buffer-mapping layouts
 
@@ -377,10 +377,11 @@ Dawn/WebGPU value 1, and `size == 0xffffffff` maps to `WGPU_WHOLE_MAP_SIZE`.
 `w2c_WebClient_malloc` and tracks it per buffer; `BufferUnmap` frees those
 guest copies and unmaps, matching the loader's `bufferOnUnmaps`.
 
-So the descriptor surface is implemented, but WebGPU is **not yet
-frame-proven**: with the prebuilt, `FFlagWasmPreferWebGPU=True` reaches
-`launchUGCGame` but still reports `draws=0`; the default `False` GL path also
-reports `draws=0`. `prepare.c` keeps `False` until a WebGPU draw is measured.
+So the descriptor surface is implemented and, as of 2026-12-05, frame-proven:
+`FFlagWasmPreferWebGPU=True` with the prebuilt Dawn library renders a visible
+Crossroads frame (166 shader modules, 42 pipelines, 103 presents). The default
+settings still keep `False` (GL path); `WC_SETTINGS` selects WebGPU. See
+[`RENDERING.md`](RENDERING.md#webgpu-renders-a-visible-frame-2026-12-05).
 
 ## Cross-platform notes
 

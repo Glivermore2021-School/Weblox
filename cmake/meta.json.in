@@ -1,12 +1,14 @@
 {
   "host": {
     "name": "weblox",
-    "version": "@PROJECT_VERSION@",
+    "commit": "@WEBLOX_BUILD_COMMIT@",
+    "dirty": @WEBLOX_BUILD_DIRTY@,
     "platform": "@WEBLOX_PLATFORM@",
     "c_standard": "11"
   },
   "engine": {
     "version": "@PIN_WASM_VERSION@",
+    "client_version": "@PIN_CLIENT_VERSION@",
     "mode": "@WEBLOX_ENGINE_MODE@",
     "linkage": "@WEBLOX_ENGINE_LINKAGE@",
     "opt": "@WEBLOX_ENGINE_OPT_LABEL@",

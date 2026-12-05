@@ -132,8 +132,10 @@ and device; `webgpu_create_surface()` succeeds; and the SDL3 window is
 failure but does not produce a WebGPU draw. `present_us_median=15,608–16,342`
 measures the blank present path, not a rendered frame. The
 `emscripten_webgpu_get_device` import is never called, so the pipelines are
-not exercised by the engine. This is an engine-side blocker, not a Dawn-link
-failure.
+not exercised by the engine. At that time this was an engine-side blocker,
+not a Dawn-link failure. **Superseded 2026-12-05:** the 0.749 host does reach
+a WebGPU draw and a visible frame; see
+[`RENDERING.md`](RENDERING.md#webgpu-renders-a-visible-frame-2026-12-05).
 
 The exit path logs `[fib] wasm trap Call stack exhausted (10)` after
 `[exit] freeing instance`; the process still exits 0.

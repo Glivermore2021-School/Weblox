@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
-project(weblox VERSION 0.1.0 LANGUAGES C)
+# The host has no version of its own.  It is rebuilt whenever the engine pin
+# moves, so the commit it was built from is its identity (WEBLOX_BUILD_COMMIT
+# below).  `weblox.pc` still needs a Version: field for packagers, and that is
+# the numeric client version from deps/pins.env.
+project(weblox LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -16,6 +20,9 @@ foreach(line IN LISTS PIN_LINES)
 endforeach()
 if(NOT PIN_WASM_VERSION)
   message(FATAL_ERROR "deps/pins.env has no WASM_VERSION")
+endif()
+if(NOT PIN_CLIENT_VERSION)
+  message(FATAL_ERROR "deps/pins.env has no CLIENT_VERSION")
 endif()
 set(WEBLOX_RELEASE_BASE
   "https://github.com/kingdudely/Weblox/releases/download/${PIN_WASM_VERSION}")
@@ -399,7 +406,18 @@ set(WEBLOX_HOST_SOURCES
   src/window_sdl.c src/gl.c src/webgpu.c src/webgpu_imports.c
   src/webtransport.c)
 
+# Diagnostics: keep the last 64 host imports in a ring and dump it from
+# wasm_rt_trap (src/main.c) before the unwind.  Off by default; it is a
+# debugging aid, not a shipping feature.
+option(WEBLOX_IMPORT_TRACE
+       "record the last 64 host imports for trap diagnostics" OFF)
+
 add_library(webloxhost STATIC ${WEBLOX_HOST_SOURCES})
+
+if(WEBLOX_IMPORT_TRACE)
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_IMPORT_TRACE=1)
+endif()
+
 target_include_directories(webloxhost PUBLIC
   "${ENGINE_SRC}" "${WABT_DIR}" "${CMAKE_CURRENT_LIST_DIR}/src"
   "${CMAKE_CURRENT_LIST_DIR}/deps/minicoro" "${YYJSON_INCLUDE}")
@@ -410,6 +428,9 @@ target_compile_definitions(webloxhost PRIVATE
   "WEBLOX_ASSET_VERSION=\"${PIN_WASM_VERSION}\"")
 
 add_executable(weblox src/main.c)
+# weblox_build_info.h is generated into the build directory; it carries the
+# build commit, the client version and the engine pin for `weblox --version`.
+target_include_directories(weblox PRIVATE "${CMAKE_BINARY_DIR}")
 target_link_libraries(weblox PRIVATE wc_stubs Threads::Threads)
 if(SDL3_FOUND)
   target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_SDL3=1)
@@ -610,6 +631,37 @@ if(NOT BUNDLE_SHA)
   set(BUNDLE_SHA "${PIN_GENERATED_C_SHA256}")
 endif()
 
+# Build stamp.  A host rebuild is a new engine pin, not a new host release, so
+# the commit is what tells two binaries apart.  `dirty` records an uncommitted
+# tree: such a binary must never be published.
+find_package(Git QUIET)
+set(WEBLOX_BUILD_COMMIT "unknown")
+set(WEBLOX_BUILD_DIRTY 0)
+if(GIT_FOUND)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_LIST_DIR}" rev-parse
+      --short=12 HEAD
+    OUTPUT_VARIABLE _weblox_commit
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _weblox_commit_rc
+    ERROR_QUIET)
+  if(_weblox_commit_rc EQUAL 0 AND _weblox_commit)
+    set(WEBLOX_BUILD_COMMIT "${_weblox_commit}")
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_LIST_DIR}" status
+        --porcelain --untracked-files=no
+      OUTPUT_VARIABLE _weblox_status
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _weblox_status_rc
+      ERROR_QUIET)
+    if(_weblox_status_rc EQUAL 0 AND _weblox_status)
+      set(WEBLOX_BUILD_DIRTY 1)
+    endif()
+  endif()
+endif()
+
+configure_file(cmake/build_info.h.in "${CMAKE_BINARY_DIR}/weblox_build_info.h"
+  @ONLY)
 configure_file(cmake/meta.json.in "${CMAKE_BINARY_DIR}/meta.json" @ONLY)
 
 # Platform link line.  `${libdir}` is left for pkg-config to expand.
@@ -698,7 +750,9 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/meta.json"
   DESTINATION "${CMAKE_INSTALL_DATADIR}/weblox/data")
 
 enable_testing()
-add_test(NAME smoke COMMAND weblox)
+# --self-test instantiates the engine and checks the asset list, without a
+# display or a GPU; a bare `weblox` now runs the client until Ctrl+C.
+add_test(NAME smoke COMMAND weblox --self-test)
 
 # First unit test: the bounds rules every guest access goes through.  It links
 # the host archive because guest_ptr() reads g_mem through mem.c.

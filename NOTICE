@@ -1,0 +1,44 @@
+# Notices
+
+Weblox's own source (`src/`, `cmake/`, `tools/`, `tests/`, `data/`) is
+MIT-licensed; see [`LICENSE`](LICENSE).
+
+## Not covered by this licence
+
+The **Roblox web client engine** — `WebClient.wasm`, the wasm2c-generated C,
+the `engine-*` archives attached to the Releases page, and `WC.h` — is Roblox
+Corporation's software. This repository does not grant any right to it. The
+engine archives are downloaded as build inputs and are subject to Roblox's own
+terms; redistributing them from a Release here does not place them under the
+MIT licence above.
+
+## Third-party components
+
+None of these are vendored as source in this repository. They are pinned by
+version and SHA-256 in `deps/pins.env`, then downloaded, built or linked when
+you configure the project. Each remains under its own licence.
+
+| Component | Version | Licence |
+| --- | --- | --- |
+| [WABT](https://github.com/WebAssembly/wabt) (vendored runtime in `deps/wabt/`) | 1.0.42 | Apache-2.0 |
+| [yyjson](https://github.com/ibireme/yyjson) | 0.13.0 | MIT |
+| [minicoro](https://github.com/edubart/minicoro) | 0.2.0 | MIT |
+| [SDL3](https://github.com/libsdl-org/SDL) | 3.2.10 | zlib |
+| [libcurl](https://curl.se/libcurl/) | 8.14.1 | curl |
+| [ngtcp2](https://github.com/ngtcp2/ngtcp2) | 1.26.0 | MIT |
+| [nghttp3](https://github.com/ngtcp2/nghttp3) | 1.19.0 | MIT |
+| [OpenSSL](https://www.openssl.org/) | system / 3.x on Windows CI | Apache-2.0 |
+| [Dawn](https://dawn.googlesource.com/dawn) (via `native-dawn` prebuilt) | v0.1.6 | BSD-3-Clause |
+| [simde](https://github.com/simd-everywhere/simde) (generated-C mode) | 0.8.2 | MIT |
+
+The Windows bundles also carry `msvcp140.dll`, `msvcp140_atomic_wait.dll`,
+`vcruntime140.dll` and `vcruntime140_1.dll` from the Visual C++ redistributable,
+redistributed under the Visual Studio licence. On Windows, Dawn's D3D12 backend
+loads `d3dcompiler_47.dll` and `vulkan-1.dll` from the operating system or the
+GPU driver; neither is shipped here.
+
+## Build inputs downloaded at configure time
+
+`cmake/FetchAsset.cmake` verifies every download against `deps/pins.env`. That
+file, together with `docs/ENGINE.md`, is the authoritative record of what is
+fetched and which build produced it.

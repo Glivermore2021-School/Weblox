@@ -14,4 +14,10 @@ int weblox_vfs_bootstrap(w2c_WebClient* inst);
 /* Set just the asset base URL (also done by weblox_vfs_bootstrap). */
 int weblox_vfs_set_base_url(w2c_WebClient* inst, const char* url);
 
+/* The asset list weblox_vfs_bootstrap() would read, in the same order it
+ * searches (WC_META, beside the executable, then the install prefix/cwd), or
+ * NULL when none is findable.  Used by `weblox --self-test` so a bundle whose
+ * data/meta.json did not travel with the executable fails immediately. */
+const char* weblox_vfs_manifest_path(void);
+
 #endif

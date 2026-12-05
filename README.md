@@ -30,21 +30,59 @@ bisecting a build without WebGPU. A passing smoke test prints `SMOKE_OK`.
 
 ### Run a downloaded bundle
 
-`build-host` publishes one archive per platform on a `weblox-vX.Y.Z` tag:
-`weblox-<platform>.tar.zst` and `weblox-<platform>.zip`. Each extracts to a
-single directory holding the executable, its shared libraries and
-`data/meta.json`. Run the executable; the working directory does not matter.
+`build-host` publishes one archive per platform, `host-<platform>.tar.zst` (the
+SDK) and `weblox-<platform>.tar.zst` (the runnable client). Both are `.tar.zst`
+and both are attached to the engine tag the host was built against; there is no
+host version and no host tag. Each extracts to a single directory holding the
+executable, its shared libraries and `data/meta.json`. Run the executable; the
+working directory does not matter.
 
 ```sh
 tar --zstd -xf weblox-linux-x64.tar.zst
-./weblox-linux-x64/weblox
+./weblox-linux-x64/weblox --place-id 1818
 ```
 
-On Windows extract the zip and run `weblox.exe`; on macOS extract and run
-`weblox-macos-arm64/weblox` (the binary is unsigned, so Gatekeeper may require
-right-click → Open). WebGPU is built in: `data/meta.json` is found beside the
-executable and Dawn is loaded through `$ORIGIN` (Linux) or `@loader_path`
-(macOS). No installer and no environment variables are needed.
+The option names are the ones `~/Boblox` and `~/Rum` use:
+
+| Option | Meaning |
+| --- | --- |
+| `--place-id N` | place to join (default `189707`) |
+| `--roblosecurity V` | a `.ROBLOSECURITY` value, or a `.ROBLOSECURITY=` header; `$ROBLOX_ROBLOSECURITY` also works |
+| `--self-test` | instantiate the engine, check the asset list, print `SMOKE_OK`, exit |
+| `--version` | build commit, client version and engine pin |
+| `--help`, `-h` | the same list |
+
+With no `--self-test` the client runs until the window closes or Ctrl+C.
+`WEBLOX_RUN_MS` and `WEBLOX_RUN_TURNS` bound a run; every `WC_*` variable still
+configures it, and a flag is only a spelling for the variable it sets
+(`--place-id` → `WC_PLACE`, `--roblosecurity` → `WC_COOKIE`). Exit codes: 0
+success, 2 bad option, 3 startup failed.
+
+`weblox --version` prints the commit the binary was built from, because the
+host has no version of its own:
+
+```
+weblox (linux-x64)
+  commit  4e461be4aa9f (dirty)
+  client  0.749.0.7491426
+  engine  version-aef21dbbee1e453e-RobloxWebClient static O3
+  wc.h    5f58ea91…
+```
+
+On Windows extract the tarball and run `weblox.exe`; on macOS extract and run
+`weblox-macos-arm64/weblox`. The macOS bundle is ad-hoc signed, **not
+notarized** (notarization needs a paid Apple Developer account and a Developer
+ID certificate), so Gatekeeper blocks a double-click on a downloaded copy.
+Clear the download attribute once:
+
+```sh
+xattr -dr com.apple.quarantine weblox-macos-arm64
+```
+
+Right-click → Open also works. WebGPU is built in: `data/meta.json`
+is found beside the executable and Dawn is loaded through `$ORIGIN` (Linux) or
+`@loader_path` (macOS). No installer is needed; a cookie is the only input the
+bundle does not carry.
 
 Offline: drop the bundle and header into `.cache/engine/` and point
 `WEBLOX_ASSET_DIR` at it — nothing is fetched twice.
@@ -102,12 +140,14 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `tools/apply_patches.py` | idempotent `tools/patches/*.patch` application |
 | `tools/fsindex_to_meta.py` | converts the client index to the list `vfs.c` registers |
 | `tools/wasm_imports.py` | audits the wasm import section against `WC.h` |
+| `tools/engine_diff.py` | diffs two engine builds' import sets and named exports (wasm or `WC.h`) |
 | `data/` | `WebClient.fsindex.txt` and the generated `meta.json` asset list |
 | `tests/` | ctest unit tests; `guest_bounds` checks every guest-memory bound |
 | `CMakePresets.json` | `default`, `debug` (source O0) and `bundle` (Dawn + GUI SDL3) |
+| `LICENSE`, `NOTICE` | MIT for the host sources; third-party and Roblox-engine carve-outs |
 | `.clang-format`, `.editorconfig`, `.gitattributes` | formatting and line-ending defaults |
 | `.github/workflows/` | `build-engine.yml`, `build-host.yml`, `generate-c.yml`, `host-smoke.yml` |
-| `cmake/meta.json.in`, `cmake/weblox.pc.in` | the packaged host's engine pairing and full link line |
+| `cmake/meta.json.in`, `cmake/weblox.pc.in`, `cmake/build_info.h.in` | the packaged host's engine pairing, full link line and build stamp |
 | `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
 | `.github/actions/engine-release/` | the Release resolver both engine workflows share |
 
@@ -120,10 +160,11 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/DAWN.md`](docs/DAWN.md) | why Dawn is a pinned prebuilt, the platform archives, and the measured source-build attempts |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | release streams, artifact set, build order |
 | [`docs/CI.md`](docs/CI.md) | all workflows in detail, dependency pinning |
+| [`docs/IMPORTS.md`](docs/IMPORTS.md) | the import surface: which names are implemented, which are stubs, and how to audit a new header |
 | [`docs/WEBTRANSPORT-STACK.md`](docs/WEBTRANSPORT-STACK.md) | libwtf/picoquic comparison and why ngtcp2 + nghttp3 stays |
 | [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md) | what is inside the wasm, the JS loader contract, the WebGPU discrepancy |
 | [`docs/JOIN.md`](docs/JOIN.md) | gamejoin request, loader handoff, host pre-join, the replication stream |
-| [`docs/RENDERING.md`](docs/RENDERING.md) | WebGPU-first decision, GL fallback gate, the Deno client as oracle |
+| [`docs/RENDERING.md`](docs/RENDERING.md) | WebGPU-first decision, GL fallback gate, the visible-frame measurements |
 | [`docs/ENGINE-UPDATE.md`](docs/ENGINE-UPDATE.md) | the per-client engine update runbook |
 | [`data/README.md`](data/README.md) | the client asset index and how to regenerate it |
 | [`docs/INEXPERIENCE.md`](docs/INEXPERIENCE.md) | `InExperience.rbxm` contents, bytecode layout, signatures |
@@ -131,6 +172,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/REFERENCE-BUILDS.md`](docs/REFERENCE-BUILDS.md) | builder history and its non-obvious decisions |
 | [`docs/ENGINE-PRIOR-ART.md`](docs/ENGINE-PRIOR-ART.md) | native C-ABI compiler survey and why patched wasm2c wins |
 | [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md) | Pluto → Weblox module map and the host package |
+| [`docs/ORACLE.md`](docs/ORACLE.md) | Chrome as the only oracle: procedure, outputs, rules of evidence |
 | [`docs/IDEAS.md`](docs/IDEAS.md) | open ideas: embedding the asset list, host backlog, deferred engine work, what is reusable from `pluto-roblox` |
 | [`AGENTS.md`](AGENTS.md) | rules for AI agents — documentation duty, hard constraints |
 
@@ -144,7 +186,109 @@ Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 findings recorded before 2026-12-03 name `version-1ef59424f70d4932` where they
 used it. Newest entries are first: any entry that says the window or frame is
 still black predates the 2026-12-05 visible-frame entry and was true for the
-build it names.
+build it names. Likewise, entries that say the host has no WebGPU draw, or
+that `prepare.c` keeps `FFlagWasmPreferWebGPU=False` because none is measured,
+predate that entry: the default is still GL, but WebGPU is measured and
+selectable through `WC_SETTINGS`.
+
+### Unaligned atomics trap again, and the trap dumps the import ring (2026-12-05)
+
+Chrome rejects an unaligned atomic — V8 throws on `i64.atomic.load align=3
+@4` — so the engine never performs one there. The host had ignored
+`WASM_RT_TRAP_UNALIGNED` since 2026-12-03 so the generated helper's x86 access
+could run; that turned a located fault into a delayed
+`FatalRuntimeError (RSL - panic: 4472ae0-Event,10)`. `deps/wabt/wasm-rt-impl.c`
+unwinds on every trap again and `wasm_rt_trap` is `WASM_RT_NO_RETURN` again.
+
+The new weak hook `weblox_wasm_trap_notify(code)`, called at the top of
+`wasm_rt_trap` and implemented in `src/main.c`, prints the code at the fault
+site, before the longjmp discards the stack; a host built with
+`-DWEBLOX_IMPORT_TRACE=ON` also dumps the import ring there. A C harness
+linked against the vendored runtime traps `UNALIGNED` then `OOB` through
+`wasm_rt_impl_try`, sees the hook fire once per trap, and prints
+`TRAP_TEST_OK`.
+
+**The pinned archives still carry the 2026-12-03 runtime.** O0 (2026-12-04) and
+O3 (2026-12-05) were built before this change, so prebuilt mode still ignores
+unaligned atomics; `source` is the faithful one until `build-engine`
+republishes them. A prebuilt run that prints `[trap] unaligned atomic ignored`
+is running the archive's old runtime, not this host.
+
+### Chrome is the only oracle, and engine updates have a diff tool (2026-12-05)
+
+The Deno extraction is retired: it predates 0.749 and was never a build input.
+Chrome runs the same wasm under V8, and [`docs/ORACLE.md`](docs/ORACLE.md)
+records how to drive it, what it writes, and what counts as evidence.
+`tools/engine_diff.py` compares two builds by import set and named exports
+(wasm or `WC.h`), reports byte identity, and counts `f<number>` exports instead
+of listing them because every client renumbers them. Measured on the cached
+older archive header (`233,354 B`, `112c40e4…`) against 0.749 (`290,078 B`,
+`5f58ea91…`): imports 272 → 342 (+70, −0), named exports 50 → 86. That is the
+surface change in one command.
+
+### Worker roots stay out of fiber stack save by default (2026-12-05)
+
+`WC_FIB_STACK_SAVE_WORKERS=1` re-enables saving and restoring a worker root's
+guest stack. It is off by default because it breaks every worker: a 70 s
+place-1818 run with the switch on logged eight
+`[fib] wasm trap Unreachable instruction executed (5) on root key=0
+fn=1293953554` lines, made 3 HTTP requests and never reached the join; the same
+run without it joined (`join: initialized dm`) and made 51 HTTP requests, with
+zero traps. `WC_FIB=1` adds `tid=` to the save/restore lines, so the worker
+window is visible. The earlier Rust panic (`f996 -> f1000 -> f153221`) is
+another form of the same failure; the flag exists to reproduce it without a
+rebuild. The main thread, where `weblox_http_pump` overwrites a parked root's
+task boxes, is always protected.
+
+### The client has a CLI, and the host has no version (2026-12-05)
+
+`weblox` took no arguments at all: `int main(void)`, the engine was handed
+`argc=0`, and the run loop only started when `WEBLOX_RUN_MS` or
+`WEBLOX_RUN_TURNS` was set. A downloaded bundle therefore booted, printed
+`SMOKE_OK` and exited; every real run needed environment variables.
+
+The flags are now the small set the sibling clients already share (`~/Boblox`,
+`~/Rum`): `--place-id`, `--roblosecurity`, `--help`/`-h`, plus `--version` and
+`--self-test`. A flag only sets the variable the host already reads
+(`--place-id` → `WC_PLACE`, `--roblosecurity` → `WC_COOKIE`), so every
+`WC_*`/`WEBLOX_*` knob keeps working, and `--opt=value` is accepted the way
+`~/Boblox/client/src/common/cli.h` accepts it. `--roblosecurity` takes a bare
+value or a `.ROBLOSECURITY=` header, rejects embedded whitespace and `;`, and is
+zeroed in `argv` after the copy. `$ROBLOX_ROBLOSECURITY` and
+`$RBX_ROBLOSECURITY` are honoured only when neither `WC_COOKIE` nor
+`WC_COOKIE_FILE` is set. With no `--self-test` the client runs until the window
+closes or Ctrl+C; a 4 s bounded run (place 1818, `build-o3`, Linux x64) reported
+`RUN_TURNS=17379` and exited 0.
+
+```
+$ ./build-o3/weblox --version
+weblox (linux-x64)
+  commit  4e461be4aa9f (dirty)
+  client  0.749.0.7491426
+  engine  version-aef21dbbee1e453e-RobloxWebClient static O3
+  wc.h    5f58ea913cfc33bf4177acfa8104ab83c299eb4e539714c418bb6fd5009e2a39
+```
+
+There is no host version. `project()` declares none, `meta.json`'s
+`host.version` (`0.1.0`, the CMake default, never a decision) is replaced by
+`host.commit` plus `host.dirty`, and `weblox.pc` takes its `Version:` from
+`CLIENT_VERSION` in `deps/pins.env` (measured 2026-12-03 from
+`GET https://clientsettingscdn.roblox.com/v2/client-version/WebClientApp`).
+The commit is `git rev-parse --short=12`, resolved at configure time, and
+`unknown` without git. Exit codes are 0 success, 2 bad option, 3 startup
+failure: a failed `weblox_prepare` is now exit 3 instead of "log and carry on".
+
+`--self-test` instantiates the engine, looks up the asset list in the same order
+`vfs.c` searches (`WC_META`, beside the executable, then the install prefix and
+the cwd), prints `SMOKE_OK` / `SELFTEST meta=<path>` and exits 0 — no display,
+GPU or network. `ctest` and `build-host`'s packaged-bundle leg run it, so a
+bundle that lost `data/meta.json` fails in CI. Measured: a copy laid out as
+the bundle (`weblox-linux-x64/weblox` plus `data/meta.json`) and run from `/`
+prints `SELFTEST meta=/tmp/bundletest/weblox-linux-x64/data/meta.json` and exits
+0; ctest `smoke` takes 0.04 s.
+
+The `.zip` bundle is gone, and the host archives are attached to the engine tag
+instead of a `weblox-v*` tag; see [`docs/RELEASE.md`](docs/RELEASE.md).
 
 ### The downloaded bundle renders with WebGPU (2026-12-05)
 
@@ -189,11 +333,15 @@ command_buffers=11 draws=318 presents=11`.
 Run `47535516860` (`f03e0ec`, 2026-12-05) is green on all three legs. Real
 artifact sizes:
 
-| Platform | SDK `host-*.tar.zst` | `weblox-*.tar.zst` | `weblox-*.zip` |
-| --- | ---: | ---: | ---: |
-| linux-x64 | 5,291,852 | 139,285,135 | 188,842,229 |
-| windows-x64 | 9,997,260 | 147,413,472 | 201,682,345 |
-| macos-arm64 | 1,984,405 | 130,173,567 | 180,618,915 |
+| Platform | SDK `host-*.tar.zst` | `weblox-*.tar.zst` |
+| --- | ---: | ---: |
+| linux-x64 | 5,291,852 | 139,285,135 |
+| windows-x64 | 9,997,260 | 147,413,472 |
+| macos-arm64 | 1,984,405 | 130,173,567 |
+
+The same run also produced `.zip` copies (188,842,229 / 201,682,345 /
+180,618,915 B, 34–39% larger); zip is no longer published, because the step
+after extracting a client is a terminal command.
 
 The exact Linux tarball from that run, extracted under `/tmp` and run from
 `/tmp` for 20 s, exits 0 with `[vfs]
@@ -350,17 +498,16 @@ block, and created its 1×1 dummy texture; at that time it stopped with
 `[def] main_loop_iteration trapped: Unaligned atomic memory access` in
 `i64_atomic_rmw_add_shared_unchecked`. That was the pre-rebuild archive
 (`914990cc…`, built 2026-12-02 by run 46934440397), which carries its own
-`wasm_rt_trap`;
-`deps/wabt/wasm-rt-impl.c` ignores `WASM_RT_TRAP_UNALIGNED` (patched 2026-12-03
-after a 1,500-turn run), but prebuilt static mode deliberately does not link
-`wc_runtime`, so the 2026-12-02 archive's unpatched copy longjmps. Source mode
-links the patched runtime. Rebuilding it exposed a second bug: `wasm_rt_trap`
-was declared `WASM_RT_NO_RETURN`, so the compiler discarded the patch's
-`return` and the object logged then aborted. `deps/wabt/wasm-rt.h` now declares
-it normally. Run 47441818668 then rebuilt all three O0 archives with that header; the Linux
-runtime returns 0, and the macOS/Windows objects contain the same patched log.
-The pinned sizes are Linux 136,928,796 B (`9b769095…`), macOS 139,891,981 B
-(`5e720ecb…`), Windows 159,101,176 B (`b5f6ea1e…`).
+`wasm_rt_trap`; prebuilt static mode deliberately does not link `wc_runtime`,
+so the archive is the only carrier of that runtime, and the 2026-12-02 copy
+longjmped.
+
+From 2026-12-03 the host instead ignored `WASM_RT_TRAP_UNALIGNED`, and run
+47441818668 rebuilt all three O0 archives with that patch (Linux
+136,928,796 B `9b769095…`, macOS 139,891,981 B `5e720ecb…`, Windows
+159,101,176 B `b5f6ea1e…`). **Reversed 2026-12-05:** Chrome rejects the same
+access, so the patch was removed and every trap unwinds again. See the newest
+entry above for the prebuilt caveat.
 
 In GL mode the same run loads 1,827 shaders, reaches `SceneManager`, and makes
 245 draws, but every captured pixel is zero; the four
@@ -1405,9 +1552,9 @@ version advertised ngtcp2 without OpenSSL and failed on `SSL_CTX_free`, then
 
 `.github/workflows/build-host.yml` packages the SDK as
 `host-<platform>.tar.zst` and the runnable host as
-`weblox-<platform>.tar.zst` plus `weblox-<platform>.zip`. A `weblox-vX.Y.Z`
-tag publishes all three per platform to that Release; a dispatch only uploads
-workflow artifacts. Run `46741730868` (`027341d`) recorded the pre-Dawn
+`weblox-<platform>.tar.zst` (no zip). A `workflow_dispatch` with
+`publish=true` attaches both per platform to the engine tag; a dispatch without
+it only uploads workflow artifacts. Run `46741730868` (`027341d`) recorded the pre-Dawn
 package: host tarballs **236,507 B** (linux), **249,707 B** (windows) and
 **225,832 B** (macOS); binary tarballs 98.9 MB, 100.5 MB and 131.8 MB. The
 Dawn/GUI bundle is larger; run `47535516860` measured it at 139,285,135 B
@@ -1672,9 +1819,10 @@ imports marshalled onto the owning thread, which WebGPU/Dawn does internally.
 So WebGPU gets the first visible frame, and the fallback is gated on two
 measurements: a 600-turn visible WebGPU frame, and a target platform with no
 usable WebGPU adapter. Until both exist, a GL fallback is unverifiable work.
-The Deno client (`build/deno-old`) stays an out-of-tree oracle: it shows
-WebGPU joining, and its `page/gl.ts` is shape-only, so it is no evidence for
-GL. See [`docs/RENDERING.md`](docs/RENDERING.md).
+The Deno client (`build/deno-old`) is retired as of 2026-12-05: it predates
+0.749, is neither built nor consulted, and its `page/gl.ts` is shape-only, so
+it is no evidence for GL. Chrome is the oracle — see
+[`docs/ORACLE.md`](docs/ORACLE.md).
 
 ### GL `glGen*` wrote through guest addresses
 
@@ -2294,6 +2442,10 @@ see
   overlay; WebSocket needs libcurl >= 7.86 (`curl_ws_*`).
   `tools/gen_stubs.py` remains the source of truth for any new header: the
   0.749 header generates **0** stubs; the 1ef header generated **0** too.
+- **No CI leg runs the packaged bundle.** `build-host` installs and packages;
+  `host-smoke` runs the build tree. The extracted Linux tarball was run by hand
+  on 2026-12-05 (exit 0, `EXPERIENCE JOINED`); the Windows and macOS bundles
+  have no recorded run.
 - **Generator provenance is pinned.** `deps/wabt/` is 1.0.42, and the generator
   is built from the same release tarball (`WABT_VERSION` +
   `WABT_SOURCE_SHA256`) with `tools/patches/0001..0003`; 1ef measured 342

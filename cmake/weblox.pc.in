@@ -5,6 +5,6 @@ includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 
 Name: weblox
 Description: C11 host for the wasm2c-generated Roblox WebClient engine
-Version: @PROJECT_VERSION@
+Version: @PIN_CLIENT_VERSION@
 Cflags: -I${includedir}/weblox -I${includedir}
 Libs: -L${libdir} @WEBLOX_PC_WHOLE_ENGINE@ @WEBLOX_PC_WHOLE_HOST@ @WEBLOX_PC_SYSTEM_LIBS@

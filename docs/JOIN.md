@@ -899,13 +899,15 @@ rejects the same accesses in Node 20 (`i64.atomic.load align=3 @4` → "operatio
 does not support unaligned accesses"), so the access really is unaligned, not a
 wasm2c artifact.
 
-The host now makes only that trap non-fatal: `deps/wabt/wasm-rt-impl.c` logs at
-most 8 times and returns for `WASM_RT_TRAP_UNALIGNED`, letting the generated
-helper fall through to the atomic, which x86 executes; every other trap still
-unwinds through `WASM_RT_LONGJMP`. Measured after the change: no `[trap]` line,
-`draws=207 clears=144`, `RUN_TURNS=800`, and the frame capture at turn 400 is
+The host made only that trap non-fatal from 2026-12-03 to 2026-12-05:
+`deps/wabt/wasm-rt-impl.c` logged at most 8 times and returned for
+`WASM_RT_TRAP_UNALIGNED`, letting the generated helper fall through to the
+atomic, which x86 executes. **That return was removed on 2026-12-05** because
+Chrome rejects the access, so it is a real fault; every trap unwinds again (see
+README Findings). Measured while the return was in place: no `[trap]` line,
+`draws=207 clears=144`, `RUN_TURNS=800`, and the frame capture at turn 400 was
 still **100% black** (1366x699, 954,834 px). So the trap was not what kept the
-frame black, and `rbx_wasm_rna_connect_js` is still never called.
+frame black, and `rbx_wasm_rna_connect_js` was still never called.
 
 ### A changed runtime archive does not relink `weblox` (2026-12-03)
 

@@ -8,7 +8,8 @@ already known. Numbers are measured unless marked **unknown**.
 Every count, size, hash and import name here is a **snapshot of one client
 build**, not a property of "the engine". Unless an entry says otherwise the
 build is `version-1ef59424f70d4932` (`WC.h` `d44188d6…`), the pin when this was
-written (2026-12-01).
+written (2026-12-01). The pin moved to `version-aef21dbbee1e453e` (0.749) on
+2026-12-03; entries that name `1ef` keep their original numbers.
 
 A client update can add or remove imports, change an asset size, change an
 asm-const key, or change a hook's arity. When `WASM_VERSION` moves, re-run
@@ -81,9 +82,11 @@ packagers and humans, and should stay a file.
 
 Ordered by what the current docs imply, not by size.
 
-1. **Tag and publish — done 2026-12-05.** A `weblox-vX.Y.Z` tag runs
-   `build-host`'s `publish` job, which attaches the SDK and runnable archives
-   to that Release. A dispatch remains artifact-only.
+1. **Publish — workflow in place, not yet exercised.** A `workflow_dispatch`
+   with `publish=true` runs `build-host`'s `publish` job, which attaches the
+   SDK and runnable archives to the pinned engine Release. A dispatch without
+   `publish` remains artifact-only. As of 2026-12-05 nothing has been
+   published, so the job is still untested.
 2. **Third-party discovery in `weblox.pc`.** The `.pc` names SDL3, curl,
    ngtcp2, nghttp3 and OpenSSL but neither bundles nor locates them. A consumer
    without them on the default search path fails to link. How much of this can
@@ -100,7 +103,7 @@ Ordered by what the current docs imply, not by size.
 
 ## 3. Engine and build decisions
 
-**Shipping stays all-O3.** The pinned `1ef` bundles are all-O3, and
+**Shipping stays all-O3.** The pinned 0.749 bundles are all-O3, and
 `wc0_opt` defaults to empty, meaning "same as `opt`". Working on the host does
 not touch this: no leg of `build-host` compiles the engine, and `host-smoke`
 consumes the same pinned archive every push.
@@ -149,7 +152,7 @@ the current `5f68712`; it adds nothing.
 | --- | --- | --- |
 | `web_audio.c` | 208 | real; SDL3 only, no Win32 calls |
 | `web_input.c` text-input section | ~200 of 1,311 | the 7 text imports + `SDL_EVENT_TEXT_INPUT` |
-| `smoke.c` `_gmtime_js` / `_localtime_js` / `_mktime_js` / `_tzset_js` | ~100 | currently no-op stubs in Weblox |
+| `smoke.c` `_gmtime_js` / `_localtime_js` / `_mktime_js` / `_tzset_js` | ~100 | already implemented in `src/time_js.c`; reference only |
 
 **Audio is the clean win.** It calls `w2c_WebClient_FMOD_JS_MixFunction` (in the
 `1ef` header) and dispatches seven `emscripten_asm_const` keys. Pluto's keys
@@ -183,9 +186,10 @@ keyboard/mouse/gamepad listeners Weblox already implements in `window_sdl.c`.
   returns `(u32)-1` from `emscripten_websocket_new` and `(u32)-3` from every
   other one, so Pluto cannot close that gap.
 - **There is no WebGPU surface to take.** Pluto's `f807` header predates the
-  59 `wgpu*` / `emwgpu*` imports in `1ef`. Weblox now defines all 59 and
-  forwards them to `webgpu_dispatch()`, but the facade still lacks a JS-object
-  handle table, so full WebGPU parity is not there yet.
+  59 `wgpu*` / `emwgpu*` imports in `1ef`. Weblox defines all 59 and forwards
+  them to `webgpu_dispatch()`; the wrapper-pointer table that keys the
+  engine's `emwgpuCreate*` handles is in place, and the 0.749 WebGPU path
+  renders a visible frame (2026-12-05).
 
 This comparison is a 2026-12-01 snapshot: Weblox at `1ef`, Pluto at `f807`. If
 Pluto's host is updated or the Weblox pin moves, redo the table; do not assume

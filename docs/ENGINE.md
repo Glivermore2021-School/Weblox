@@ -25,20 +25,19 @@ https://setup.rbxcdn.com/webclient/version-<clientVersionUpload>-RobloxWebClient
 https://clientsettings.roblox.com/v2/client-version/WebClientApp
 ```
 
-Verified for the current pin:
+Verified for the current pin (`deps/pins.env`, 2026-12-05):
 
 | Field | Value |
 | --- | --- |
-| `clientVersionUpload` | `version-1ef59424f70d4932` |
-| client version | `0.748.0.7481526` |
-| wasm size | 102,268,042 bytes |
-| wasm SHA-256 | `be370a4446dcfce62635f7e6d271526b15e2099507fb7250b2d3360eacd4a61f` |
+| `clientVersionUpload` | `version-aef21dbbee1e453e` |
+| client version | `0.749.0.7491426` |
+| wasm size | 104,059,139 bytes |
+| wasm SHA-256 | `89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2` |
 
-**Live build on 2026-12-02, adopted for the O0 test track:**
-`version-aef21dbbee1e453e` (`0.749.0.7491426`) serves `WebClient.wasm` at
-**104,059,139 B**, SHA-256
-`89741c54aa3b845fb9d3a229078189dac423c22fae0b5049596d3c9451e017d2`, and
-`WebClient.js` at **171,077 B**, SHA-256
+The retired pin `version-1ef59424f70d4932` (`0.748.0.7481526`) served
+`WebClient.wasm` at 102,268,042 B, SHA-256
+`be370a4446dcfce62635f7e6d271526b15e2099507fb7250b2d3360eacd4a61f`. The 0.749
+build serves `WebClient.js` at **171,077 B**, SHA-256
 `c09b2ddb0466f5945c9ef6fac72637443b79a0629c43d53ceb12d334166c3462`. The C is
 regenerated and pinned: `WC.h` 290,078 B / `5f58ea91…`, **348 imports** (342
 `env` functions + 6 WASI; the `We` object also carries `memory` and
@@ -672,11 +671,13 @@ engine builds only within one image.
 - **Generator.** The retired `f807` shared bundle's generator is unknown. The
   `1ef` bundle is WABT **1.0.42** plus `tools/patches/0001..0003`, built by
   FetchContent from the same 1.0.42 release tarball vendored in `deps/wabt/`.
-  Do not mix generator and runtime versions.  The vendored runtime is not
-  verbatim: `wasm-rt-impl.c` returns for `WASM_RT_TRAP_UNALIGNED` and
-  `wasm-rt.h` drops `WASM_RT_NO_RETURN` so that return survives the compiler
-  (upstream 1.0.42 and `main` still mark it noreturn, checked 2026-12-04).
-  Re-check both on a WABT update.
+  Do not mix generator and runtime versions.  The vendored runtime is nearly
+  verbatim: `wasm-rt-impl.c` adds a weak `weblox_wasm_trap_notify` call at the
+  top of `wasm_rt_trap`, so the host can dump its import ring at the fault site
+  (2026-12-05).  `WASM_RT_TRAP_UNALIGNED` unwinds like every other trap — a
+  2026-12-03..05 detour returned for it, removed because V8 rejects those
+  accesses — and `wasm_rt_trap` is `WASM_RT_NO_RETURN`, as upstream.  Re-check
+  the hook on a WABT update.
 - **Imports.** The old `f807` `WC.h` misses 63 imports. The new `1ef` `WC.h`
   declares **336 of 342** and has **0 missing**, including the 61-import WebGPU
   surface and the two web-client hooks. The pinned O3 archives are the `1ef`

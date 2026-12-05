@@ -226,8 +226,8 @@ proves the link separately.
 ## `build-host.yml`
 
 Packages the host in the shapes described in `docs/RELEASE.md`. Manual
-(`workflow_dispatch`), reusable (`workflow_call`) and tag-driven
-(`weblox-v*`). The three-leg matrix uses the shared `verify-toolchain` action
+(`workflow_dispatch`) and reusable (`workflow_call`); there is no tag trigger and
+no host tag. The three-leg matrix uses the shared `verify-toolchain` action
 and the same `data/meta.json` freshness check as `host-smoke`, configures with
 `CMAKE_INSTALL_PREFIX` pointed at a staging directory (the `.pc` bakes it),
 builds, runs `ctest`, installs and packages the result.
@@ -240,9 +240,17 @@ backend. The Linux leg installs the X11, Wayland, EGL/GLES and audio
 development headers those backends need. `host-smoke` keeps the console-only
 path, so it stays fast and needs no distro packages.
 
-Publishing: a `weblox-vX.Y.Z` tag runs a final `publish` job that collects the
-three matrix artifacts and attaches every `.tar.zst` and `.zip` to that
-Release, creating it when new. A `workflow_dispatch` only uploads workflow
+Each leg also extracts its own `weblox-<platform>.tar.zst` under `$RUNNER_TEMP`
+and runs `--self-test` from `/`, requiring `SMOKE_OK`, a `SELFTEST meta=` path
+inside that extracted directory, and a non-`unknown` `--version` commit. That is
+the step that checks the package rather than the build tree.
+
+Publishing: a `workflow_dispatch` with `publish=true` runs a final `publish`
+job that collects the three matrix artifacts and attaches every `.tar.zst` to
+the **engine** tag named by `WASM_VERSION` in `deps/pins.env`. The job refuses
+to create the Release, checks that every archive's `meta.json` names that pin
+and is not dirty, then uploads with `--clobber` (host archives are replaceable;
+engine archives are not). A dispatch without `publish` only uploads workflow
 artifacts, so it cannot publish by accident.
 
 Each leg checks the installed package rather than the source tree: it copies

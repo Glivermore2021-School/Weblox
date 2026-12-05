@@ -85,6 +85,11 @@ void weblox_atomic_free(void) {
   g_ready_tail = NULL;
 }
 
+// An unaligned atomic is a trap, exactly as V8 reports it: Chrome rejects
+// `i64.atomic.load` with align=3, so the engine never performs one there.  The
+// host ignored these from 2026-12-03 to 2026-12-05, which turned a located
+// fault into a delayed Rust panic elsewhere (see README Findings); the
+// address and width are printed first, then the trap unwinds normally.
 static void check_range(const wasm_rt_shared_memory_t* memory, u32 address,
                         unsigned width) {
   if (!memory) wasm_rt_trap(WASM_RT_TRAP_OOB);

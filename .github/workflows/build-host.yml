@@ -1,20 +1,22 @@
 name: build-host
 
-# Packages the host in two shapes:
+# Packages the host in two shapes, both `.tar.zst`:
 #
 #   host-<platform>.tar.zst    SDK: include/, lib/libwebloxhost.a, lib/pkgconfig,
 #                              Dawn's import/runtime library, share/weblox/...,
 #                              meta.json
 #   weblox-<platform>.tar.zst  runnable: one top-level directory with the
-#   weblox-<platform>.zip      executable, its shared libraries, data/meta.json
+#                              executable, its shared libraries, data/meta.json
 #                              and meta.json
 #
 # The runnable bundle is built with WebGPU (Dawn) and a GUI-capable SDL3, so
 # extracting it and running the executable is the whole install.
 #
-# Pushing a `weblox-vX.Y.Z` tag publishes both shapes to that Release.  Any
-# other run (dispatch or workflow_call) only uploads workflow artifacts, so a
-# dispatch cannot publish a host version by accident.
+# There is no host version and no host tag.  The host is rebuilt whenever the
+# engine pin moves, so the archives are attached to the engine tag named by
+# WASM_VERSION (`workflow_dispatch` with publish=true).  Nothing pins a host
+# archive, so a replacement is deliberate and allowed; the engine archives are
+# what must stay immutable (deps/pins.env).
 #
 # The engine is a separate package.  `weblox.pc` names
 # `<prefix>/lib/libwebloxengine.a`, so the engine tarball is extracted into the
@@ -35,6 +37,11 @@ on:
         default: 'O3'
         type: choice
         options: [O0, O1, O2, O3]
+      publish:
+        description: 'Attach the archives to the pinned engine tag (a host release does not exist)'
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       engine_mode:
@@ -45,9 +52,6 @@ on:
         required: false
         default: 'O3'
         type: string
-  push:
-    tags:
-      - 'weblox-v*'
 
 permissions:
   contents: read
@@ -263,10 +267,33 @@ jobs:
 
           tar -C dist -cf - "weblox-$PLATFORM" \
             | zstd -T0 -19 -q > "dist/weblox-$PLATFORM.tar.zst"
-          (cd dist && cmake -E tar cf "weblox-$PLATFORM.zip" --format=zip \
-            -- "weblox-$PLATFORM")
           echo "runnable bundle:"; find "$app" -maxdepth 2 -type f | sort
-          ls -l dist/*.tar.zst dist/*.zip
+          ls -l dist/*.tar.zst
+
+      # The package must run where it will be used: extracted, from another
+      # directory, with no environment.  --self-test instantiates the engine and
+      # checks that data/meta.json is beside the executable, so a bundle that
+      # lost the asset list or a shared library fails here instead of at the
+      # first asset fetch on a user's machine.
+      - name: Run the packaged bundle
+        run: |-
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bundle"
+          zstd -dc "dist/weblox-${{ matrix.platform }}.tar.zst" \
+            | tar -xf - -C "$RUNNER_TEMP/bundle"
+          app="$RUNNER_TEMP/bundle/weblox-${{ matrix.platform }}"
+          exe="$app/weblox"
+          [ -e "$exe" ] || exe="$exe.exe"
+          # Run from / so the cwd cannot supply data/meta.json.
+          ( cd / && "$exe" --self-test ) | tee "$RUNNER_TEMP/bundle/selftest.log"
+          grep -q '^SMOKE_OK ' "$RUNNER_TEMP/bundle/selftest.log"
+          grep -q '^SELFTEST meta=' "$RUNNER_TEMP/bundle/selftest.log"
+          # It must be the bundle's own copy, not the build tree's fallback.
+          grep -q "weblox-${{ matrix.platform }}" "$RUNNER_TEMP/bundle/selftest.log"
+          "$exe" --version | tee "$RUNNER_TEMP/bundle/version.log"
+          grep -q '^  commit  ' "$RUNNER_TEMP/bundle/version.log"
+          ! grep -q 'commit  unknown' "$RUNNER_TEMP/bundle/version.log" \
+            || { echo "package was built without a git commit" >&2; exit 1; }
 
       # The package has to be usable from the installed tree, not only from the
       # source tree.  This compiles a consumer against the installed headers and
@@ -313,9 +340,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: host-${{ matrix.platform }}
-          path: |
-            dist/*.tar.zst
-            dist/*.zip
+          path: dist/*.tar.zst
           if-no-files-found: error
 
       - name: Upload logs on failure
@@ -326,31 +351,58 @@ jobs:
           path: ci-logs/
           if-no-files-found: warn
 
-  # Only a weblox-vX.Y.Z tag publishes.  The three packaging legs upload
-  # artifacts; this job collects them and attaches every archive to the tag's
-  # Release, creating it when the tag is new.
+  # Host archives live on the engine tag: there is one release stream, and the
+  # host moves with it.  Nothing pins a host archive, so `--clobber` is the
+  # documented behaviour here; engine archives are the immutable ones.
   publish:
     needs: package
-    if: startsWith(github.ref, 'refs/tags/weblox-v')
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Publish to the tag
+      - name: Check the target tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
         run: |-
           set -euo pipefail
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-                 --title "$TAG" --notes "Weblox host for $TAG."
-          for f in dist/*.tar.zst dist/*.zip; do
+          TAG=$(sed -n 's/^WASM_VERSION=//p' deps/pins.env)
+          [ -n "$TAG" ] || { echo "deps/pins.env has no WASM_VERSION" >&2; exit 1; }
+          echo "target tag: $TAG"
+          # The engine Release must already exist: this job attaches the host to
+          # an engine release, it never creates one.
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null \
+            || { echo "engine release $TAG does not exist" >&2; exit 1; }
+          # Every archive must name the engine pin this checkout builds, so a
+          # stale artifact cannot be attached to a newer tag.
+          for m in dist/*.tar.zst; do
+            [ -e "$m" ] || continue
+            d="$RUNNER_TEMP/check-$(basename "$m")"
+            mkdir -p "$d"
+            zstd -dc "$m" | tar -xf - -C "$d"
+            meta=$(find "$d" -name meta.json -type f | head -1)
+            [ -n "$meta" ] || { echo "$m has no meta.json" >&2; exit 1; }
+            grep -qF "$TAG" "$meta" \
+              || { echo "$m was built for another engine: $(grep -o '"version": "[^"]*"' "$meta")" >&2; exit 1; }
+            if grep -q '"dirty": 1' "$meta"; then
+              echo "$m was built from a dirty tree" >&2; exit 1
+            fi
+          done
+
+      - name: Publish to the engine tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |-
+          set -euo pipefail
+          TAG=$(sed -n 's/^WASM_VERSION=//p' deps/pins.env)
+          for f in dist/*.tar.zst; do
             [ -e "$f" ] || continue
             gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
           done
