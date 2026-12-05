@@ -82,13 +82,14 @@ executable, so no `LD_LIBRARY_PATH` is required. `build-host.yml` builds with
 binary. `host-smoke.yml` also keeps the default and proves the link and
 `SMOKE_OK` on all three platforms.
 
-Measured on Linux 2026-12-05: the installed SDK tarball is 5,305,247 B with
-`zstd -19`, and an extracted bundle run from `/tmp` (no `WC_META`, repository
-not the cwd) joins place 1818 and reports `[gpu] shaders=129 pipelines=27
-command_buffers=20 submits=1 draws=793 presents=19`. A 40 s run with
-`WEBLOX_GPU_READBACK=1` reads `nonblack=954834/954834` on both the engine
-texture and the acquired surface. That run then hits the known RSL panic at
-30.7 s; the clean 20 s run is the one that exits 0.
+Measured by `build-host` run `47534425327` (`d848238`, 2026-12-05): the Linux
+SDK tarball is 5,291,856 B, the runnable tarball 139,285,546 B and the zip
+188,842,228 B. The exact tarball extracted under `/tmp` and run from `/tmp`
+(no `WC_META`, repository not the cwd) exits 0 with `EXPERIENCE JOINED` and
+`[gpu] shaders=84 pipelines=15 command_buffers=16 draws=430 presents=16` over
+20 s. A separate 40 s local run with `WEBLOX_GPU_READBACK=1` reads
+`nonblack=954834/954834` on both the engine texture and the acquired surface;
+that run then hits the known RSL panic at 30.7 s.
 
 ## What the source build cost
 

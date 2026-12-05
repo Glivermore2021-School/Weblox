@@ -157,6 +157,23 @@ Each leg configures, builds, runs `ctest`, installs, packages, and checks the
 installed headers against the `.pc` before uploading. The artifacts are
 workflow artifacts; nothing was published.
 
+That was the pre-Dawn package. The Dawn + GUI run is `47534425327` (`d848238`,
+2026-12-05), green on all three legs:
+
+| Leg | SDK | `weblox-*.tar.zst` | `weblox-*.zip` |
+| --- | ---: | ---: | ---: |
+| linux-x64 | 5,291,856 B | 139,285,546 B | 188,842,228 B |
+| windows-x64 | 9,804,463 B | 147,215,709 B | 201,405,438 B |
+| macos-arm64 | 1,984,405 B | 130,173,413 B | 180,618,906 B |
+
+The exact Linux tarball was extracted under `/tmp`, run from `/tmp` with place
+1818, and exited 0 after 20 s: `EXPERIENCE JOINED`, `[gpu] shaders=84
+pipelines=15 command_buffers=16 draws=430 presents=16`. The bundle's `ldd`
+resolves only Dawn, `libssl` and `libcrypto` from itself. The Windows SDK
+includes `webgpu_dawn.dll`, `dxcompiler.dll` and `dxil.dll` in `lib/`; the
+macOS package is ad-hoc re-signed after `install_name_tool` and passes
+`codesign --verify`.
+
 ### Reported Windows run (2026-12-05)
 
 A report from a Windows machine running `weblox.exe` out of a local

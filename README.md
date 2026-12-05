@@ -181,10 +181,30 @@ presents=19`**. A 40 s run with `WEBLOX_GPU_READBACK=1` reports
 then hits the known RSL panic at 30.7 s (the crash recorded in the
 visible-frame finding below).
 
-The local bundle carries the system SDL3/curl dependency closure (54 files);
-the CI bundle builds SDL3 and curl from source and is smaller. Local sizes:
-`weblox-linux-x64.zip` 198,276,618 B, and the `zstd -19` tarball
-147,528,395 B. These are local Linux numbers, not the three CI artifacts.
+The shipping configuration is the static one: `WEBLOX_USE_SYSTEM_DEPS=OFF`
+builds SDL3 and curl from the pinned sources. Measured locally from that
+extracted directory: exit 0 and `[gpu] shaders=114 pipelines=15
+command_buffers=11 draws=318 presents=11`.
+
+Run `47534425327` (`d848238`, 2026-12-05) is green on all three legs. Real
+artifact sizes:
+
+| Platform | SDK `host-*.tar.zst` | `weblox-*.tar.zst` | `weblox-*.zip` |
+| --- | ---: | ---: | ---: |
+| linux-x64 | 5,291,856 | 139,285,546 | 188,842,228 |
+| windows-x64 | 9,804,463 | 147,215,709 | 201,405,438 |
+| macos-arm64 | 1,984,405 | 130,173,413 | 180,618,906 |
+
+The exact Linux tarball from that run, extracted under `/tmp` and run from
+`/tmp` for 20 s, exits 0 with `[vfs]
+meta=/tmp/ci-run/weblox-linux-x64/data/meta.json`, `EXPERIENCE JOINED`, and
+`[gpu] shaders=84 pipelines=15 command_buffers=16 draws=430 presents=16`.
+The extracted bundle is 8 files: `weblox`, Dawn, OpenSSL, zlib, zstd and
+`data/meta.json`; `ldd` resolves only Dawn, `libssl` and `libcrypto` from the
+bundle. Windows carries `weblox.exe` + `webgpu_dawn.dll` + `dxcompiler.dll` +
+`dxil.dll`; macOS carries `weblox` + `libwebgpu_dawn.dylib`. The Windows SDK
+(9.8 MB, versus 338 KB without them) now carries the same three DLLs in
+`lib/`, so a consumer built with `-lwebgpu_dawn` can actually run.
 
 ### WebGPU renders a visible Crossroads frame (2026-12-05)
 
@@ -1357,7 +1377,7 @@ Measured on this Linux x86-64 box (GNU 14.2.0, CMake 3.31.6, Release, pinned
 (19), `lib/libwebloxhost.a`, `lib/libwebgpu_dawn.so`,
 `lib/pkgconfig/weblox.pc`, and `share/weblox/{meta.json,data/meta.json}`. The
 engine archive and `WC.h` are not in it. The packaged SDK tarball is
-5,305,247 B with `zstd -19`.
+5,291,856 B with `zstd -19` in CI run `47534425327` (`5,305,247 B` locally).
 
 `weblox.pc` is exercised, not printed. A consumer that includes
 `<weblox/prepare.h>` and links with only the installed headers, the `.pc` and
@@ -1388,8 +1408,8 @@ tag publishes all three per platform to that Release; a dispatch only uploads
 workflow artifacts. Run `46741730868` (`027341d`) recorded the pre-Dawn
 package: host tarballs **236,507 B** (linux), **249,707 B** (windows) and
 **225,832 B** (macOS); binary tarballs 98.9 MB, 100.5 MB and 131.8 MB. The
-Dawn/GUI bundle is larger; its three CI sizes are not measured yet, and the
-local Linux measurement is in the finding at the top.
+Dawn/GUI bundle is larger; run `47534425327` measured it at 139,285,546 B
+(linux), 147,215,709 B (windows) and 130,173,413 B (macOS) on `tar.zst`.
 
 Getting three legs green caught three packaging bugs: tarring the whole install
 prefix packed the 369 MB binary into the host tarball (99 MB instead of 236 KB);
@@ -1398,6 +1418,15 @@ built from source, and it was tarred with it; and Windows names the archive
 `webloxhost.lib`, so `libwebloxhost.*` matched nothing. The workflow now copies
 named paths. Details and the open items are in
 [`docs/HOST-PARITY.md`](docs/HOST-PARITY.md#the-host-package).
+
+The Dawn bundle added three more packaging bugs. FetchContent's curl inherited
+`BUILD_SHARED_LIBS=ON` and left a `libcurl.so.4` the bundle did not ship (now
+forced `OFF`). `ldd` printed Dawn's absolute path while the bundle path was
+relative, so the same-file guard missed and `cp` aborted the Linux leg. And
+`install_name_tool` invalidated the arm64 signature, so macOS packaging now
+re-signs and verifies the binary and dylib. The Windows SDK also silently
+omitted the three Dawn runtime DLLs (`9.8 MB` once added, `338 KB` before),
+which instal to `bin/` while the import library is in `lib/`.
 
 ### macOS links 370 MB of arm64 text through a thunk budget
 

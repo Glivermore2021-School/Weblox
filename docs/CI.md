@@ -263,6 +263,11 @@ The archive check matches the stems `webloxengine` then `webloxhost`, not
 The packaging glob is `*webloxhost.*` for the same reason — `libwebloxhost.*`
 failed the Windows leg twice (runs `46736841983`, `46740874826`).
 
+The freshness check also caught the line-ending split: `Path.write_text`
+emitted CRLF on Windows while `.gitattributes` checks the file out with LF,
+so the Windows leg of host-smoke run `47532587605` failed the comparison. The
+generator now writes bytes and always emits LF.
+
 The full consumer **link** is a local Linux check, not a CI one. The runners
 build SDL3 and curl from source, so a link through the `.pc` would resolve
 `-lSDL3`/`-lcurl` against those static archives and fail on their own transitive
@@ -273,8 +278,18 @@ Measured on run `46741730868` (`027341d`), before the Dawn/GUI change:
 linux-x64 3 m 26 s, windows-x64 6 m 07 s and macos-arm64 7 m 23 s (after a
 5-minute queue). The host tarballs were 236,507 B / 249,707 B / 225,832 B and
 the pre-linked binary tarballs 98,911,458 B / 100,509,135 B / 131,847,934 B.
-The Dawn data binary is larger; the first post-change run's sizes belong in
-this paragraph once it is green.
+
+Measured on run `47534425327` (`d848238`, 2026-12-05), the Dawn + GUI shipping
+configuration: linux-x64 4 m 53 s, windows-x64 7 m 15 s and macos-arm64
+6 m 57 s. Host tarballs: 5,291,856 B / 9,804,463 B / 1,984,405 B. Runnable
+tarballs: 139,285,546 B / 147,215,709 B / 130,173,413 B; zips: 188,842,228 B /
+201,405,438 B / 180,618,906 B. The Windows SDK includes the three Dawn DLLs
+(`webgpu_dawn.dll`, `dxcompiler.dll`, `dxil.dll`) in `lib/`; without them it
+was only 338,199 B and could link but not run. The macOS leg re-signs the
+`install_name_tool`-edited binary and dylib and requires `codesign --verify`
+to pass. The exact Linux tarball was extracted under `/tmp` and run from
+`/tmp`: exit 0, `EXPERIENCE JOINED`, `[gpu] shaders=84 pipelines=15
+command_buffers=16 draws=430 presents=16` after 20 s.
 
 ## Hash pinning
 
