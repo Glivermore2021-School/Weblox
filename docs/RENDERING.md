@@ -10,7 +10,7 @@ decision below is about **order**, not about dropping one.
 | Path | Host code | Engine side | Selected by |
 | --- | --- | --- | --- |
 | GL ES 3 | `src/gl.c`, 1,317 lines, 103 `w2c_env_gl*` definitions | `gl*` imports, `shaders_glsles3_web.pack` | `FFlagWasmPreferWebGPU=False` |
-| WebGPU | `src/webgpu.c`, 1,480 lines, 57 `wgpu*`/`emwgpu*` names through `webgpu_dispatch()` | `wgpu*` imports, WGSL pipelines | `FFlagWasmPreferWebGPU=True` |
+| WebGPU | `src/webgpu.c`, 1,610 lines, 57 `wgpu*`/`emwgpu*` names through `webgpu_dispatch()` | `wgpu*` imports, WGSL pipelines | `FFlagWasmPreferWebGPU=True` |
 
 `WasmPlayer.js` (`38,371 B`, SHA-256 `6e4ae863…`) reads
 `?renderer=webgpu|webgl` behind `WebClientRenderQueryParams` and writes the
@@ -200,7 +200,7 @@ frame would have two possible owners.
   and makes 245 draws in the same joined run; every captured pixel is zero.
   The `draws=0` on the WebGPU runs says nothing about the GL branch.
 
-## WebGPU reaches RenderView, then the pinned archive traps (2026-12-04)
+## WebGPU reaches RenderView, then the old pinned archive trapped (2026-12-04, fixed)
 
 Measured on `build-749`, place 1818, `FFlagWasmPreferWebGPU=True` in the
 settings file, `SDL_VIDEODRIVER=x11` on this Wayland session. The surface is
@@ -222,6 +222,9 @@ The sequence with the four host fixes:
    `wgpuDeviceCreateTexture` for a 1x1x1 `fmt=22 usage=6` dummy.
 5. `[def] main_loop_iteration trapped: Unaligned atomic memory access`. gdb
    puts the trap at `i64_atomic_rmw_add_shared_unchecked -> wasm_rt_trap(9)`.
+   This was the state **before** the all-platform O0 rebuild (run 47441818668);
+   after relinking against that archive the run continues to the current
+   blocker below.
 
 Why it traps: the then-pinned O0 archive (`914990cc...`, built 2026-12-02 by
 run 46934440397) carries `rt-wasm-rt-impl.o`. `deps/wabt/wasm-rt-impl.c` was
@@ -245,5 +248,83 @@ same header.  Sizes: Linux 136,928,796 B (`9b769095...`), macOS 139,891,981 B
 The fix was an archive rebuild, not a host edit: `build-engine` with `opt=O0`,
 `platforms=linux-x64`, `force=true` recompiled `deps/wabt/wasm-rt-*.c` and
 republished `engine-linux-x64-static-o0.tar.zst`; `deps/pins.env` now carries
-its hash. Do not edit the archive or the generated C locally. A host relink is
-still needed to test the frame.
+its hash. Do not edit the archive or the generated C locally. A host relink on
+2026-12-04 is what exposed the current blocker below.
+
+## Current WebGPU state: shaders compile, present runs, frame still black (2026-12-05)
+
+Command: `SDL_VIDEODRIVER=x11 DISPLAY=:0 WC_COOKIE_FILE=$HOME/mizg.txt
+WC_PLACE=1818 WC_SETTINGS=/tmp/wcsettings-webgpu.json WEBLOX_RUN_MS=45000
+./build-749/weblox`. The pinned Linux O0 archive is `9b769095…`
+(136,928,796 B).
+
+### What was wrong
+
+1. **WGSL source was decoded at the wrong offset.** `WebClient.js` `Tc` reads
+the shader chain as `{nextInChain, sType, code StringView}` and copies the
+code from `chain + 8`. The host used `g_label(chain + 8)`, which reads the
+label at `chain + 12`; that is the string **length**, so the code pointer was
+a small integer and the copied bytes were garbage. Dawn rejected every
+entry point (`Entry point "main" does not exist`). The host now uses
+`g_label_at(chain + 8)` and `g_copy_guest_string()` into a full-size buffer.
+Sampled source sizes are 865, 704, 5,101 and 7,596 bytes.
+2. **The compute-pass descriptor was passed through as a wasm32 guest
+pointer.** Native Dawn read the 32-bit `nextInChain` as a 64-bit pointer and
+the run died with `Call stack exhausted`. The descriptor is now decoded
+(label only; timestamp writes not yet translated).
+3. **`WGPU_STRLEN` was treated as a 4 GB length.** wasm32 passes `0xFFFFFFFF`
+for a NUL-terminated string. `g_label_at` and `g_copy_guest_string` now scan
+to the terminator for that sentinel.
+4. **Compilation-info completion was never signalled.**
+`emwgpuShaderModuleGetCompilationInfo(module, futureId, resultPtr)` fills
+`count` at `resultPtr + 4` and the array pointer at `+8`, then must call
+`emwgpuOnCompilationInfoCompleted(futureId, 1, resultPtr)`. The old handler
+wrote at the future id (wrong argument) and returned silently, leaving the
+render job on a future that never resolved.
+5. **Object-table keys are engine wrapper pointers.** The engine's
+`emwgpuCreate*` exports return guest wrapper pointers; those pointers are what
+the engine stores and passes back. A dense `1,2,3…` host index used as a
+`WGPUTextureView`/pass/pipeline pointer makes the engine make an indirect
+call through an integer address. Buffer/texture/shader imports receive the
+engine key directly; the remaining `wgpu*` creates obtain one from
+`emwgpuCreate*`. A failed wrapper allocation now returns null instead of a
+dense index.
+6. **Present did not clamp the copy.** `WebClient.js` `yi` copies
+`min(srcW, canvasW) × min(srcH, canvasH)`. The host now clamps the extent to
+the acquired surface texture before `CopyTextureToTexture`.
+
+### What is measured now
+
+A 45 s run (pass-1 log) reports **81 shader modules, 5 pipelines, 4 command
+buffers, 177 draws, 4 presents**. Six sampled render passes each have one
+colour attachment with a non-null view, `loadOp=Clear` and `storeOp=Store`;
+one also carries a depth attachment. There are no Dawn validation errors from
+shader creation at this stage.
+
+A separate run with `WEBLOX_GPU_READBACK=1` copies the presented engine
+texture into a host buffer (256-byte row pitch, mapped and counted) and
+reports **`readback 1366x699 nonblack=0/954834`** for presented frames 2 and
+3, while the engine made 175 draws and 3 presents. The frame is therefore
+still black: the draws/passes are issued, but the sampled presented texture
+has no non-zero RGB pixels. No X11 screenshot exists on this display
+(`xwd`/Pillow `X_GetImage` return `BadMatch`); this readback is the pixel
+evidence.
+
+The loader/event loop still traps, nondeterministically:
+`[def] main_loop_iteration trapped: Unreachable instruction executed`, then
+`Invalid call_indirect or return_call_indirect`. gdb at `wasm_rt_trap(6)`
+lands in `func_types_eq_slowpath` via `w2c_WebClient_f4569`. The earlier
+“table index 0 / null callback” reading did **not** reproduce; the frame read
+currently decodes to `0x6d6f632e` (ASCII `.com`), so gdb's frame/index read is
+not reliable and no table-index claim is made.
+
+### Next
+
+Trace the callback/table entry that `f4569` dispatches after a network/fiber
+resume. The trap is in the loader/event loop rather than a Dawn validation
+error, and it is what prevents a stable sequence of post-load frames. The
+readback probe is the gate for any visible-frame claim: it must report a
+non-zero pixel count on a scene frame, not a loading frame.
+
+The O3 all-platform build (run `47445526632`) was still `in_progress` at
+2026-12-05T00:50Z; no O3 asset or hash is claimed.

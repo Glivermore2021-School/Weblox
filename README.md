@@ -120,7 +120,48 @@ Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 findings recorded before 2026-12-03 name `version-1ef59424f70d4932` where they
 used it.
 
-### WebGPU is selected; the pinned archive's runtime traps before the shader pack (2026-12-04)
+### WebGPU: shaders compile and the loader draws, but the inspected frame is still black (2026-12-05)
+
+Relinked `build-749` against the pinned Linux O0 archive (`9b769095…`,
+136,928,796 B) and ran place 1818 with `FFlagWasmPreferWebGPU=True` for 45 s
+(`SDL_VIDEODRIVER=x11`, `WC_COOKIE_FILE=$HOME/mizg.txt`). The main
+black-screen cause found this round was in the shader-module decode: the WGSL
+`StringView` starts at `chain + 8`, but the host used `g_label(chain + 8)`,
+which adds another 4 bytes and reads the string **length** as the data
+pointer. Dawn compiled garbage and rejected every entry point. With
+`g_label_at(chain + 8)` and a full-size guest copy, four sampled modules decode
+to **865 / 704 / 5,101 / 7,596 B**, and the `Entry point "main" does not
+exist` errors disappear.
+
+Five accompanying fixes are recorded in
+[docs/RENDERING.md](docs/RENDERING.md#current-webgpu-state-shaders-compile-present-runs-frame-still-black-2026-12-05):
+compute-pass descriptors are decoded instead of passed as wasm32 guest
+pointers (the old path walked a 32-bit `nextInChain` as a native pointer and
+trapped with `Call stack exhausted`); `WGPU_STRLEN` (`0xFFFFFFFF`) is treated
+as a NUL-terminated guest string; `ShaderModuleGetCompilationInfo` completes
+the engine's future; the present copy clamps to `min(src, surface)`; and
+`emwgpuCreate*` wrapper pointers are the object-table keys, never dense host
+indices.
+
+Measured after those fixes: **81 shader modules, 5 pipelines, 4 command
+buffers, 177 draws, 4 presents**, and six sampled render passes each had one
+colour attachment with a non-null view and clear+store. A host readback of the
+presented 1366x699 texture (`WEBLOX_GPU_READBACK=1`, 256-byte rows) returned
+**`nonblack=0/954834` on presented frames 2 and 3**. Draws are issued, but the
+presented image is still black. The run also still ends with
+`[def] main_loop_iteration trapped: Unreachable instruction executed` and then
+`Invalid call_indirect or return_call_indirect` in the loader/event loop.
+The earlier “table index 0 with a null entry” description did **not**
+reproduce; gdb now lands in `func_types_eq_slowpath` via
+`w2c_WebClient_f4569`, and the frame's reported index decodes to ASCII
+`.com`, so that frame read is not a reliable table index. No visible-frame
+claim is made.
+
+The O3 all-platform build (run `47445526632`) was still `in_progress` at
+2026-12-05T00:50Z (`updatedAt=2026-12-04T23:17:48Z`); no O3 asset or hash is
+claimed.
+
+### WebGPU is selected; the older pinned archive trapped before the shader pack (2026-12-04, fixed)
 
 The engine's WebGPU branch is reachable now that four host gaps are fixed.
 Measured on `build-749`, place 1818, with
@@ -146,11 +187,12 @@ Measured on `build-749`, place 1818, with
   were only pumped during init. The texture path now writes the out pointer,
   and `main.c` calls `webgpu_pump()` (`wgpuInstanceProcessEvents`) every turn.
 
-After these, the engine logs `RenderView created[1]`, the `[channel] Caps`
-block, and creates its 1×1 dummy texture; then it stops with
+After these, the engine logged `RenderView created[1]`, the `[channel] Caps`
+block, and created its 1×1 dummy texture; at that time it stopped with
 `[def] main_loop_iteration trapped: Unaligned atomic memory access` in
-`i64_atomic_rmw_add_shared_unchecked`. The pinned O0 archive (`914990cc…`,
-built 2026-12-02 by run 46934440397) carries its own `wasm_rt_trap`;
+`i64_atomic_rmw_add_shared_unchecked`. That was the pre-rebuild archive
+(`914990cc…`, built 2026-12-02 by run 46934440397), which carries its own
+`wasm_rt_trap`;
 `deps/wabt/wasm-rt-impl.c` ignores `WASM_RT_TRAP_UNALIGNED` (patched 2026-12-03
 after a 1,500-turn run), but prebuilt static mode deliberately does not link
 `wc_runtime`, so the 2026-12-02 archive's unpatched copy longjmps. Source mode
@@ -164,10 +206,10 @@ The pinned sizes are Linux 136,928,796 B (`9b769095…`), macOS 139,891,981 B
 
 In GL mode the same run loads 1,827 shaders, reaches `SceneManager`, and makes
 245 draws, but every captured pixel is zero; the four
-`DefaultUnifiedPlasticVS*` variants are still absent. The WebGPU trap is the
-nearer blocker because the real 0.749 settings prefer WebGPU.
+`DefaultUnifiedPlasticVS*` variants are still absent. The WebGPU surface/callback
+trap is the nearer blocker because the real 0.749 settings prefer WebGPU.
 
-Details in [`docs/RENDERING.md`](docs/RENDERING.md#webgpu-reaches-renderview-then-the-pinned-archive-traps-2026-12-04).
+Details in [`docs/RENDERING.md`](docs/RENDERING.md#current-webgpu-state-shaders-compile-present-runs-frame-still-black-2026-12-05).
 
 ### The browser's extension list, the task-box trap, and a local DM smoke (2026-12-04)
 
@@ -248,6 +290,11 @@ archive's `wasm_rt_trap`). The trap is an engine task box with a foreign
 invoker.
 Details in
 [`docs/JOIN.md`](docs/JOIN.md#datamodel-arrives-the-transport-belongs-to-the-wasmrna-worker-2026-12-04).
+**Corrected 2026-12-05:** this table-index-0 trap is the GL-path observation.
+On WebGPU the shader-source offset fix now lets Dawn compile 81 modules and
+create 5 pipelines, 177 draws and 4 presents; the presented texture readback
+is still `nonblack=0/954834`, and the residual trap is
+`Unreachable`/`Invalid call_indirect` in the loader (see the top finding).
 
 ### A matched 0.749 host boots and renders; the engine never joins
 
@@ -615,14 +662,18 @@ and leaves only QPACK to nghttp3. The 2026-12-02 probe reported 200 with and
 without that setting, but that did not reproduce on 2026-12-04 (see below).
 See [`docs/JOIN.md`](docs/JOIN.md).
 
-### WebGPU object table: handles are indices, and a backend can link
+### WebGPU object table: keys are engine wrapper pointers, not host indices
 
-The 0.749 loader inlines the emdawnwebgpu glue. It stores every object in a
-dense `Internals.jsObjects` table, and the two import families differ:
-`emwgpuDeviceCreateBuffer(device, desc, handle)` receives the **handle the
-engine chose** and writes the object there, while `wgpuDeviceCreateTexture`
-returns a host-allocated handle. `src/webgpu.c` now mirrors that table, decodes
-the wasm32 guest structs field by field, and forwards the import set. Guest
+The 0.749 loader inlines the emdawnwebgpu glue. It stores every object in
+`Internals.jsObjects`, but the key is the **pointer returned by the engine's
+`emwgpuCreate*` export**, not a dense host index. `emwgpuDeviceCreateBuffer`,
+`-Texture` and `-ShaderModule` receive that pointer as their third argument
+and must register the Dawn object under it; `wgpuDeviceCreate*` returns a
+host-allocated key, which the host also obtains from `emwgpuCreate*`.
+Treating a host index as a `WGPUTexture`/`WGPURenderPassEncoder` makes the
+engine call through an integer address — the original all-black screen.
+`src/webgpu.c` keys its object table by those pointers, decodes the wasm32
+guest structs field by field, and forwards the import set. Guest
 struct offsets (`BufferDescriptor`: usage at 16, size at 24; the 88-byte
 bind-group-layout entry; the 56-byte colour attachment; …) come from the loader
 glue, not from a guess.
@@ -635,7 +686,10 @@ vertex layout/attribute/colour-target entries, 68-byte depth-stencil state,
 40-byte compute descriptor, and the map callback's `(futureId, status,
 message)` contract. `emwgpuBufferGetConstMappedRange` copies the mapped range
 into a guest allocation and `BufferUnmap` frees it, mirroring the loader's
-`bufferOnUnmaps`.
+`bufferOnUnmaps`. `ShaderModuleGetCompilationInfo(module, futureId, resultPtr)`
+must also fill `resultPtr` (`count` at +4, array at +8) and call
+`emwgpuOnCompilationInfoCompleted(futureId, 1, resultPtr)`; returning without
+signalling leaves the render job waiting on that future.
 
 Measured on Linux x64 with the `native-dawn` v0.1.6 prebuilt (Dawn commit
 `1e975e28f98a0285e44150a7f64b3bb89f27c719`, Vulkan + X11): `webgpu_init()` and
@@ -647,6 +701,9 @@ reaches `launchUGCGame` and `initialize` returns 0, but it still draws nothing:
 not exercised by the engine. `webgpu_device_handle()` now returns the host's
 device-table handle when the engine does reach that import. The renderer
 preference therefore stays `False` until a live WebGPU frame is measured.
+Correction 2026-12-05: `webgpu_device_handle()` returns the **engine wrapper
+pointer** created by `emwgpuCreateDevice`, not a host table handle; Dawn's
+native device is stored under that pointer in `g_objs`.
 Dawn itself is now a pinned prebuilt; see the finding below.
 
 ### Dawn is a pinned prebuilt, not a CI build
@@ -2011,9 +2068,10 @@ oracle's failure mode without changing the join.
 - **The frame is black after the DataModel arrives (measured 2026-12-04).**
   Join, WebTransport and replication now work: 12 engine streams, one 45 B
   hello datagram, 11 server streams, `Time taken to initialize schema` and an
-  assigned peer id (see the entry at the top of Findings). The frame is still
-  100 % `(0,0,0)` because `main_loop_iteration` traps on a null `call_indirect`
-  (table index 0) right after peer assignment; the readback itself is sound
+  assigned peer id (see the entry at the top of Findings). On the GL path the
+  frame is still 100 % `(0,0,0)` because `main_loop_iteration` traps on a null
+  `call_indirect` (table index 0) right after peer assignment; the readback
+  itself is sound
   (`err=0`, and 100 % red under `WC_CLEAR_RED=1`). Diagnostic captures:
   `WC_SCREENSHOT=<path.ppm> WC_SCREENSHOT_FRAME=<n>`. The corrected transport
   details are in
