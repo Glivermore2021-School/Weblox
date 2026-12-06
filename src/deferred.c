@@ -327,6 +327,17 @@ static int live_root_count(void) {
   return count;
 }
 
+// A parked turn root is still inside main_loop_iteration.  The browser glue
+// schedules the next message-channel turn only after that promise resolves, so
+// starting another turn here would run two main loops on the same instance;
+// measured 2026-12-05 this re-entered the RSL task queue and panicked with
+// `4472ae0-Event,10`.  Callback roots may still run while a turn is parked.
+static int live_turn_root(void) {
+  for (int i = 0; i < LIVE_ROOT_LIMIT; ++i)
+    if (g_live_roots[i].handle && g_live_roots[i].kind == ROOT_TURN) return 1;
+  return 0;
+}
+
 static void reap_roots(void) {
   for (int i = 0; i < LIVE_ROOT_LIMIT; ++i) {
     live_root* slot = &g_live_roots[i];
@@ -490,6 +501,12 @@ int weblox_deferred_pump(w2c_WebClient* inst) {
     if (on_root()) {
       // A nested pump must not re-enter an engine turn while its caller is
       // suspended inside one; the outer turn will schedule the next one.
+    } else if (live_turn_root()) {
+      // The previous turn is parked inside main_loop_iteration.  The browser
+      // only schedules the next turn after its promise resolves; launching a
+      // second one re-enters the RSL task queue and panics.
+      if (getenv("WC_DEF_LOG"))
+        fprintf(stderr, "[def] turn deferred: previous turn still parked\n");
     } else {
       turn_ctx* ctx = calloc(1, sizeof *ctx);
       if (ctx) {

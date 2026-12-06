@@ -28,4 +28,9 @@ void weblox_pointer_source_touch(void);
 // contact: 1 for down, 0 for up/cancel, -1 for motion/axis/buttons.
 void weblox_pointer_source_pen(int contact);
 
+// Append a crash line to weblox-crash.log (WC_CRASH_LOG overrides the path)
+// and mirror it to stderr.  A launcher that discards stderr must not be the
+// only record of the engine's report_crash strings.
+void weblox_crash_log(const char* fmt, ...);
+
 #endif

@@ -220,6 +220,21 @@ that produced it — the evidence the 47% Linux size question below never had.
 The Apple-clang archive (120,740,121 B, `95621875…`) stays pinned until the
 LLVM 18 leg publishes.
 
+### One parked turn root, and crash reports that survive the console (2026-12-06)
+
+The RSL panic reproduced on Linux: place 1818 exited after 23 s with
+`FatalRuntimeError (RSL - panic: 4472ae0-Event,10)` while still loading. The
+browser schedules the next message-channel turn only after the previous
+`main_loop_iteration` promise resolves; `weblox_deferred_pump` was starting a
+second ROOT_TURN while one was still parked, re-entering the RSL task queue.
+It now refuses that turn (callback roots still run) and logs `turn deferred`
+under `WC_DEF_LOG`. `report_crash` and every crash attribute also append to
+`weblox-crash.log` (`WC_CRASH_LOG` overrides it) with a native backtrace, so a
+launcher that discards stderr leaves a record. A 40 s place-1818 run after the
+change exited 0 with no panic; the pre-change run crashed at 23 s. That is one
+run, not proof the 1.0 blocker is gone. See
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#fibers-threads-atomics).
+
 ### Input is DOM-shaped now, including text editing and IME (2026-12-06)
 
 Every key event was already forwarded, but the fields were not what a browser

@@ -23,3 +23,5 @@ data/opfs/
 
 # Chrome regenerates these when an unpacked extension loads
 tools/keep-play-extension/_metadata/
+# crash reports
+weblox-crash.log

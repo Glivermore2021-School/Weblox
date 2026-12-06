@@ -80,6 +80,11 @@ browser normally provides. Here it is emulated:
   `atomics.c` implements them directly, so the new bundle needs no redirect.
 - `thread.c` — `pthread_create` for the engine's worker threads, each with its
   own instance, memory view and mailbox.
+- `deferred.c` keeps at most one parked ROOT_TURN. The browser schedules the
+  next message-channel turn only after the previous `main_loop_iteration`
+  promise resolves; launching a second root while one is parked re-enters the
+  RSL task queue and panics with `4472ae0-Event,10` (reproduced on Linux at
+  23 s). Callback roots may still run while a turn is parked.
 - `mailbox.c` / `deferred.c` — the postMessage pump and the deferred-callback
   queue that the engine's event loop drains. `emscripten_async_call` is
   **per-thread**: a worker's callbacks are filed in a thread-local ring and run

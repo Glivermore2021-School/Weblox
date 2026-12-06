@@ -12,9 +12,17 @@
 #include "guest.h"
 #include "gl.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__linux__) || defined(__APPLE__)
+#include <execinfo.h>
+#endif
 
 #if defined(WEBLOX_HAVE_SDL3)
 #include <SDL3/SDL.h>
@@ -261,6 +269,33 @@ void w2c_env_shift_canvas(struct w2c_env* env, f32 offset) {
   (void)offset;
 }
 
+// One crash line goes to both the console and a file.  A double-clicked exe
+// closes its console as soon as the process dies, so the file is the only
+// record left of the engine's report_crash strings.
+void weblox_crash_log(const char* fmt, ...) {
+  char msg[2048];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof msg, fmt, ap);
+  va_end(ap);
+  fputs(msg, stderr);
+  fflush(stderr);
+
+  const char* path = getenv("WC_CRASH_LOG");
+  if (!path || !*path) path = "weblox-crash.log";
+  FILE* f = fopen(path, "a");
+  if (!f) return;
+  time_t now = time(NULL);
+  struct tm* lt = localtime(&now);
+  if (lt)
+    fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] ", lt->tm_year + 1900,
+            lt->tm_mon + 1, lt->tm_mday, lt->tm_hour, lt->tm_min, lt->tm_sec);
+  fputs(msg, f);
+  fclose(f);
+}
+
+static void crash_attrs_log(void);
+
 void w2c_env_report_crash(struct w2c_env* env, u32 a, u32 b, u32 c, u32 d,
                           u32 e) {
   WEBLOX_IMPORT_TRACE_CALL(
@@ -268,14 +303,40 @@ void w2c_env_report_crash(struct w2c_env* env, u32 a, u32 b, u32 c, u32 d,
   (void)env;
   (void)c;
   (void)e;
-  fprintf(stderr, "[host] crash: %s / %s / %s\n", guest_str(a), guest_str(b),
-          guest_str(d));
+  weblox_crash_log("[host] crash: %s / %s / %s\n", guest_str(a), guest_str(b),
+                   guest_str(d));
+  crash_attrs_log();
+#if defined(_WIN32)
+  /* The panic is raised synchronously by the wasm2c engine, so its frames are
+   * still live here.  The native chain is the only build-independent record; a
+   * frame decoder tied to one engine's addresses is not. */
+  {
+    void* frames[64];
+    USHORT n = RtlCaptureStackBackTrace(0, 64, frames, NULL);
+    HMODULE base = GetModuleHandleA(NULL);
+    for (USHORT i = 0; i < n; ++i) {
+      uintptr_t addr = (uintptr_t)frames[i];
+      weblox_crash_log("[bt] #%u %p rva=%#llx\n", (unsigned)i, frames[i],
+                       base ? (unsigned long long)(addr - (uintptr_t)base)
+                            : 0ULL);
+    }
+  }
+#elif defined(__linux__) || defined(__APPLE__)
+  {
+    void* frames[64];
+    int n = backtrace(frames, 64);
+    char** syms = backtrace_symbols(frames, n);
+    for (int i = 0; i < n; ++i)
+      weblox_crash_log("[bt] %s\n", syms ? syms[i] : "?");
+    free(syms);
+  }
+#endif
 }
 
 /* WebClient.js keeps crash attributes in the `Ce` metadata object and
  * `clear_crash_attribute` deletes one key.  The host mirrors that with a small
- * in-memory table: the attributes only matter for the report built in the same
- * run, and nothing here is persisted. */
+ * in-memory table and also appends each attribute to the crash log, so a
+ * native fault leaves the same context as a report_crash. */
 #define CRASH_ATTR_MAX 8
 #define CRASH_KEY_MAX 48
 #define CRASH_VALUE_MAX 160
@@ -286,6 +347,12 @@ static struct {
 } g_crash_attrs[CRASH_ATTR_MAX];
 static unsigned g_crash_attr_count;
 
+static void crash_attrs_log(void) {
+  for (unsigned i = 0; i < g_crash_attr_count; ++i)
+    weblox_crash_log("[host] crash attribute %s=%s\n", g_crash_attrs[i].key,
+                     g_crash_attrs[i].value);
+}
+
 void w2c_env_set_crash_attribute(struct w2c_env* env, u32 key_ptr,
                                  u32 value_ptr) {
   WEBLOX_IMPORT_TRACE_CALL(
@@ -294,7 +361,7 @@ void w2c_env_set_crash_attribute(struct w2c_env* env, u32 key_ptr,
   const char* key = guest_str(key_ptr);
   const char* value = guest_str(value_ptr);
   if (!key || !*key) return;
-  fprintf(stderr, "[host] crash attribute %s=%s\n", key, value ? value : "");
+  weblox_crash_log("[host] crash attribute %s=%s\n", key, value ? value : "");
   for (unsigned i = 0; i < g_crash_attr_count; ++i) {
     if (strcmp(g_crash_attrs[i].key, key) == 0) {
       snprintf(g_crash_attrs[i].value, CRASH_VALUE_MAX, "%s", value ? value : "");
