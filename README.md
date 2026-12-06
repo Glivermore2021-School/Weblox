@@ -49,10 +49,11 @@ The option names are the ones `~/Boblox` and `~/Rum` use:
 | `--place-id N` | place to join (default `189707`) |
 | `--roblosecurity V` | a `.ROBLOSECURITY` value, or a `.ROBLOSECURITY=` header; `$ROBLOX_ROBLOSECURITY` also works |
 | `--self-test` | instantiate the engine, check the asset list, print `SMOKE_OK`, exit |
+| `--input-test` | run the DOM keyboard/text-input contract test, print `INPUT_OK`, exit |
 | `--version` | build commit, client version and engine pin |
 | `--help`, `-h` | the same list |
 
-With no `--self-test` the client runs until the window closes or Ctrl+C.
+With no `--self-test` or `--input-test` the client runs until the window closes or Ctrl+C.
 `WEBLOX_RUN_MS` and `WEBLOX_RUN_TURNS` bound a run; every `WC_*` variable still
 configures it, and a flag is only a spelling for the variable it sets
 (`--place-id` → `WC_PLACE`, `--roblosecurity` → `WC_COOKIE`). Exit codes: 0
@@ -219,17 +220,33 @@ that produced it — the evidence the 47% Linux size question below never had.
 The Apple-clang archive (120,740,121 B, `95621875…`) stays pinned until the
 LLVM 18 leg publishes.
 
-### The keyboard struct is not DOM-shaped, and text editing has no DOM (2026-12-06)
+### Input is DOM-shaped now, including text editing and IME (2026-12-06)
 
-An input audit against the engine's `EmsKeyboard` imports found that every key
-event is forwarded but the fields are not what a browser sends: `code` is `W`
-instead of `KeyW`, `keyCode` is 0 for `/` and all punctuation, `charCode` is
-uppercase-ASCII only, and `location` never reports a numpad. The chat box is an
-emulated `<input>`: with no DOM element, Backspace/arrows/selection are not
-implemented, and `SDL_EVENT_TEXT_EDITING` is unhandled, so IME pre-edit text
-never arrives. Pointer lock returns `EMSCRIPTEN_RESULT_FAILED_NOT_ALLOWED`.
-The field table, the other gaps and the test plan are in
+Every key event was already forwarded, but the fields were not what a browser
+sends: `code` was `W` instead of `KeyW`, `keyCode` was 0 for `/` and all
+punctuation, `location` never reported a numpad, and the chat box had no DOM
+element to do Backspace/arrows/selection. The engine now gets a physical
+`code` (`KeyW`, `ArrowLeft`, `Numpad1`), a layout-aware `key`, the legacy
+`keyCode`, and numpad location; the host performs the editing a focused
+`<input>` would (caret, selection, Backspace/Delete/Home/End), handles
+`SDL_EVENT_TEXT_EDITING` as an IME pre-edit, and enables relative mouse mode for
+`emscripten_request_pointerlock`. `--input-test` asserts the table and the
+editing cases offline. A live X11 run logged `key=w code=KeyW keyCode=87`,
+`ArrowLeft`, and `key=/ code=Slash keyCode=191`; that 30 s run was still
+loading assets, so no text box focused and the chat box itself was not
+exercised live. Details and remaining gaps are in
 [`docs/INPUT.md`](docs/INPUT.md).
+
+### Fetch completions stay on the thread that started them (2026-12-06)
+
+`weblox_http_pump` was called only from the main loop, but the engine fetches
+on a worker (`[fib] init ... tid=140381429806784`, main/GL
+`140392686708992`). The completion queue and response-header table were
+process-global, so a worker fetch would have been delivered on main against
+main's instance. Both are now `_Thread_local`, and `weblox_worker_service`
+drains the worker's queue. Measured with `WC_HTTP_THREAD_LOG=1` on place 1818:
+22 `queued`/`deliver` pairs, all on `140381429806784`, none on the GL thread;
+the run exited 0 with no trap.
 
 ### Unaligned atomics trap again, and the trap dumps the import ring (2026-12-05)
 
@@ -301,16 +318,16 @@ boxes, is the one that needs the copy.
 `SMOKE_OK` and exited; every real run needed environment variables.
 
 The flags are now the small set the sibling clients already share (`~/Boblox`,
-`~/Rum`): `--place-id`, `--roblosecurity`, `--help`/`-h`, plus `--version` and
-`--self-test`. A flag only sets the variable the host already reads
+`~/Rum`): `--place-id`, `--roblosecurity`, `--help`/`-h`, plus `--version`,
+`--self-test` and `--input-test`. A flag only sets the variable the host already reads
 (`--place-id` → `WC_PLACE`, `--roblosecurity` → `WC_COOKIE`), so every
 `WC_*`/`WEBLOX_*` knob keeps working, and `--opt=value` is accepted the way
 `~/Boblox/client/src/common/cli.h` accepts it. `--roblosecurity` takes a bare
 value or a `.ROBLOSECURITY=` header, rejects embedded whitespace and `;`, and is
 zeroed in `argv` after the copy. `$ROBLOX_ROBLOSECURITY` and
 `$RBX_ROBLOSECURITY` are honoured only when neither `WC_COOKIE` nor
-`WC_COOKIE_FILE` is set. With no `--self-test` the client runs until the window
-closes or Ctrl+C; a 4 s bounded run (place 1818, `build-o3`, Linux x64) reported
+`WC_COOKIE_FILE` is set. With no `--self-test` or `--input-test` the client runs
+until the window closes or Ctrl+C; a 4 s bounded run (place 1818, `build-o3`, Linux x64) reported
 `RUN_TURNS=17379` and exited 0.
 
 ```

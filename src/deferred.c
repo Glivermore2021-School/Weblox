@@ -14,6 +14,9 @@
 #include "fibers.h"
 #include "guest.h"
 #include "webtransport.h"
+#ifdef WEBLOX_USE_HTTP
+#include "http.h"
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -193,6 +196,12 @@ void weblox_worker_service(w2c_WebClient* inst) {
   wasm_rt_trap_t trap = wasm_rt_impl_try();
   if (trap == WASM_RT_TRAP_NONE) {
     w2c_WebClient_0x5Femscripten_check_mailbox(inst);
+#ifdef WEBLOX_USE_HTTP
+    /* A worker's fetch completion is queued on the worker's own thread and
+     * must run there, against the worker's instance, exactly as a Web Worker
+     * drains its own XHR tasks. */
+    weblox_http_pump(inst);
+#endif
     weblox_wt_dispatch_pending();
     wasm_rt_funcref_table_t* table = &inst->w2c_0x5F_indirect_function_table;
     for (int i = 0; i < 8 && g_wa_head != g_wa_tail; ++i) {

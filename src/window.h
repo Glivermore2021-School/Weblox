@@ -53,4 +53,9 @@ bool weblox_window_gl_current(void);
 unsigned long weblox_window_gl_thread(void);
 unsigned long weblox_window_current_thread(void);
 
+// Offline contract test for the DOM keyboard fields and the text-input editing
+// state machine.  Needs no engine, window or guest memory; returns 0 on
+// success and prints INPUT_OK.
+int weblox_input_self_test(void);
+
 #endif

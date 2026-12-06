@@ -55,6 +55,11 @@ static u32 g_user_data[CB_COUNT];
 /* document.visibilityState: a window is visible until it is minimized or
  * hidden, and visible again once it is restored or shown. */
 static int g_visible = 1;
+/* A keydown that arrives while no text box is focused can open one (`/` or
+ * Enter).  The WM_CHAR that follows belongs to that same physical key, and the
+ * browser never inserts it into the brand-new input, so drop exactly one text
+ * event.  Keyup or a mouse click clears the flag when no character follows. */
+static int g_suppress_text_input;
 
 #define WIN_REGISTER(name, kind)                                              \
   u32 w2c_env_##name(struct w2c_env* env, u32 target, u32 user, u32 capture,   \
@@ -235,32 +240,294 @@ typedef struct {
 /* ------------------------------------------------------------------------- */
 
 #if defined(WEBLOX_HAVE_SDL3)
-static u32 dom_keycode(SDL_Keycode key) {
-  if (key >= SDLK_A && key <= SDLK_Z) return (u32)('A' + (key - SDLK_A));
-  if (key >= SDLK_0 && key <= SDLK_9) return (u32)('0' + (key - SDLK_0));
-  if (key >= SDLK_F1 && key <= SDLK_F12) return 112u + (u32)(key - SDLK_F1);
-  switch (key) {
-    case SDLK_RETURN: case SDLK_RETURN2: return 13;
-    case SDLK_ESCAPE: return 27;
-    case SDLK_BACKSPACE: return 8;
-    case SDLK_TAB: return 9;
-    case SDLK_SPACE: return 32;
-    case SDLK_DELETE: return 46;
-    case SDLK_LEFT: return 37;
-    case SDLK_UP: return 38;
-    case SDLK_RIGHT: return 39;
-    case SDLK_DOWN: return 40;
-    default: return 0;
+/* DOM keyCode is the legacy US-layout virtual-key value.  It is derived from
+ * the physical key, not from the produced character: Shift+1 is still 49, and
+ * `;` is 186 on every layout.  Keeping this on the scancode is what makes a
+ * binding table work the same on AZERTY and Dvorak. */
+static u32 dom_keycode(SDL_Scancode sc, SDL_Keycode key) {
+  if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z)
+    return (u32)('A' + (sc - SDL_SCANCODE_A));
+  if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_0)
+    return (u32)('1' + (sc - SDL_SCANCODE_1));
+  if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12)
+    return 112u + (u32)(sc - SDL_SCANCODE_F1);
+  switch (sc) {
+    case SDL_SCANCODE_RETURN: case SDL_SCANCODE_RETURN2:
+    case SDL_SCANCODE_KP_ENTER: return 13;
+    case SDL_SCANCODE_ESCAPE: return 27;
+    case SDL_SCANCODE_BACKSPACE: return 8;
+    case SDL_SCANCODE_TAB: return 9;
+    case SDL_SCANCODE_SPACE: return 32;
+    case SDL_SCANCODE_DELETE: return 46;
+    case SDL_SCANCODE_INSERT: return 45;
+    case SDL_SCANCODE_HOME: return 36;
+    case SDL_SCANCODE_END: return 35;
+    case SDL_SCANCODE_PAGEUP: return 33;
+    case SDL_SCANCODE_PAGEDOWN: return 34;
+    case SDL_SCANCODE_PRINTSCREEN: return 44;
+    case SDL_SCANCODE_SCROLLLOCK: return 145;
+    case SDL_SCANCODE_PAUSE: return 19;
+    case SDL_SCANCODE_NUMLOCKCLEAR: return 144;
+    case SDL_SCANCODE_LSHIFT: case SDL_SCANCODE_RSHIFT: return 16;
+    case SDL_SCANCODE_LCTRL: case SDL_SCANCODE_RCTRL: return 17;
+    case SDL_SCANCODE_LALT: case SDL_SCANCODE_RALT: return 18;
+    case SDL_SCANCODE_LGUI: return 91;
+    case SDL_SCANCODE_RGUI: return 92;
+    case SDL_SCANCODE_APPLICATION: return 93;
+    case SDL_SCANCODE_CAPSLOCK: return 20;
+    case SDL_SCANCODE_GRAVE: return 192;
+    case SDL_SCANCODE_MINUS: return 189;
+    case SDL_SCANCODE_EQUALS: return 187;
+    case SDL_SCANCODE_LEFTBRACKET: return 219;
+    case SDL_SCANCODE_RIGHTBRACKET: return 221;
+    case SDL_SCANCODE_BACKSLASH: case SDL_SCANCODE_NONUSHASH: return 220;
+    case SDL_SCANCODE_SEMICOLON: return 186;
+    case SDL_SCANCODE_APOSTROPHE: return 222;
+    case SDL_SCANCODE_COMMA: return 188;
+    case SDL_SCANCODE_PERIOD: return 190;
+    case SDL_SCANCODE_SLASH: return 191;
+    case SDL_SCANCODE_KP_0: return 96;
+    case SDL_SCANCODE_KP_1: return 97;
+    case SDL_SCANCODE_KP_2: return 98;
+    case SDL_SCANCODE_KP_3: return 99;
+    case SDL_SCANCODE_KP_4: return 100;
+    case SDL_SCANCODE_KP_5: return 101;
+    case SDL_SCANCODE_KP_6: return 102;
+    case SDL_SCANCODE_KP_7: return 103;
+    case SDL_SCANCODE_KP_8: return 104;
+    case SDL_SCANCODE_KP_9: return 105;
+    case SDL_SCANCODE_KP_MULTIPLY: return 106;
+    case SDL_SCANCODE_KP_PLUS: return 107;
+    case SDL_SCANCODE_KP_MINUS: return 109;
+    case SDL_SCANCODE_KP_PERIOD: return 110;
+    case SDL_SCANCODE_KP_DIVIDE: return 111;
+    case SDL_SCANCODE_LEFT: return 37;
+    case SDL_SCANCODE_UP: return 38;
+    case SDL_SCANCODE_RIGHT: return 39;
+    case SDL_SCANCODE_DOWN: return 40;
+    default: break;
+  }
+  /* Keys with no legacy code (media keys, browser keys) are 0, as in Chrome. */
+  (void)key;
+  return 0;
+}
+
+static unsigned dom_location(SDL_Scancode sc) {
+  switch (sc) {
+    case SDL_SCANCODE_LSHIFT: case SDL_SCANCODE_LCTRL:
+    case SDL_SCANCODE_LALT: case SDL_SCANCODE_LGUI:
+      return 1;
+    case SDL_SCANCODE_RSHIFT: case SDL_SCANCODE_RCTRL:
+    case SDL_SCANCODE_RALT: case SDL_SCANCODE_RGUI:
+      return 2;
+    case SDL_SCANCODE_KP_0: case SDL_SCANCODE_KP_1: case SDL_SCANCODE_KP_2:
+    case SDL_SCANCODE_KP_3: case SDL_SCANCODE_KP_4: case SDL_SCANCODE_KP_5:
+    case SDL_SCANCODE_KP_6: case SDL_SCANCODE_KP_7: case SDL_SCANCODE_KP_8:
+    case SDL_SCANCODE_KP_9: case SDL_SCANCODE_KP_MULTIPLY:
+    case SDL_SCANCODE_KP_PLUS: case SDL_SCANCODE_KP_MINUS:
+    case SDL_SCANCODE_KP_PERIOD: case SDL_SCANCODE_KP_DIVIDE:
+    case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_KP_EQUALS:
+      return 3;
+    default:
+      return 0;
   }
 }
 
+/* DOM KeyboardEvent.code names for physical keys.  SDL_GetScancodeName()
+ * returns "W", "Up", "1", but a browser reports "KeyW", "ArrowUp", "Digit1";
+ * only names like "Space" coincide.  The engine's control bindings key off
+ * `code`, which is why jump (Space) worked while WASD and the arrows did not. */
+static const char* dom_code(SDL_Scancode sc) {
+  if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
+    static const char* const letters[26] = {
+        "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH",
+        "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP",
+        "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX",
+        "KeyY", "KeyZ"};
+    return letters[sc - SDL_SCANCODE_A];
+  }
+  if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_0) {
+    static const char* const digits[10] = {
+        "Digit1", "Digit2", "Digit3", "Digit4", "Digit5",
+        "Digit6", "Digit7", "Digit8", "Digit9", "Digit0"};
+    return digits[sc - SDL_SCANCODE_1];
+  }
+  if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) {
+    static const char* const fkeys[12] = {"F1",  "F2",  "F3",  "F4",
+                                          "F5",  "F6",  "F7",  "F8",
+                                          "F9",  "F10", "F11", "F12"};
+    return fkeys[sc - SDL_SCANCODE_F1];
+  }
+  switch (sc) {
+    case SDL_SCANCODE_RETURN: case SDL_SCANCODE_RETURN2: return "Enter";
+    case SDL_SCANCODE_ESCAPE: return "Escape";
+    case SDL_SCANCODE_BACKSPACE: return "Backspace";
+    case SDL_SCANCODE_TAB: return "Tab";
+    case SDL_SCANCODE_SPACE: return "Space";
+    case SDL_SCANCODE_MINUS: return "Minus";
+    case SDL_SCANCODE_EQUALS: return "Equal";
+    case SDL_SCANCODE_LEFTBRACKET: return "BracketLeft";
+    case SDL_SCANCODE_RIGHTBRACKET: return "BracketRight";
+    case SDL_SCANCODE_BACKSLASH: return "Backslash";
+    case SDL_SCANCODE_NONUSHASH: return "IntlBackslash";
+    case SDL_SCANCODE_SEMICOLON: return "Semicolon";
+    case SDL_SCANCODE_APOSTROPHE: return "Quote";
+    case SDL_SCANCODE_GRAVE: return "Backquote";
+    case SDL_SCANCODE_COMMA: return "Comma";
+    case SDL_SCANCODE_PERIOD: return "Period";
+    case SDL_SCANCODE_SLASH: return "Slash";
+    case SDL_SCANCODE_CAPSLOCK: return "CapsLock";
+    case SDL_SCANCODE_PRINTSCREEN: return "PrintScreen";
+    case SDL_SCANCODE_SCROLLLOCK: return "ScrollLock";
+    case SDL_SCANCODE_PAUSE: return "Pause";
+    case SDL_SCANCODE_INSERT: return "Insert";
+    case SDL_SCANCODE_HOME: return "Home";
+    case SDL_SCANCODE_PAGEUP: return "PageUp";
+    case SDL_SCANCODE_DELETE: return "Delete";
+    case SDL_SCANCODE_END: return "End";
+    case SDL_SCANCODE_PAGEDOWN: return "PageDown";
+    case SDL_SCANCODE_RIGHT: return "ArrowRight";
+    case SDL_SCANCODE_LEFT: return "ArrowLeft";
+    case SDL_SCANCODE_DOWN: return "ArrowDown";
+    case SDL_SCANCODE_UP: return "ArrowUp";
+    case SDL_SCANCODE_NUMLOCKCLEAR: return "NumLock";
+    case SDL_SCANCODE_KP_DIVIDE: return "NumpadDivide";
+    case SDL_SCANCODE_KP_MULTIPLY: return "NumpadMultiply";
+    case SDL_SCANCODE_KP_MINUS: return "NumpadSubtract";
+    case SDL_SCANCODE_KP_PLUS: return "NumpadAdd";
+    case SDL_SCANCODE_KP_ENTER: return "NumpadEnter";
+    case SDL_SCANCODE_KP_PERIOD: return "NumpadDecimal";
+    case SDL_SCANCODE_KP_EQUALS: return "NumpadEqual";
+    case SDL_SCANCODE_KP_COMMA: return "NumpadComma";
+    case SDL_SCANCODE_KP_1: return "Numpad1";
+    case SDL_SCANCODE_KP_2: return "Numpad2";
+    case SDL_SCANCODE_KP_3: return "Numpad3";
+    case SDL_SCANCODE_KP_4: return "Numpad4";
+    case SDL_SCANCODE_KP_5: return "Numpad5";
+    case SDL_SCANCODE_KP_6: return "Numpad6";
+    case SDL_SCANCODE_KP_7: return "Numpad7";
+    case SDL_SCANCODE_KP_8: return "Numpad8";
+    case SDL_SCANCODE_KP_9: return "Numpad9";
+    case SDL_SCANCODE_KP_0: return "Numpad0";
+    case SDL_SCANCODE_LCTRL: return "ControlLeft";
+    case SDL_SCANCODE_LSHIFT: return "ShiftLeft";
+    case SDL_SCANCODE_LALT: return "AltLeft";
+    case SDL_SCANCODE_LGUI: return "MetaLeft";
+    case SDL_SCANCODE_RCTRL: return "ControlRight";
+    case SDL_SCANCODE_RSHIFT: return "ShiftRight";
+    case SDL_SCANCODE_RALT: return "AltRight";
+    case SDL_SCANCODE_RGUI: return "MetaRight";
+    case SDL_SCANCODE_APPLICATION: return "ContextMenu";
+    default: return SDL_GetScancodeName(sc);
+  }
+}
+
+/* DOM KeyboardEvent.key is the produced character for printable keys and a
+ * named value ("ArrowUp", "Enter", " ") otherwise.  SDL_GetKeyFromScancode
+ * applies the OS layout and the modifiers; SDL_GetKeyName alone only names the
+ * physical key ("W"/"Up"/"Space""). */
+/* SDL's keycode table does not expose the shifted punctuation keys on every
+ * platform (Shift+1 comes back as SDLK_1, not `!`).  The DOM value is the
+ * produced character, so fill the US ASCII pairs explicitly; `code` remains
+ * the physical key and is what game bindings use. */
+static const char* us_key_char(SDL_Scancode sc, bool shift) {
+  switch (sc) {
+    case SDL_SCANCODE_MINUS: return shift ? "_" : "-";
+    case SDL_SCANCODE_EQUALS: return shift ? "+" : "=";
+    case SDL_SCANCODE_LEFTBRACKET: return shift ? "{" : "[";
+    case SDL_SCANCODE_RIGHTBRACKET: return shift ? "}" : "]";
+    case SDL_SCANCODE_BACKSLASH: return shift ? "|" : "\\";
+    case SDL_SCANCODE_SEMICOLON: return shift ? ":" : ";";
+    case SDL_SCANCODE_APOSTROPHE: return shift ? "\"" : "'";
+    case SDL_SCANCODE_GRAVE: return shift ? "~" : "`";
+    case SDL_SCANCODE_COMMA: return shift ? "<" : ",";
+    case SDL_SCANCODE_PERIOD: return shift ? ">" : ".";
+    case SDL_SCANCODE_SLASH: return shift ? "?" : "/";
+    case SDL_SCANCODE_1: return shift ? "!" : "1";
+    case SDL_SCANCODE_2: return shift ? "@" : "2";
+    case SDL_SCANCODE_3: return shift ? "#" : "3";
+    case SDL_SCANCODE_4: return shift ? "$" : "4";
+    case SDL_SCANCODE_5: return shift ? "%" : "5";
+    case SDL_SCANCODE_6: return shift ? "^" : "6";
+    case SDL_SCANCODE_7: return shift ? "&" : "7";
+    case SDL_SCANCODE_8: return shift ? "*" : "8";
+    case SDL_SCANCODE_9: return shift ? "(" : "9";
+    case SDL_SCANCODE_0: return shift ? ")" : "0";
+    default: return NULL;
+  }
+}
+
+static void dom_key_value(const SDL_KeyboardEvent* ke, char* out, size_t cap) {
+  if (!out || !cap) return;
+  out[0] = 0;
+  const bool shift = (ke->mod & SDL_KMOD_SHIFT) != 0;
+  const char* ascii = us_key_char(ke->scancode, shift);
+  if (ascii) {
+    snprintf(out, cap, "%s", ascii);
+    return;
+  }
+  switch (ke->key) {
+    case SDLK_SPACE: snprintf(out, cap, " "); return;
+    case SDLK_RETURN: case SDLK_RETURN2: case SDLK_KP_ENTER:
+      snprintf(out, cap, "Enter"); return;
+    case SDLK_ESCAPE: snprintf(out, cap, "Escape"); return;
+    case SDLK_BACKSPACE: snprintf(out, cap, "Backspace"); return;
+    case SDLK_TAB: snprintf(out, cap, "Tab"); return;
+    case SDLK_DELETE: snprintf(out, cap, "Delete"); return;
+    case SDLK_INSERT: snprintf(out, cap, "Insert"); return;
+    case SDLK_HOME: snprintf(out, cap, "Home"); return;
+    case SDLK_END: snprintf(out, cap, "End"); return;
+    case SDLK_PAGEUP: snprintf(out, cap, "PageUp"); return;
+    case SDLK_PAGEDOWN: snprintf(out, cap, "PageDown"); return;
+    case SDLK_LEFT: snprintf(out, cap, "ArrowLeft"); return;
+    case SDLK_RIGHT: snprintf(out, cap, "ArrowRight"); return;
+    case SDLK_UP: snprintf(out, cap, "ArrowUp"); return;
+    case SDLK_DOWN: snprintf(out, cap, "ArrowDown"); return;
+    case SDLK_LSHIFT: case SDLK_RSHIFT: snprintf(out, cap, "Shift"); return;
+    case SDLK_LCTRL: case SDLK_RCTRL: snprintf(out, cap, "Control"); return;
+    case SDLK_LALT: case SDLK_RALT: snprintf(out, cap, "Alt"); return;
+    case SDLK_LGUI: case SDLK_RGUI: snprintf(out, cap, "Meta"); return;
+    case SDLK_CAPSLOCK: snprintf(out, cap, "CapsLock"); return;
+    case SDLK_NUMLOCKCLEAR: snprintf(out, cap, "NumLock"); return;
+    case SDLK_SCROLLLOCK: snprintf(out, cap, "ScrollLock"); return;
+    case SDLK_PAUSE: snprintf(out, cap, "Pause"); return;
+    case SDLK_PRINTSCREEN: snprintf(out, cap, "PrintScreen"); return;
+    case SDLK_APPLICATION: snprintf(out, cap, "ContextMenu"); return;
+    case SDLK_KP_0: snprintf(out, cap, "0"); return;
+    case SDLK_KP_1: snprintf(out, cap, "1"); return;
+    case SDLK_KP_2: snprintf(out, cap, "2"); return;
+    case SDLK_KP_3: snprintf(out, cap, "3"); return;
+    case SDLK_KP_4: snprintf(out, cap, "4"); return;
+    case SDLK_KP_5: snprintf(out, cap, "5"); return;
+    case SDLK_KP_6: snprintf(out, cap, "6"); return;
+    case SDLK_KP_7: snprintf(out, cap, "7"); return;
+    case SDLK_KP_8: snprintf(out, cap, "8"); return;
+    case SDLK_KP_9: snprintf(out, cap, "9"); return;
+    case SDLK_KP_DIVIDE: snprintf(out, cap, "/"); return;
+    case SDLK_KP_MULTIPLY: snprintf(out, cap, "*"); return;
+    case SDLK_KP_MINUS: snprintf(out, cap, "-"); return;
+    case SDLK_KP_PLUS: snprintf(out, cap, "+"); return;
+    case SDLK_KP_PERIOD: snprintf(out, cap, "."); return;
+    case SDLK_KP_EQUALS: snprintf(out, cap, "="); return;
+    case SDLK_KP_COMMA: snprintf(out, cap, ","); return;
+    default: break;
+  }
+  SDL_Keycode produced = SDL_GetKeyFromScancode(ke->scancode, ke->mod, true);
+  const char* name = SDL_GetKeyName(produced ? produced : ke->key);
+  if (!name) name = "";
+  if (name[0] >= 'A' && name[0] <= 'Z' && name[1] == 0) {
+    const bool shift = (ke->mod & SDL_KMOD_SHIFT) != 0;
+    const bool caps = ((ke->mod | SDL_GetModState()) & SDL_KMOD_CAPS) != 0;
+    out[0] = (char)((shift != caps) ? name[0] : name[0] - 'A' + 'a');
+    out[1] = 0;
+    return;
+  }
+  snprintf(out, cap, "%s", name);
+}
+
 static void fill_keyboard(u32 at, bool down, const SDL_KeyboardEvent* ke) {
-  u32 kc = dom_keycode(ke->key);
-  unsigned loc = 0;
-  if (ke->key == SDLK_LSHIFT || ke->key == SDLK_LCTRL || ke->key == SDLK_LALT || ke->key == SDLK_LGUI)
-    loc = 1;
-  if (ke->key == SDLK_RSHIFT || ke->key == SDLK_RCTRL || ke->key == SDLK_RALT || ke->key == SDLK_RGUI)
-    loc = 2;
+  u32 kc = dom_keycode(ke->scancode, ke->key);
+  const unsigned loc = dom_location(ke->scancode);
   put_f64_at(at, offsetof(EmsKeyboard, timestamp), (double)ke->timestamp / 1e6);
   put_u32_at(at, offsetof(EmsKeyboard, location), loc);
   put_bool_at(at, offsetof(EmsKeyboard, ctrlKey), (ke->mod & SDL_KMOD_CTRL) != 0);
@@ -271,8 +538,16 @@ static void fill_keyboard(u32 at, bool down, const SDL_KeyboardEvent* ke) {
   put_u32_at(at, offsetof(EmsKeyboard, charCode), down && kc >= 32 && kc < 127 ? kc : 0);
   put_u32_at(at, offsetof(EmsKeyboard, keyCode), kc);
   put_u32_at(at, offsetof(EmsKeyboard, which), kc);
-  put_str_at(at, offsetof(EmsKeyboard, key), SDL_GetKeyName(ke->key), 32);
-  put_str_at(at, offsetof(EmsKeyboard, code), SDL_GetScancodeName(ke->scancode), 32);
+  char keybuf[32];
+  dom_key_value(ke, keybuf, sizeof keybuf);
+  const char* code = dom_code(ke->scancode);
+  put_str_at(at, offsetof(EmsKeyboard, key), keybuf, 32);
+  put_str_at(at, offsetof(EmsKeyboard, code), code, 32);
+  /* WC_KEY_LOG=1 shows the exact DOM fields the guest receives. */
+  if (getenv("WC_KEY_LOG"))
+    fprintf(stderr, "[key] %s key=%s code=%s keyCode=%u charCode=%u loc=%u repeat=%d\n",
+            down ? "down" : "up", keybuf, code, kc,
+            down && kc >= 32 && kc < 127 ? kc : 0, loc, ke->repeat ? 1 : 0);
 }
 
 static u32 dom_button(Uint8 button) {
@@ -368,25 +643,103 @@ static void pump_sdl_events(void) {
         g_height = event.window.data2;
         break;
       }
+      case SDL_EVENT_TEXT_EDITING: {
+        if (weblox_text_input_focused() && event.edit.text)
+          weblox_text_input_preedit(event.edit.text);
+        break;
+      }
       case SDL_EVENT_TEXT_INPUT: {
+        if (getenv("WC_TI_LOG"))
+          fprintf(stderr, "[ti] sdl text=\"%s\" focused=%d composing=%d\n",
+                  event.text.text ? event.text.text : "",
+                  weblox_text_input_focused(), weblox_text_input_composing());
+        if (g_suppress_text_input) {
+          g_suppress_text_input = 0;
+          if (getenv("WC_TI_LOG")) fprintf(stderr, "[ti] suppressed opening text\n");
+          break;
+        }
         if (weblox_text_input_focused())
-          weblox_text_input_set_pending(event.text.text);
+          weblox_text_input_commit(event.text.text);
         break;
       }
       case SDL_EVENT_KEY_DOWN:
       case SDL_EVENT_KEY_UP: {
         bool down = event.type == SDL_EVENT_KEY_DOWN;
+        /* An active IME owns the keyboard until it commits or cancels: its
+         * candidate-selection keys are not game input.  Escape cancels the
+         * composition, which is the browser's default action. */
+        if (weblox_text_input_composing()) {
+          if (down && event.key.key == SDLK_ESCAPE)
+            weblox_text_input_cancel_preedit();
+          break;
+        }
+        // WebKeyboard's DOM <input> handles Enter itself: single-line inputs
+        // call on_return_pressed(), multiline ones let the newline reach the
+        // text value.  The keydown is swallowed there, so do not send it to
+        // the engine as a game key while a text box owns the keyboard.
+        if (down && weblox_text_input_focused() &&
+            (event.key.key == SDLK_RETURN || event.key.key == SDLK_RETURN2 ||
+             event.key.key == SDLK_KP_ENTER)) {
+          if (!weblox_text_input_multiline()) {
+            if (weblox_instance) {
+              if (getenv("WC_TI_LOG")) fprintf(stderr, "[ti] return pressed\n");
+              w2c_WebClient_on_return_pressed(weblox_instance);
+            }
+          } else {
+            // A textarea's default action is to insert a newline.
+            weblox_text_input_commit("\n");
+          }
+          break;
+        }
+        // Default actions of the focused DOM input; the engine only observes
+        // the resulting input event in the browser, so edit the shadow value
+        // and let the keydown continue to bubble below.
+        if (down && weblox_text_input_focused()) {
+          bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
+          switch (event.key.key) {
+            case SDLK_BACKSPACE:
+              weblox_text_input_key(WEBLOX_TI_KEY_BACKSPACE, shift);
+              break;
+            case SDLK_DELETE:
+              weblox_text_input_key(WEBLOX_TI_KEY_DELETE, shift);
+              break;
+            case SDLK_LEFT:
+              weblox_text_input_key(WEBLOX_TI_KEY_LEFT, shift);
+              break;
+            case SDLK_RIGHT:
+              weblox_text_input_key(WEBLOX_TI_KEY_RIGHT, shift);
+              break;
+            case SDLK_HOME:
+              weblox_text_input_key(WEBLOX_TI_KEY_HOME, shift);
+              break;
+            case SDLK_END:
+              weblox_text_input_key(WEBLOX_TI_KEY_END, shift);
+              break;
+            default:
+              break;
+          }
+        }
         u32 at = scratch(sizeof(EmsKeyboard));
         if (!at) break;
         memset(guest_ptr(at, sizeof(EmsKeyboard)), 0, sizeof(EmsKeyboard));
         fill_keyboard(at, down, &event.key);
+        int was_focused = weblox_text_input_focused();
         dispatch(down ? CB_KEYDOWN : CB_KEYUP,
                  down ? 2 /* KEYDOWN */ : 3 /* KEYUP */, at);
+        if (!down) {
+          g_suppress_text_input = 0;
+        } else if (!was_focused) {
+          // The engine may open a text box in response to this key (`/` or
+          // Enter) on a later turn.  Whatever character this key produces is
+          // not part of the new input's value, exactly as in the browser.
+          g_suppress_text_input = 1;
+        }
         break;
       }
       case SDL_EVENT_MOUSE_BUTTON_DOWN:
       case SDL_EVENT_MOUSE_BUTTON_UP: {
         weblox_pointer_source_mouse();
+        g_suppress_text_input = 0;
         u32 at = scratch(sizeof(EmsMouse));
         if (!at) break;
         memset(guest_ptr(at, sizeof(EmsMouse)), 0, sizeof(EmsMouse));
@@ -474,6 +827,20 @@ static void pump_sdl_events(void) {
         put_str_at(at, offsetof(EmsFocus, nodeName), "canvas", 128);
         put_str_at(at, offsetof(EmsFocus, id), "canvas", 128);
         bool gained = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+        if (!gained) {
+          /* The browser drops focus, pointer lock and any IME composition
+           * when the page loses focus; do the same instead of leaving the
+           * engine with a stuck mouse-look or a half-typed candidate. */
+          weblox_text_input_cancel_preedit();
+          if (g_window) {
+            SDL_SetWindowRelativeMouseMode(g_window, false);
+            SDL_StopTextInput(g_window);
+          }
+        } else if (g_window && weblox_text_input_focused()) {
+          /* The engine still considers the box focused; restart the OS text
+           * input that the blur above stopped. */
+          SDL_StartTextInput(g_window);
+        }
         dispatch(gained ? CB_FOCUS : CB_BLUR, gained ? 13 : 12, at);
         break;
       }
@@ -556,12 +923,18 @@ u32 w2c_env_applyPendingCanvasResize(struct w2c_env* env, u32 a, u32 b) {
 
 u32 w2c_env_emscripten_request_pointerlock(struct w2c_env* env, u32 target, u32 defer) {
   (void)env; (void)target; (void)defer;
-  window_log_once("pointer lock requested (not available natively)");
-  return -5; /* EMSCRIPTEN_RESULT_FAILED_NOT_ALLOWED */
+  if (!g_window) return -5; /* EMSCRIPTEN_RESULT_FAILED_NOT_ALLOWED */
+  if (!SDL_SetWindowRelativeMouseMode(g_window, true)) {
+    fprintf(stderr, "[window] pointer lock failed: %s\n", SDL_GetError());
+    return -5;
+  }
+  fprintf(stderr, "[window] pointer lock on (relative mouse)\n");
+  return 0;
 }
 
 u32 w2c_env_emscripten_exit_pointerlock(struct w2c_env* env) {
   (void)env;
+  if (g_window) SDL_SetWindowRelativeMouseMode(g_window, false);
   return 0;
 }
 
@@ -840,4 +1213,87 @@ weblox_gl_proc_fn weblox_window_gl_loader(void) {
   window_log_once("GL loader unavailable (SDL3 not compiled in)");
   return NULL;
 #endif
+}
+
+/* ------------------------------------------------------------------------- */
+/* Offline contract test                                                     */
+/* ------------------------------------------------------------------------- */
+
+#if defined(WEBLOX_HAVE_SDL3)
+typedef struct {
+  SDL_Scancode sc;
+  SDL_Keycode key;
+  SDL_Keymod mod;
+  const char* code;
+  const char* keyv;
+  u32 keycode;
+  unsigned location;
+} dom_key_case;
+
+static int key_case_fails(const dom_key_case* c) {
+  SDL_KeyboardEvent ev;
+  memset(&ev, 0, sizeof ev);
+  ev.scancode = c->sc;
+  ev.key = c->key;
+  ev.mod = c->mod;
+  char keybuf[32];
+  dom_key_value(&ev, keybuf, sizeof keybuf);
+  const char* code = dom_code(c->sc);
+  const u32 kc = dom_keycode(c->sc, c->key);
+  const unsigned loc = dom_location(c->sc);
+  int fails = 0;
+  if (strcmp(code, c->code)) {
+    fprintf(stderr, "[input-test] sc=%d code=%s want %s\n", (int)c->sc, code,
+            c->code);
+    ++fails;
+  }
+  if (strcmp(keybuf, c->keyv)) {
+    fprintf(stderr, "[input-test] sc=%d key=%s want %s\n", (int)c->sc, keybuf,
+            c->keyv);
+    ++fails;
+  }
+  if (kc != c->keycode) {
+    fprintf(stderr, "[input-test] sc=%d keyCode=%u want %u\n", (int)c->sc, kc,
+            c->keycode);
+    ++fails;
+  }
+  if (loc != c->location) {
+    fprintf(stderr, "[input-test] sc=%d location=%u want %u\n", (int)c->sc,
+            loc, c->location);
+    ++fails;
+  }
+  return fails;
+}
+#endif /* WEBLOX_HAVE_SDL3 */
+
+int weblox_input_self_test(void) {
+  int fails = 0;
+#if defined(WEBLOX_HAVE_SDL3)
+  /* SDL_GetKeyFromScancode needs the keyboard keymap; the event subsystem is
+   * enough and works headless. */
+  const bool sdl_was_init = SDL_WasInit(SDL_INIT_EVENTS) != 0;
+  if (!sdl_was_init && !SDL_Init(SDL_INIT_EVENTS)) {
+    fprintf(stderr, "[input-test] SDL_Init: %s\n", SDL_GetError());
+    return 1;
+  }
+  static const dom_key_case cases[] = {
+      {SDL_SCANCODE_W, SDLK_W, 0, "KeyW", "w", 87, 0},
+      {SDL_SCANCODE_W, SDLK_W, SDL_KMOD_SHIFT, "KeyW", "W", 87, 0},
+      {SDL_SCANCODE_1, SDLK_1, SDL_KMOD_SHIFT, "Digit1", "!", 49, 0},
+      {SDL_SCANCODE_SLASH, SDLK_SLASH, 0, "Slash", "/", 191, 0},
+      {SDL_SCANCODE_SEMICOLON, SDLK_SEMICOLON, 0, "Semicolon", ";", 186, 0},
+      {SDL_SCANCODE_SPACE, SDLK_SPACE, 0, "Space", " ", 32, 0},
+      {SDL_SCANCODE_LEFT, SDLK_LEFT, 0, "ArrowLeft", "ArrowLeft", 37, 0},
+      {SDL_SCANCODE_KP_1, SDLK_KP_1, 0, "Numpad1", "1", 97, 3},
+      {SDL_SCANCODE_F5, SDLK_F5, 0, "F5", "F5", 116, 0},
+      {SDL_SCANCODE_RETURN, SDLK_RETURN, 0, "Enter", "Enter", 13, 0},
+      {SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, 0, "Backspace", "Backspace", 8, 0},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+    fails += key_case_fails(&cases[i]);
+  if (!sdl_was_init) SDL_QuitSubSystem(SDL_INIT_EVENTS);
+#endif
+  fails += weblox_text_input_self_test();
+  if (!fails) printf("INPUT_OK\n");
+  return fails ? 1 : 0;
 }

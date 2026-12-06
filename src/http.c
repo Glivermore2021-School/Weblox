@@ -85,14 +85,35 @@ static void put_u16(u32 addr, u16 v) {
   if (p) memcpy(p, &v, 2);
 }
 
-// One C11 spinlock guards both tables; the reference used pthread mutexes.
-static atomic_flag g_lock = ATOMIC_FLAG_INIT;
-static void lock_acquire(void) {
-  while (atomic_flag_test_and_set_explicit(&g_lock, memory_order_acquire)) {
-  }
+/* Emscripten runs an XHR completion as a task on the event loop of the thread
+ * that started the fetch: each pthread has its own loop, and the engine's
+ * instance state is per thread.  Keep both the response-header table and the
+ * completion queue thread-local so a worker's fetch is never delivered on main
+ * with main's instance. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define WEBLOX_TLS __declspec(thread)
+#else
+#define WEBLOX_TLS _Thread_local
+#endif
+
+#if defined(_WIN32)
+static unsigned long http_thread_id(void) {
+  return (unsigned long)GetCurrentThreadId();
 }
-static void lock_release(void) {
-  atomic_flag_clear_explicit(&g_lock, memory_order_release);
+#else
+#include <pthread.h>
+static unsigned long http_thread_id(void) {
+  return (unsigned long)pthread_self();
+}
+#endif
+
+static int http_thread_log(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* e = getenv("WC_HTTP_THREAD_LOG");
+    cached = e && *e && strcmp(e, "0") != 0;
+  }
+  return cached;
 }
 
 static char* dup_str(const char* s) {
@@ -107,10 +128,9 @@ typedef struct {
   u32 fetch;
   char* text;
 } hdr_t;
-static hdr_t g_hdr[MAX_HEADERS];
+static WEBLOX_TLS hdr_t g_hdr[MAX_HEADERS];
 
 static void hdr_set(u32 fetch, const char* text) {
-  lock_acquire();
   for (int i = 0; i < MAX_HEADERS; ++i) {
     if (g_hdr[i].fetch == fetch && g_hdr[i].text) {
       free(g_hdr[i].text);
@@ -127,15 +147,12 @@ static void hdr_set(u32 fetch, const char* text) {
       }
     }
   }
-  lock_release();
 }
 
 static const char* hdr_get(u32 fetch) {
-  lock_acquire();
   const char* result = NULL;
   for (int i = 0; i < MAX_HEADERS; ++i)
     if (g_hdr[i].fetch == fetch && g_hdr[i].text) result = g_hdr[i].text;
-  lock_release();
   return result;
 }
 
@@ -144,13 +161,12 @@ typedef struct {
   u32 fetch;
   u32 index;  // indirect function table index from the guest attribute block
 } cb_t;
-static cb_t g_cb[MAX_CBS];
-static unsigned g_cb_head;
-static unsigned g_cb_count;
+static WEBLOX_TLS cb_t g_cb[MAX_CBS];
+static WEBLOX_TLS unsigned g_cb_head;
+static WEBLOX_TLS unsigned g_cb_count;
 
 static void cb_push(u32 fetch, u32 index) {
   if (!index) return;
-  lock_acquire();
   if (g_cb_count >= MAX_CBS) {
     fprintf(stderr, "[http] completion queue full, dropping fetch=%u\n", fetch);
   } else {
@@ -159,11 +175,12 @@ static void cb_push(u32 fetch, u32 index) {
     g_cb[slot].index = index;
     ++g_cb_count;
   }
-  lock_release();
+  if (http_thread_log())
+    fprintf(stderr, "[http] queued fetch=%u cb=%u on thread=%lu\n", fetch,
+            index, http_thread_id());
 }
 
 static int cb_pop(cb_t* out) {
-  lock_acquire();
   int ok = 0;
   if (g_cb_count) {
     *out = g_cb[g_cb_head];
@@ -171,12 +188,10 @@ static int cb_pop(cb_t* out) {
     --g_cb_count;
     ok = 1;
   }
-  lock_release();
   return ok;
 }
 
 void weblox_http_drop(u32 fetch) {
-  lock_acquire();
   unsigned i = 0;
   while (i < g_cb_count) {
     unsigned slot = (g_cb_head + i) % MAX_CBS;
@@ -191,7 +206,6 @@ void weblox_http_drop(u32 fetch) {
       ++i;
     }
   }
-  lock_release();
 }
 
 static int call_table_index(w2c_WebClient* inst, u32 fetch, u32 index) {
@@ -211,6 +225,9 @@ static int call_table_index(w2c_WebClient* inst, u32 fetch, u32 index) {
 int weblox_http_pump(w2c_WebClient* inst) {
   cb_t item;
   while (cb_pop(&item)) {
+    if (http_thread_log())
+      fprintf(stderr, "[http] deliver fetch=%u cb=%u on thread=%lu\n",
+              item.fetch, item.index, http_thread_id());
     if (!guest_ptr(item.fetch, FETCH_STATUS_TEXT + STATUS_TEXT_CAP)) {
       fprintf(stderr, "[http] dropping callback for stale fetch %u\n", item.fetch);
       continue;

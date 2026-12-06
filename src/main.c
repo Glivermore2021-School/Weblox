@@ -105,6 +105,7 @@ static int normalize_cookie(const char* in, char* out, size_t cap) {
 
 typedef struct {
   int self_test;
+  int input_test;
 } cli_options;
 
 static void print_usage(const char* program) {
@@ -121,6 +122,8 @@ static void print_usage(const char* program) {
       "                        header (or $ROBLOX_ROBLOSECURITY)\n"
       "  --self-test           instantiate the engine, check that the asset\n"
       "                        list is findable, print SMOKE_OK and exit\n"
+      "  --input-test          run the DOM keyboard/text-input contract test\n"
+      "                        (no engine, window or guest memory) and exit\n"
       "  --version             print the build stamp and engine pin\n"
       "  --help, -h            show this help\n"
       "\n"
@@ -175,6 +178,14 @@ static int parse_args(int argc, char** argv, cli_options* opt) {
         return WEBLOX_EXIT_USAGE;
       }
       opt->self_test = 1;
+      continue;
+    }
+    if (!strcmp(name, "--input-test")) {
+      if (value) {
+        fprintf(stderr, "%s takes no value\n", name);
+        return WEBLOX_EXIT_USAGE;
+      }
+      opt->input_test = 1;
       continue;
     }
     if (!strcmp(name, "--place-id")) {
@@ -382,6 +393,7 @@ int main(int argc, char** argv) {
     if (parsed == 1) return 0;  // --help / --version already printed
     if (parsed != 0) return parsed;
   }
+  if (opt.input_test) return weblox_input_self_test();
   if (!opt.self_test) cookie_from_environment();
 
   printf("CPP_BEGIN\n");
