@@ -333,21 +333,24 @@ jobs:
         if: steps.check-pin.outputs.skip != 'true'
         run: |-
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bundle"
+          # Windows runners expose RUNNER_TEMP with backslashes; bash needs
+          # forward slashes for paths to resolve.
+          RUNNER_TEMP_FWD="${RUNNER_TEMP//\\//}"
+          mkdir -p "$RUNNER_TEMP_FWD/bundle"
           zstd -dc "dist/weblox-${{ matrix.platform }}.tar.zst" \
-            | tar -xf - -C "$RUNNER_TEMP/bundle"
-          app="$RUNNER_TEMP/bundle/weblox-${{ matrix.platform }}"
+            | tar -xf - -C "$RUNNER_TEMP_FWD/bundle"
+          app="$RUNNER_TEMP_FWD/bundle/weblox-${{ matrix.platform }}"
           exe="$app/weblox"
           [ -e "$exe" ] || exe="$exe.exe"
           # Run from / so the cwd cannot supply data/meta.json.
-          ( cd / && "$exe" --self-test ) | tee "$RUNNER_TEMP/bundle/selftest.log"
-          grep -q '^SMOKE_OK ' "$RUNNER_TEMP/bundle/selftest.log"
-          grep -q '^SELFTEST meta=' "$RUNNER_TEMP/bundle/selftest.log"
+          ( cd / && "$exe" --self-test ) | tee "$RUNNER_TEMP_FWD/bundle/selftest.log"
+          grep -q '^SMOKE_OK ' "$RUNNER_TEMP_FWD/bundle/selftest.log"
+          grep -q '^SELFTEST meta=' "$RUNNER_TEMP_FWD/bundle/selftest.log"
           # It must be the bundle's own copy, not the build tree's fallback.
-          grep -q "weblox-${{ matrix.platform }}" "$RUNNER_TEMP/bundle/selftest.log"
-          "$exe" --version | tee "$RUNNER_TEMP/bundle/version.log"
-          grep -q '^  commit  ' "$RUNNER_TEMP/bundle/version.log"
-          ! grep -q 'commit  unknown' "$RUNNER_TEMP/bundle/version.log" \
+          grep -q "weblox-${{ matrix.platform }}" "$RUNNER_TEMP_FWD/bundle/selftest.log"
+          "$exe" --version | tee "$RUNNER_TEMP_FWD/bundle/version.log"
+          grep -q '^  commit  ' "$RUNNER_TEMP_FWD/bundle/version.log"
+          ! grep -q 'commit  unknown' "$RUNNER_TEMP_FWD/bundle/version.log" \
             || { echo "package was built without a git commit" >&2; exit 1; }
 
       # The package has to be usable from the installed tree, not only from the
