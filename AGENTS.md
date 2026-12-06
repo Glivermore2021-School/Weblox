@@ -58,6 +58,16 @@ count next to it. A limit is only a limit once a build actually hit it.
 | Engine pins, build, symbol limits | `docs/ENGINE.md` |
 | **Per-client update procedure — read before an engine bump** | `docs/ENGINE-UPDATE.md` |
 | What is inside the wasm and the JS loader contract | `docs/ENGINE-SOURCE.md` |
+
+## Release duty (non-negotiable)
+
+Whenever the host is production-ready for the current engine version (all
+platforms pinned in `deps/pins.env`, `host-smoke` green on all six), run
+`build-host.yml` with `publish=true` so the runnable bundles
+(`weblox-<platform>.tar.zst`) and SDK packages (`host-<platform>.tar.zst`)
+are attached to the engine release tag. Non-developers download the runnable
+bundle; developers download the SDK. Do not leave a release without runnable
+bundles for any platform that has a pinned engine archive.
 | Import surface, backend choices and WebGPU caveat | `docs/IMPORTS.md` |
 | Workflows and dependency pinning | `docs/CI.md` |
 
