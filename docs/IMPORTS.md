@@ -205,13 +205,16 @@ The code is C11 plus `_WIN32` shims (`gmtime_s`/`localtime_s`, `_mkgmtime64`,
 `src/text_input.c` keeps the same observable state as the DOM overlay: current
 text, byte selection, multiline/password mode, focus, rect, colour, alignment
 and overlay flag. Focus starts SDL text input and blur stops it;
-`SDL_EVENT_TEXT_INPUT` fills the pending buffer that `copy_pending_text()` reads,
-which is where composition/IME text arrives.
+`SDL_EVENT_TEXT_INPUT` fills the pending buffer that `copy_pending_text()` reads
+with committed text. `SDL_EVENT_TEXT_EDITING` (pre-edit/composition) is **not**
+handled, so IME candidate text never reaches the engine; only the final commit
+does.
 
 There is no native DOM element, so this layer does **not** draw the input box,
-load fonts, or render a caret. The engine still owns editing and calls
-`sync_text_and_pos()` after each edit; the imports keep that state in sync for
-the engine's next read.
+load fonts, or render a caret. In the browser the `<input>`/`<textarea>` owns
+editing and the engine syncs after each DOM edit; with no DOM element that
+editing (Backspace, Delete, arrows, Home/End, selection, clipboard) is not
+implemented here, so the engine only sees committed text inserted by SDL.
 
 ## WebSocket
 

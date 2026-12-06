@@ -219,6 +219,18 @@ that produced it — the evidence the 47% Linux size question below never had.
 The Apple-clang archive (120,740,121 B, `95621875…`) stays pinned until the
 LLVM 18 leg publishes.
 
+### The keyboard struct is not DOM-shaped, and text editing has no DOM (2026-12-06)
+
+An input audit against the engine's `EmsKeyboard` imports found that every key
+event is forwarded but the fields are not what a browser sends: `code` is `W`
+instead of `KeyW`, `keyCode` is 0 for `/` and all punctuation, `charCode` is
+uppercase-ASCII only, and `location` never reports a numpad. The chat box is an
+emulated `<input>`: with no DOM element, Backspace/arrows/selection are not
+implemented, and `SDL_EVENT_TEXT_EDITING` is unhandled, so IME pre-edit text
+never arrives. Pointer lock returns `EMSCRIPTEN_RESULT_FAILED_NOT_ALLOWED`.
+The field table, the other gaps and the test plan are in
+[`docs/INPUT.md`](docs/INPUT.md).
+
 ### Unaligned atomics trap again, and the trap dumps the import ring (2026-12-05)
 
 Chrome rejects an unaligned atomic — V8 throws on `i64.atomic.load align=3
