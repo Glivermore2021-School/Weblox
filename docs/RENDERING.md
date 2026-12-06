@@ -17,10 +17,10 @@ below is about **order**, not about dropping one.
 `?renderer=webgpu|webgl` behind `WebClientRenderQueryParams` and writes the
 flag; the `/v2/settings/application/WebClientApp` blob for 0.749 already
 carries **`FFlagWasmPreferWebGPU=True`**, so a real 0.749 client prefers
-WebGPU. `src/prepare.c` still defaults to `"False"` even though the WebGPU
-path draws a visible frame (measured 2026-12-05, below) — the GL default is a
-**host-side deviation**, not the shape the client uses. `WC_SETTINGS` with
-the flag set to `"True"` selects WebGPU.
+WebGPU. As of 2026-12-06 `src/prepare.c` defaults the flag to `"True"` when
+`WEBLOX_HAVE_DAWN` is compiled in and keeps `"False"` for a no-Dawn build.
+That matches the shipped client instead of the earlier GL-only default.
+`WC_SETTINGS` still overrides the flag.
 
 ## What is measured today
 
@@ -29,6 +29,17 @@ records **787 `glDraw*` and 487 `glClear*`** calls, 0 missing entry points,
 `draw_fbo=0` and viewport `0,0,1280,699` (an earlier run measured 1,906 draws
 and 1,106 clears in 15 s; the count is render-state dependent). The window
 stays black.
+
+That is why the default no longer selects GL when Dawn is present. A
+2026-12-06 default launch still made **279k `[gl] draw#` calls** with no
+`webgpu_present` and a black `xwd` capture. With the full live settings and
+`FFlagWasmPreferWebGPU=True`, the same client logged
+`[gpu] present src=1366x699 surface=1366x699` and the capture showed the
+joined Crossroads world, HUD and leaderboard. The complete settings blob was
+**1,450,045 B**; a 243-byte blob with
+`FFlagUseRbxTransportClient3=True` still logged
+`useRbxTransportEnabled=false`, so the small blob is not a join configuration
+and the reason is unknown.
 
 **The draws reach the drawable, and they are black.** Measured 2026-12-03 on
 `build-749`: 1,500 turns made 8,497 draws and 4,391 clears. Every sampled

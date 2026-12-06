@@ -124,12 +124,15 @@ The prebuilt was extracted at `/tmp/native-dawn`:
 
 A host run against it exits 0. `webgpu_init()` creates the instance, adapter
 and device; `webgpu_create_surface()` succeeds; and the SDL3 window is
-1280x720. With the default `FFlagWasmPreferWebGPU=False`, the engine reaches
-`launchUGCGame` and `initialize` returns 0, but it still draws nothing:
+1280x720. In this 2026-12-05 measurement the flag was
+`FFlagWasmPreferWebGPU=False` (the host default at the time), the engine
+reached `launchUGCGame` and `initialize` returned 0, but it drew nothing:
 `[gl] draws=0 clears=0 last_fbo=0 draw_fbo=0`, `first_frame_ms=0`, and
 `turns=71`. With `WC_SETTINGS` overriding the flag to `True`,
-`first_frame_ms=3`, but `draws=0`; the prebuilt removes the old `Mode 4`
-failure but does not produce a WebGPU draw. `present_us_median=15,608–16,342`
+`first_frame_ms=3`, but `draws=0`; this prebuilt removed the old `Mode 4`
+failure but did not produce a WebGPU draw. Later builds did: since
+2026-12-06 the host defaults to WebGPU when Dawn is linked and a joined place
+1818 run presents the world (see [`RENDERING.md`](RENDERING.md)). `present_us_median=15,608–16,342`
 measures the blank present path, not a rendered frame. The
 `emscripten_webgpu_get_device` import is never called, so the pipelines are
 not exercised by the engine. At that time this was an engine-side blocker,

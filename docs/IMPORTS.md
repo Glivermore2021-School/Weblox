@@ -52,9 +52,10 @@ recursively.
 Symbol coverage is not semantic coverage, but the WebGPU group is now
 frame-proven on this host: measured 2026-12-05, place 1818 on the 0.749 engine
 rendered a visible Crossroads frame on WebGPU (166 shader modules, 42
-pipelines, 12,204 draws, 103 presents; readback `nonblack=954834/954834`). The
-host still defaults to the loader's `FFlagWasmPreferWebGPU=False` GL path;
-`WC_SETTINGS` with the flag set to `True` selects WebGPU. See
+pipelines, 12,204 draws, 103 presents; readback `nonblack=954834/954834`).
+Since 2026-12-06 the host defaults to WebGPU when Dawn is linked and keeps the
+loader's `FFlagWasmPreferWebGPU=False` GL path only for a no-Dawn build;
+`WC_SETTINGS` still overrides it. See
 [`RENDERING.md`](RENDERING.md#webgpu-renders-a-visible-frame-2026-12-05).
 
 ### The 0.749 import implementations live in `WebClient.js`

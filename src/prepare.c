@@ -24,17 +24,25 @@
  * always overrides.  WC_RAKNET selects the variant that disables the native
  * transport, matching v2-wasmtime/src/main.rs::settings.
  *
- * WasmPlayer.js maps ?renderer=webgpu|webgl to FFlagWasmPreferWebGPU.  The
- * host default stays on the loader's WebGL value; the WebGPU path draws a
- * visible frame when WC_SETTINGS overrides the flag to "True" against the
- * prebuilt Dawn library (measured 2026-12-05, place 1818). */
+ * WasmPlayer.js maps ?renderer=webgpu|webgl to FFlagWasmPreferWebGPU.  Follow
+ * the compiled backend: the WebGPU path draws a visible frame against the
+ * prebuilt Dawn library (measured 2026-12-06, place 1818, the game rendered),
+ * while the WebGL path drew 279k frames into a black window on the same run.
+ * A build without Dawn keeps the loader's WebGL value. */
+#if defined(WEBLOX_HAVE_DAWN)
+#define WEBLOX_WEBGPU_FLAG "True"
+#else
+#define WEBLOX_WEBGPU_FLAG "False"
+#endif
 #define WEBLOX_SETTINGS_MIN                                                   \
   "{\"applicationSettings\":{\"BaseUrl\":\"https://www.roblox.com/\","        \
-  "\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\"False\"},"  \
+  "\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\""            \
+  WEBLOX_WEBGPU_FLAG "\"},"                                                    \
   "\"RobloxLocaleId\":\"en-us\",\"GameLocaleId\":\"en-us\"}"
 #define WEBLOX_SETTINGS_MIN_RAK                                               \
   "{\"applicationSettings\":{\"BaseUrl\":\"https://www.roblox.com/\","        \
-  "\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\"False\",\"FFlagUseRbxTransportClient3\":"         \
+  "\"FIntWasmMemoryPages\":\"32768\",\"FFlagWasmPreferWebGPU\":\""            \
+  WEBLOX_WEBGPU_FLAG "\",\"FFlagUseRbxTransportClient3\":"                      \
   "\"False\",\"FFlagUseRbxTransportServer\":\"False\"},"                      \
   "\"RobloxLocaleId\":\"en-us\",\"GameLocaleId\":\"en-us\"}"
 

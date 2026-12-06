@@ -1129,8 +1129,11 @@ void weblox_window_present(void) {
   /* With WebGPU the engine presented into the Vulkan surface already.  A GL
    * swap here would put a black GL backbuffer in front of it; the GL drawable
    * was created at the initial window width, which is why only the rightmost
-   * 1366-1280 = 86 px of the Vulkan image used to show (measured 2026-12-05). */
-  if (webgpu_surface_active()) return;
+   * 1366-1280 = 86 px of the Vulkan image used to show (measured 2026-12-05).
+   * A created surface is not enough: on 2026-12-06 the engine created one and
+   * then drew 279k GL frames with presents=0, and this early return left the
+   * window black.  Skip the swap only once WebGPU has put a frame on screen. */
+  if (webgpu_surface_active() && webgpu_presents() > 0) return;
   screenshot_if_requested();
   if (g_ready && g_window) SDL_GL_SwapWindow(g_window);
 #else

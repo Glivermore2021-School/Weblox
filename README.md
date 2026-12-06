@@ -190,8 +190,34 @@ used it. Newest entries are first: any entry that says the window or frame is
 still black predates the 2026-12-05 visible-frame entry and was true for the
 build it names. Likewise, entries that say the host has no WebGPU draw, or
 that `prepare.c` keeps `FFlagWasmPreferWebGPU=False` because none is measured,
-predate that entry: the default is still GL, but WebGPU is measured and
-selectable through `WC_SETTINGS`.
+predate that entry. Since 2026-12-06 the default follows the compiled backend:
+WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
+joined game.
+
+### The black window was the WebGL backend, not the join (2026-12-06)
+
+A default launch (minimal settings, `FFlagWasmPreferWebGPU=False`) created a
+WebGPU surface, then made **279k `[gl] draw#` calls** and never called
+`webgpu_present`; the window was black. The same client with the full live
+settings and `FFlagWasmPreferWebGPU=True` logged `[gpu] shader`,
+`[gpu] present src=1366x699 surface=1366x699`, and an `xwd` capture showed the
+Crossroads world, HUD and leaderboard. `src/prepare.c` now defaults the flag to
+`True` when `WEBLOX_HAVE_DAWN` is compiled in, so the visible backend is the
+default and a no-Dawn build keeps GL.
+
+The minimal settings are still not enough to join. A 243-byte blob with
+`FFlagUseRbxTransportClient3=True` logged `useRbxTransportEnabled=false`; the
+full **1,450,045-byte** live settings
+(`WC_SETTINGS=/tmp/wcsettings-webgpu.json`) logged
+`selectedTransport=RbxTransport`, `CONNECT status=200`, `Replicator created`
+and `Assigned peer id = 430`. Why the small blob does not enable the flag is
+unknown.
+
+A created WebGPU surface is not proof that WebGPU owns the window: on the GL
+run the surface existed with `presents=0`. The host now skips
+`SDL_GL_SwapWindow` only after `webgpu_presents() > 0`. That did not fix the
+black GL output by itself (its frames are black), but it stops a zero-present
+surface from suppressing the only swap.
 
 ### The macOS O3 leg exceeded GitHub's 6-hour job cap (2026-12-06)
 
@@ -1191,9 +1217,10 @@ decoding in `src/webgpu.c`; render/compute pipeline descriptors and buffer
 mapping are translated too (see the WebGPU finding above). A configure without
 a Dawn library still prints `Dawn backend unavailable; WebGPU imports remain
 no-op stubs`, so that build links the GPU group but cannot exercise it.
-`prepare.c` still pins `FFlagWasmPreferWebGPU=False` because the live engine
-has not yet reached a WebGPU frame; the GL path runs but also reports
-`draws=0`. See [`docs/IMPORTS.md`](docs/IMPORTS.md).
+At the time of that measurement `prepare.c` pinned
+`FFlagWasmPreferWebGPU=False`; since 2026-12-06 it follows the compiled
+backend (WebGPU when Dawn is linked, GL otherwise). The finding above records
+the later visible WebGPU frame. See [`docs/IMPORTS.md`](docs/IMPORTS.md).
 
 A 30 s 0.749 run after the change still boots normally: `join: initialized dm`,
 `No DM yet` and `Bind workspace now` once each, `RUN_TURNS=112`, 44 draws / 42

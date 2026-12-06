@@ -986,6 +986,8 @@ void* webgpu_surface_handle(void) { return g_surface; }
 
 bool webgpu_surface_active(void) { return g_surface != NULL; }
 
+u64 webgpu_presents(void) { return g_presents; }
+
 #if defined(WEBLOX_HAVE_DAWN)
 typedef struct {
   const char* name;

@@ -18,6 +18,15 @@ fully; the engine ring is byte-identical to the received QUIC stream. The
 sections below that say “still black” are the earlier 1ef/0.749 measurements,
 kept as history.
 
+**Update 2026-12-06:** the client reaches `selectedTransport=RbxTransport`,
+`CONNECT status=200`, `Replicator created` and a peer id only with the full
+live settings blob (`WC_SETTINGS`, **1,450,045 B**). A 243-byte minimal blob
+with `FFlagUseRbxTransportClient3=True` still logged
+`useRbxTransportEnabled=false` and `no available transport`; why the small
+blob is insufficient is unknown. The same run also needs
+`FFlagWasmPreferWebGPU=True` to show the world; see
+[`RENDERING.md`](RENDERING.md).
+
 ## Draft-02 is the client contract, not a server admission rule
 
 Roblox's served clients are **draft-02**. Chrome's QUICHE client, which the

@@ -31,8 +31,13 @@ bool webgpu_create_surface(void* native_window, void* native_display);
 void* webgpu_surface_handle(void);
 
 // True when a WebGPU surface owns the window.  The SDL GL swap must be skipped
-// then: swapping the GL backbuffer paints over the Vulkan image.
+// only after WebGPU has actually presented: a created surface with zero
+// presents means the engine is still on the GL path, and skipping the swap
+// leaves the window black.
 bool webgpu_surface_active(void);
+
+// Number of frames webgpu_present() has put on the native surface.
+u64 webgpu_presents(void);
 
 // presentBrowserFrame: the engine hands the device handle, the texture it
 // rendered into and a finished command buffer.  Copies the texture to the
