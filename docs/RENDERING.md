@@ -319,7 +319,66 @@ shows the full frame; `xwd -root` still fails with `BadMatch` on this display.
    turn. After the fix the ring file is a byte-identical prefix of the QUIC
    file and the 85 s run has no decompression error or disconnect.
 
-### Present probe
+### Present mode: Mailbox, not FIFO (2026-12-06)
+
+Chrome's `presentBrowserFrame` (`yi` in `WebClient.js`) creates an encoder,
+copies the engine texture into `canvas.getContext("webgpu").getCurrentTexture()`
+and submits; the compositor owns swap-chain pacing and the engine never waits
+for a display.
+
+A native FIFO surface does wait. In the 90 s run of 2026-12-06 the 250 ms+ frame
+gaps were all one thing:
+
+```
+[stall] surface acquire 987 ms status=1
+[stall] presentBrowserFrame 988 ms
+[stall] turn=343619 total_ms=993 pump_ms=0 engine_ms=993 host_ms=0 present_ms=0
+```
+
+Six acquires between 957 and 991 ms, each inside `presentBrowserFrame`,
+`pump_ms=0`, no parked fetch. That is the random freeze: `FIFO` made
+`wgpuSurfaceGetCurrentTexture` wait for the compositor.
+
+The surface now configures **`WGPUPresentMode_Mailbox`** by default;
+`WEBLOX_PRESENT_MODE=fifo` restores the old mode, and `immediate`/`mailbox`
+are still accepted. Same machine, 60 s each:
+
+| run | acquires >250 ms | gaps >250 ms | worst gap | presents | uncaptured errors |
+| --- | --- | --- | --- | --- | --- |
+| FIFO, 90 s | 6 (957–991 ms) | 23 | 1751 ms | 3079 | 0 |
+| Mailbox, 60 s | 0 | 7 | 1022 ms | 2624 | 0 |
+
+The two runs have different lengths and presents, so compare the explicit stall
+lines, not the raw counts: after the change no turn blocked in acquire or
+present. The remaining 1 s gap had no `[stall]` line, i.e. the host was not
+blocked inside a turn.
+
+### Remaining gaps are engine-side (2026-12-06)
+
+`WC_STALL_LOG=1` now also prints one `[gap]` line per present gap over 250 ms:
+gap length, turns since the previous present, and the longest turn in the gap
+with its pump/engine/host/present split. `[slow]` is printed for shader-module,
+render-pipeline or compute-pipeline creation over 50 ms. The first gap of a
+60 s run reads:
+
+```
+[gap] t=3622ms gap=913ms turns=1514 max_turn=4ms (pump 0 engine 4 host 0 present 0) presents=12
+```
+
+In that run there were 8 gaps (worst 913 ms, 2,384 presents), **all before
+11.4 s**; the last 48.6 s had none. Seven of the eight had a longest turn under
+32 ms and no `[slow]` line, so the host was not blocked — the engine did not
+call `presentBrowserFrame`. Two other 60 s runs had 11 and 18 gaps (worst 1,449
+and 1,155 ms) with the same short-turn shape. These are the engine's own
+load/stream work, not a host stall inside a turn.
+
+The host loop also stops spinning between turns: `weblox_deferred_pump` reports
+whether it ran anything, and `main.c` sleeps 1 ms when it did not, matching the
+browser's MessageChannel yield. Turns over 60 s fell from 909,335 to
+41,308–48,201. A no-idle-sleep 60 s run had 27 gaps and 1,770 presents; the
+sleep is a CPU/parity change, not a gap fix.
+
+## Present probe
 
 `WEBLOX_GPU_READBACK=1` copies a presented texture into a host buffer and
 counts non-zero RGB pixels. A surface texture is configured
@@ -350,16 +409,19 @@ These were fixed earlier on 2026-12-05 and are still in the path:
 
 ### Open issues
 
-- Dawn rejects one pipeline variant: `Vertex attribute slot 11 used in
-  ([ShaderModule], [EntryPoint "main"]) is not present in the VertexState`
-  (five occurrences, then `Invalid RenderPipeline`). It did not stop the scene,
-  but that variant does not draw.
+- **Fixed 2026-12-06:** Dawn rejected one pipeline variant with `Vertex
+  attribute slot 11 used in ([ShaderModule], [EntryPoint "main"]) is not
+  present in the VertexState`. The host capped vertex buffers/attributes at 8
+  while the engine used 9 (a `[gpu] vertex attributes=9` trace). The caps are
+  now 32 (`GPU_MAX_VBUFS`/`GPU_MAX_ATTRS`), and a 60 s run logged **0**
+  `uncaptured error` lines.
 - Two sessions died with `FatalRuntimeError (RSL - panic: 4472ae0-Event,10)`
   after `join: initialized dm`: one at 52 s while the player moved
   (`W`/`A`/`D`/`S`), one at 118 s with no input at all. Other runs of 50–85 s
   survived, so the timing varies and it is neither a fixed timer nor input
   alone; the host printed `RBXCRASH` and exited. Not diagnosed yet.
-- `WEBLOX_PRESENT_CLEAR=1` (solid-colour present test), `WEBLOX_GPU_TRACE=1`
+- `WEBLOX_PRESENT_CLEAR=1` (solid-colour present test), `WEBLOX_PRESENT_MODE=`
+`fifo|mailbox|immediate` (default `mailbox` since 2026-12-06), `WEBLOX_GPU_TRACE=1`
   (pass/draw/window sizes), `WC_WINDOW_SIZE=WxH` (initial window size) and
   `WC_WT_DUMP_DIR=<dir>` (QUIC vs ring stream dumps) are the diagnostics added
   with these findings; all are opt-in.

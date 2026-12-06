@@ -27,8 +27,14 @@ void weblox_fetch_cache_put(const char* url, const void* bytes, size_t len,
 
 // Blocking GET used by the asset fetcher.  On success returns 0 and transfers
 // a NUL-terminated malloc'd buffer to *out (length in *out_len). Returns -1 on
-// transport, HTTP >= 400, or size-limit failure.
+// transport, HTTP >= 400, or size-limit failure.  Inside a fibre it suspends
+// the fibre instead of blocking the thread; on the native host stack it waits.
 int weblox_http_get(const char* url, size_t max_bytes, char** out, size_t* out_len);
+
+// How many transport waits suspended a fibre and how many blocked the native
+// host stack.  Process-wide, so a BENCH line can tell whether the JSPI-style
+// path was actually exercised.
+void weblox_http_stats(unsigned long* parks, unsigned long* blocks);
 
 // The page reads RBXEventTrackerV2 from document.cookie and passes its
 // `browserid` to set_browser_tracker_id.  Same source here: WC_COOKIE or the

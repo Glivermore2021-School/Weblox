@@ -255,7 +255,16 @@ void w2c_env_presentBrowserFrame(struct w2c_env* env, u32 encoder, u32 texture,
   (void)env;
   /* The first argument is the WGPUDevice handle (the browser glue calls
    * device.createCommandEncoder()); the name is inherited from the loader. */
+#if defined(WEBLOX_HAVE_SDL3)
+  const u64 started = SDL_GetTicksNS();
   webgpu_present(encoder, texture, command_buffer);
+  const u64 spent = SDL_GetTicksNS() - started;
+  if (getenv("WC_STALL_LOG") && spent > 250000000ull)
+    fprintf(stderr, "[stall] presentBrowserFrame %.0f ms\n",
+            (double)spent / 1000000.0);
+#else
+  webgpu_present(encoder, texture, command_buffer);
+#endif
 }
 
 u32 w2c_env_getWebGpuTimestampInterval(struct w2c_env* env) {

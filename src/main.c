@@ -12,6 +12,7 @@
 #include "webtransport.h"
 #include "weblox_build_info.h"
 #ifdef WEBLOX_HAVE_SDL3
+#include <SDL3/SDL.h>
 #include "deferred.h"
 #include "fibers.h"
 #endif
@@ -515,6 +516,14 @@ int main(int argc, char** argv) {
   long long last_present_ns = now_ns();
   long long worst_gap_ns = 0;
   int stalls_over_250ms = 0;
+  /* Longest turn seen since the last present, with the same phase split as
+   * `[stall]`.  A gap made of short turns means the engine chose not to
+   * present (loading, GC, shader work); a gap whose max turn is long shows
+   * which host phase held it. */
+  long long gap_turns = 0;
+  long long gap_max_turn_ns = 0, gap_max_pump_ns = 0, gap_max_engine_ns = 0;
+  long long gap_max_host_ns = 0, gap_max_present_ns = 0;
+  const int stall_log = getenv("WC_STALL_LOG") != NULL;
   const long long t_loop = now_ns();
   /* No budget means run until the window closes or Ctrl+C, the same default
    * the sibling clients have.  A budget of 0 also means unbounded. */
@@ -528,7 +537,7 @@ int main(int argc, char** argv) {
     webgpu_pump();
     const long long p_pump = now_ns();
     // The engine's rAF turn and any deferred callbacks run here.
-    weblox_deferred_pump(&inst);
+    const int ran = weblox_deferred_pump(&inst);
     const long long p_engine = now_ns();
 #ifdef WEBLOX_USE_HTTP
     weblox_http_pump(&inst);
@@ -546,6 +555,26 @@ int main(int argc, char** argv) {
     // engine number comparable between two builds.
     weblox_window_present();
     const long long p_present = now_ns();
+    if (stall_log && p_present - p_start > 250000000LL)
+      fprintf(stderr,
+              "[stall] turn=%d total_ms=%lld pump_ms=%lld engine_ms=%lld "
+              "host_ms=%lld present_ms=%lld presents=%llu\n",
+              turns, (p_present - p_start) / 1000000,
+              (p_pump - p_start) / 1000000,
+              (p_engine - p_pump) / 1000000, (p_host - p_engine) / 1000000,
+              (p_present - p_host) / 1000000,
+              (unsigned long long)webgpu_presents());
+    ++gap_turns;
+    {
+      const long long turn_ns = p_present - p_start;
+      if (turn_ns > gap_max_turn_ns) {
+        gap_max_turn_ns = turn_ns;
+        gap_max_pump_ns = p_pump - p_start;
+        gap_max_engine_ns = p_engine - p_pump;
+        gap_max_host_ns = p_host - p_engine;
+        gap_max_present_ns = p_present - p_host;
+      }
+    }
     {
       const u64 presents_now = webgpu_presents();
       if (presents_now != presents_seen) {
@@ -555,10 +584,31 @@ int main(int argc, char** argv) {
           const long long gap = p_present - last_present_ns;
           if (gap > worst_gap_ns) worst_gap_ns = gap;
           if (gap > 250000000LL) ++stalls_over_250ms;
+          if (stall_log && gap > 250000000LL)
+            fprintf(stderr,
+                    "[gap] t=%lldms gap=%lldms turns=%lld max_turn=%lldms"
+                    " (pump %lld engine %lld host %lld present %lld)"
+                    " presents=%llu\n",
+                    (p_present - t_loop) / 1000000, gap / 1000000, gap_turns,
+                    gap_max_turn_ns / 1000000, gap_max_pump_ns / 1000000,
+                    gap_max_engine_ns / 1000000, gap_max_host_ns / 1000000,
+                    gap_max_present_ns / 1000000,
+                    (unsigned long long)presents_now);
         }
         last_present_ns = p_present;
         presents_seen = presents_now;
+        gap_turns = 0;
+        gap_max_turn_ns = gap_max_pump_ns = gap_max_engine_ns = 0;
+        gap_max_host_ns = gap_max_present_ns = 0;
       }
+    }
+    if (!ran) {
+      /* WebClient.js's MessageChannel loop yields to the browser between
+       * turns.  Spinning this loop at CPU speed burns a core and competes
+       * with the engine's worker threads; measured 15.5k turns/s with no
+       * work run.  Sleep after the turn is measured so engine_us stays the
+       * engine's own cost. */
+      SDL_Delay(1);
     }
     if (first_frame_ns == 0) first_frame_ns = p_present - t_root;
     if (sample_buf && turns >= warmup_turns && samples < sample_cap) {
@@ -577,6 +627,13 @@ int main(int argc, char** argv) {
     }
   }
   printf("RUN_TURNS=%d\n", turns);
+#ifdef WEBLOX_USE_HTTP
+  {
+    unsigned long parks = 0, blocks = 0;
+    weblox_http_stats(&parks, &blocks);
+    printf("FETCHSTATS parks=%lu blocks=%lu\n", parks, blocks);
+  }
+#endif
   {
     const long long loop_ns = now_ns() - t_loop;
     printf("BENCH ctors_ms=%lld prepare_ms=%lld first_frame_ms=%lld"

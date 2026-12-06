@@ -834,6 +834,7 @@ static void pump_sdl_events(void) {
           weblox_text_input_cancel_preedit();
           if (g_window) {
             SDL_SetWindowRelativeMouseMode(g_window, false);
+            SDL_ShowCursor();
             SDL_StopTextInput(g_window);
           }
         } else if (g_window && weblox_text_input_focused()) {
@@ -928,6 +929,10 @@ u32 w2c_env_emscripten_request_pointerlock(struct w2c_env* env, u32 target, u32 
     fprintf(stderr, "[window] pointer lock failed: %s\n", SDL_GetError());
     return -5;
   }
+  /* Chrome hides the OS cursor while pointer lock is active; the game draws
+   * its own cursor.  SDL's relative mode hides it on most backends, but not
+   * on every X11/Wayland setup. */
+  SDL_HideCursor();
   fprintf(stderr, "[window] pointer lock on (relative mouse)\n");
   return 0;
 }
@@ -935,6 +940,7 @@ u32 w2c_env_emscripten_request_pointerlock(struct w2c_env* env, u32 target, u32 
 u32 w2c_env_emscripten_exit_pointerlock(struct w2c_env* env) {
   (void)env;
   if (g_window) SDL_SetWindowRelativeMouseMode(g_window, false);
+  SDL_ShowCursor();
   return 0;
 }
 

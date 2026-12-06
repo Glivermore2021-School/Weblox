@@ -195,6 +195,100 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Unreliable datagrams were shifted one byte, which froze players and the peer clock (2026-12-06)
+
+RbxTransport sends positions, time sync and most replication as WebTransport
+datagrams. Every one the host received began with a byte the browser's
+`WebTransport` API hides — the one-byte transport prefix (session /
+quarter-stream id, `00` for this CONNECT stream) — and `src/webtransport.c`
+passed it straight into the engine's receive ring. The engine rejected the
+shifted header:
+
+```
+onDatagramReceived. recv 33 bytes
+onDatagramReceived. Error parsing datagram (33 bytes) header
+```
+
+That pair repeats every 500 ms. In a 15 s run **1057 of 1057** incoming
+datagrams started `00`; after the prefix was removed the first bytes are `05`
+or `07`, the server's wire channel ids. The 33 B frames are the time-sync
+samples; the 1,169–1,182 B frames are replication. Reliable streams still
+worked, which is why tools and explosions arrived while characters stayed
+frozen, and why `PeerMonotonicClock::now` kept returning 0.
+
+`src/webtransport.c` now strips the prefix on receive and prepends it on send
+(a sent datagram without it is parsed by the peer under the wrong channel id).
+Measured after the change: **0** `Error parsing datagram` lines; 2,024
+datagrams in a 30 s run and 5,601–6,181 in 60 s runs; `PeerMonotonicClock::now
+called before initialized` fell from **3,785 in 60 s** (and **2,570 in 90 s**)
+to **1**, at 3.5 s during the join. Players move; the 60 s visual captures show
+the Crossroads world, HUD, leaderboard, avatar and hotbar, with no black
+textures. `WC_WT_DGRAM_LOG=1` dumps the first 32 bytes of each datagram.
+
+### The host loop idles now; remaining gaps are engine-side (2026-12-06)
+
+`weblox_deferred_pump` already returned whether it ran a callback or a turn,
+but `main.c` ignored it and spun the whole loop at CPU speed between the 1 ms
+`main_loop_iteration` turns (909,335 turns in 60 s). It now sleeps 1 ms when
+nothing ran, the way WebClient.js's MessageChannel loop yields to the browser;
+60 s runs make 41,308–48,201 turns. That is a CPU/parity change, not
+the cause of the remaining spikes.
+
+With `WC_STALL_LOG=1` the loop now prints a `[gap]` line for every present gap
+over 250 ms with the longest turn in the gap and that turn's phase split, and
+`[slow]` for shader/pipeline creation over 50 ms. In a 60 s run with 8 gaps
+(worst 913 ms, 2,384 presents), **all 8 were before 11.4 s** and none in the
+next 48.6 s; seven had a max turn under 32 ms, so the host was not blocked, and
+no shader or pipeline call exceeded 50 ms. Two other 60 s runs had 11 and 18
+gaps (worst 1,449 and 1,155 ms), all with the same short-turn shape. The
+remaining stutter is the engine's own load/stream work, not a stall inside a
+host turn. A no-idle-sleep run over the same 60 s had 27 gaps (worst 1,865 ms)
+and 1,770 presents.
+
+### Fetching no longer blocks a thread, and the 1 s freezes were FIFO (2026-12-06)
+
+`js_fetch_file` and `emscripten_start_fetch` no longer wait in
+`curl_easy_perform`. Jobs go to one process-wide `CURLM*` on a single I/O thread
+(at most 12 active, 8 completions per pump), and the calling fibre parks until
+its job completes; only a call on the native host stack (join prefetch,
+`prepare`) waits on a condition. Cold content cache (`WC_CONTENT=/tmp/wc-empty`,
+30 s, place 1818): joined, `FETCHSTATS parks=78 blocks=1`, 63 `js_fetch_file`
+calls, 0 local hits, 9 `[http] suspending a fibre` lines. Warm 90 s:
+`parks=0 blocks=1`, `RUN_TURNS=558486`, `presents=3079`.
+
+The 250 ms+ gaps in that 90 s run were not fetches. They logged
+`[stall] surface acquire 957–991 ms status=1` and `[stall] presentBrowserFrame`,
+with `pump_ms=0` and no parked fetch: the **FIFO** swap-chain made
+`wgpuSurfaceGetCurrentTexture` wait for the compositor. Chrome's
+`presentBrowserFrame` is a copy into the canvas texture and never waits for a
+display, so the surface now defaults to **Mailbox** (`WEBLOX_PRESENT_MODE=fifo`
+restores the old mode). A 60 s Mailbox run logged **0** `surface acquire` and
+**0** `presentBrowserFrame` stall lines, 7 gaps over 250 ms (worst 1022 ms)
+against 23 (worst 1751 ms) in the 90 s FIFO run, 2624 presents and 0 uncaptured
+WebGPU errors.
+
+Three more parity fixes measured in the same runs:
+
+- `GPU_MAX_VBUFS`/`GPU_MAX_ATTRS` were 8 and the engine uses 9 vertex
+  attributes, so Dawn rejected pipelines with `Vertex attribute slot 11 … not
+  present in the VertexState`. Both caps are now 32; a 60 s run logged 0
+  uncaptured errors.
+- WebClient.js `schedule_main_loop` is a MessageChannel loop with a 1 ms floor;
+  the host now leaves 1 ms between `main_loop_iteration` turns instead of
+  running them as fast as the CPU allows.
+- The WebTransport stats timer is wired: `rbx_wasm_rna_on_connection_stats` is
+  called every `stats_ms` (1000) with the same 16 doubles Chrome's `getStats()`
+  packs. A 90 s run logged 82 calls and `[wt] stats rtt=0.1ms min=0.1ms
+  sent=168 recv=354`.
+
+Pointer lock now hides the OS cursor and shows it again on unlock, focus loss
+or close (`window_sdl.c`); this was not visually verified.
+
+The fetch picture is in [`docs/FETCH.md`](docs/FETCH.md), the transport,
+datagram and peer-clock evidence in
+[`docs/WEBTRANSPORT-STACK.md`](docs/WEBTRANSPORT-STACK.md), and the present-mode
+and gap numbers in [`docs/RENDERING.md`](docs/RENDERING.md).
+
 ### Asset fetches paid a handshake each, and both caches were dead (2026-12-06)
 
 `js_fetch_file` and `emscripten_start_fetch` created a fresh `curl_easy_init()`
@@ -225,14 +319,13 @@ Four more defects in the same path, each measured:
   completions in a 45 s join — each a response the guest waits for forever.
   It grows on demand now; 0 drops.
 
-This is not a caching-only gap. The page's async imports are JSPI
+This was not a caching-only gap. The page's async imports are JSPI
 (`handleAsync`, `rbx_futex_wait_main_jspi`), so an awaited fetch suspends the
-wasm stack and the event loop keeps rendering. The pinned engine has no
-asyncify imports and wasm2c has no stackful suspension, so each awaited import
-blocks its caller: one fetch in flight per worker, and a main-thread await
-parks the turn until the data arrives. That is the freeze the user sees, and
-closing it needs suspension, not another cache. Numbers, probes and the cache
-layout: [`docs/FETCH.md`](docs/FETCH.md).
+wasm stack. Before the change above, the pinned engine's fetch imports had no
+suspension path and each awaited import blocked its caller: one fetch in flight
+per worker, and the frame waited for it. The fibre pool replaced that, and the
+disk cache still removes most network round trips. Numbers, probes and the
+cache layout: [`docs/FETCH.md`](docs/FETCH.md).
 
 ### The black window was the WebGL backend, not the join (2026-12-06)
 

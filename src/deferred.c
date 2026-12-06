@@ -60,6 +60,11 @@ static SDL_Mutex* g_lock;
 // Browsers call rAF every frame regardless of schedule_main_loop.  Keep the
 // flag set so the guest always gets a turn.
 static volatile int g_scheduled = 1;
+// WebClient.js `schedule_main_loop` runs a MessageChannel loop with a 1 ms
+// floor between `main_loop_iteration` turns.  A host loop that runs as fast as
+// the CPU allows calls the engine thousands of times per second instead of
+// once per millisecond, which changes frame pacing and starves worker threads.
+static Uint64 g_last_turn_ns;
 // The browser only starts rAF turns after the page has configured the client.
 // Running main_loop_iteration re-entrantly from a mailbox await inside
 // wasm_call_ctors hits abort_js because the engine is not initialised yet.
@@ -507,7 +512,12 @@ int weblox_deferred_pump(w2c_WebClient* inst) {
       // second one re-enters the RSL task queue and panics.
       if (getenv("WC_DEF_LOG"))
         fprintf(stderr, "[def] turn deferred: previous turn still parked\n");
+    } else if (g_last_turn_ns &&
+               SDL_GetTicksNS() - g_last_turn_ns < 1000000ull) {
+      // A turn ran less than a millisecond ago; WebClient.js would still be
+      // waiting in its 1 ms timer.  Callbacks and mailbox work above still run.
     } else {
+      g_last_turn_ns = SDL_GetTicksNS();
       turn_ctx* ctx = calloc(1, sizeof *ctx);
       if (ctx) {
         ctx->inst = inst;

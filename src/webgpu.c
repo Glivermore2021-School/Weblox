@@ -284,8 +284,8 @@ static int gpu_label_is_null(const char* s) { return s == NULL; }
  * layout is the one decoded by the loader's makeRenderPipelineDesc (see
  * docs/IMPORTS.md). */
 #define GPU_MAX_CONSTANTS 64
-#define GPU_MAX_VBUFS 8
-#define GPU_MAX_ATTRS 8
+#define GPU_MAX_VBUFS 32
+#define GPU_MAX_ATTRS 32
 #define GPU_MAX_TARGETS 8
 
 static WGPUConstantEntry g_vconst[GPU_MAX_CONSTANTS];
@@ -318,7 +318,17 @@ static void gpu_blend_component(u32 p, WGPUBlendComponent* c) {
 
 static size_t gpu_vertex_attrs(u32 count, u32 ptr, WGPUVertexAttribute* out,
                                size_t cap) {
-  if (count > cap) count = (u32)cap;
+  if (gpu_trace() && count > 8)
+    fprintf(stderr, "[gpu] vertex attributes=%u\n", count);
+  if (count > cap) {
+    static int warned = 0;
+    if (!warned) {
+      warned = 1;
+      fprintf(stderr, "[gpu] vertex attributes %u exceed cap %u\n", count,
+              (unsigned)cap);
+    }
+    count = (u32)cap;
+  }
   for (u32 i = 0; i < count; ++i) {
     u32 s = ptr + i * 24;
     memset(&out[i], 0, sizeof out[i]);
@@ -330,7 +340,17 @@ static size_t gpu_vertex_attrs(u32 count, u32 ptr, WGPUVertexAttribute* out,
 }
 
 static size_t gpu_vertex_layouts(u32 count, u32 ptr) {
-  if (count > GPU_MAX_VBUFS) count = GPU_MAX_VBUFS;
+  if (count > GPU_MAX_VBUFS) {
+    static int warned = 0;
+    if (!warned) {
+      warned = 1;
+      fprintf(stderr, "[gpu] vertex buffers %u exceed cap %u\n", count,
+              (unsigned)GPU_MAX_VBUFS);
+    }
+    count = GPU_MAX_VBUFS;
+  }
+  if (gpu_trace() && count > 8)
+    fprintf(stderr, "[gpu] vertex buffers=%u\n", count);
   for (u32 i = 0; i < count; ++i) {
     u32 s = ptr + i * 24;
     memset(&g_vbufs[i], 0, sizeof g_vbufs[i]);
@@ -687,7 +707,23 @@ static WGPUSurfaceConfiguration gpu_surface_config(u32 p, WGPUTextureFormat* fmt
   c.viewFormatCount = count;
   c.viewFormats = count ? fmt : NULL;
   c.alphaMode = (WGPUCompositeAlphaMode)g_u32(p + 40);
-  c.presentMode = WGPUPresentMode_Fifo;
+  /* WebClient.js `yi` (presentBrowserFrame) copies the engine texture into
+   * the canvas' current texture and returns; the browser's compositor owns
+   * the swap-chain pacing and the engine never waits for a display.  A native
+   * FIFO swap-chain does make the engine wait: `wgpuSurfaceGetCurrentTexture`
+   * blocked for ~1 s at a time in the 90 s run of 2026-12-06, which is the
+   * random frame freeze.  Mailbox is the closest non-blocking equivalent.
+   * WEBLOX_PRESENT_MODE=fifo restores the old behaviour. */
+  c.presentMode = WGPUPresentMode_Mailbox;
+  {
+    const char* mode = getenv("WEBLOX_PRESENT_MODE");
+    if (mode && !strcmp(mode, "immediate"))
+      c.presentMode = WGPUPresentMode_Immediate;
+    else if (mode && !strcmp(mode, "fifo"))
+      c.presentMode = WGPUPresentMode_Fifo;
+    if (mode) fprintf(stderr, "[gpu] present mode %s -> %d\n", mode,
+                      (int)c.presentMode);
+  }
   /* The debug readback copies the presented image back to a host buffer.  A
    * surface texture only exposes CopySrc when it is configured with it. */
   if (getenv("WEBLOX_GPU_READBACK")) c.usage |= WGPUTextureUsage_CopySrc;
@@ -1168,7 +1204,17 @@ static u32 gpu_new_shader(WGPUDevice dev, u32 desc, u32 want) {
   wgsl.code = code_buf;
   d.nextInChain = (const WGPUChainedStruct*)&wgsl;
 #endif
-  return gpu_put(wgpuDeviceCreateShaderModule(dev, &d), want);
+#if defined(WEBLOX_HAVE_SDL3)
+  const u64 shader_start = SDL_GetTicksNS();
+#endif
+  WGPUShaderModule module = wgpuDeviceCreateShaderModule(dev, &d);
+#if defined(WEBLOX_HAVE_SDL3)
+  const u64 shader_ns = SDL_GetTicksNS() - shader_start;
+  if (getenv("WC_STALL_LOG") && shader_ns > 50000000ull)
+    fprintf(stderr, "[slow] shader-module %.0f ms bytes=%zu\n",
+            (double)shader_ns / 1000000.0, code_len);
+#endif
+  return gpu_put(module, want);
 }
 #endif
 
@@ -1309,7 +1355,17 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   if (!strcmp(n, "DeviceCreateRenderPipeline")) {
     if (!dev) { gpu_log_once("DeviceCreateRenderPipeline (no device)"); return 0; }
     WGPURenderPipelineDescriptor d = gpu_render_pipeline_desc(a1);
-    u32 h = gpu_wrapped_at(wgpuDeviceCreateRenderPipeline(dev, &d),
+#if defined(WEBLOX_HAVE_SDL3)
+    const u64 pipe_start = SDL_GetTicksNS();
+#endif
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(dev, &d);
+#if defined(WEBLOX_HAVE_SDL3)
+    const u64 pipe_ns = SDL_GetTicksNS() - pipe_start;
+    if (getenv("WC_STALL_LOG") && pipe_ns > 50000000ull)
+      fprintf(stderr, "[slow] render-pipeline %.0f ms\n",
+              (double)pipe_ns / 1000000.0);
+#endif
+    u32 h = gpu_wrapped_at(pipe,
                            w2c_WebClient_emwgpuCreateRenderPipeline,
                            (name[0] == 'e') ? a2 : 0, name[0] == 'e');
     if (h) ++g_pipelines;
@@ -1326,7 +1382,17 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
               a1, g_u32(a1 + 20), g_u32(a1 + 24), g_u32(a1 + 28),
               g_u32(a1 + 32), g_u32(a1 + 36));
     }
-    u32 h = gpu_wrapped_at(wgpuDeviceCreateComputePipeline(dev, &d),
+#if defined(WEBLOX_HAVE_SDL3)
+    const u64 cpipe_start = SDL_GetTicksNS();
+#endif
+    WGPUComputePipeline cpipe = wgpuDeviceCreateComputePipeline(dev, &d);
+#if defined(WEBLOX_HAVE_SDL3)
+    const u64 cpipe_ns = SDL_GetTicksNS() - cpipe_start;
+    if (getenv("WC_STALL_LOG") && cpipe_ns > 50000000ull)
+      fprintf(stderr, "[slow] compute-pipeline %.0f ms\n",
+              (double)cpipe_ns / 1000000.0);
+#endif
+    u32 h = gpu_wrapped_at(cpipe,
                            w2c_WebClient_emwgpuCreateComputePipeline,
                            (name[0] == 'e') ? a2 : 0, name[0] == 'e');
     if (h) ++g_pipelines;
@@ -1464,7 +1530,16 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     if (count > 64) count = 64;
     for (u32 i = 0; i < count; ++i)
       list[i] = (WGPUCommandBuffer)gpu_get(g_u32(ptr + i * 4));
+#if defined(WEBLOX_HAVE_SDL3)
+    const u64 submit_start = SDL_GetTicksNS();
     wgpuQueueSubmit(q, count, list);
+    const u64 submit_ns = SDL_GetTicksNS() - submit_start;
+    if (getenv("WC_STALL_LOG") && submit_ns > 250000000ull)
+      fprintf(stderr, "[stall] QueueSubmit %.0f ms count=%u\n",
+              (double)submit_ns / 1000000.0, count);
+#else
+    wgpuQueueSubmit(q, count, list);
+#endif
     if (count) ++g_submits;
     return 0;
   }
@@ -1491,7 +1566,19 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     layout.rowsPerImage = g_u32((u32)args[4] + 12);
     WGPUExtent3D extent;
     gpu_extent3d(a5, &extent);
-    if (src) wgpuQueueWriteTexture(q, &dst, src, (size_t)args[3], &layout, &extent);
+    if (src) {
+#if defined(WEBLOX_HAVE_SDL3)
+      const u64 write_start = SDL_GetTicksNS();
+      wgpuQueueWriteTexture(q, &dst, src, (size_t)args[3], &layout, &extent);
+      const u64 write_ns = SDL_GetTicksNS() - write_start;
+      if (getenv("WC_STALL_LOG") && write_ns > 250000000ull)
+        fprintf(stderr, "[stall] QueueWriteTexture %.0f ms bytes=%llu\n",
+                (double)write_ns / 1000000.0,
+                (unsigned long long)args[3]);
+#else
+      wgpuQueueWriteTexture(q, &dst, src, (size_t)args[3], &layout, &extent);
+#endif
+    }
     return 0;
   }
   if (!strcmp(n, "SurfaceConfigure")) {
@@ -1967,7 +2054,16 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   if (!g_surface) return;
   WGPUSurfaceTexture st;
   memset(&st, 0, sizeof st);
+#if defined(WEBLOX_HAVE_SDL3)
+  const u64 acquire_start = SDL_GetTicksNS();
+#endif
   wgpuSurfaceGetCurrentTexture((WGPUSurface)g_surface, &st);
+#if defined(WEBLOX_HAVE_SDL3)
+  const u64 acquire_ns = SDL_GetTicksNS() - acquire_start;
+  if (getenv("WC_STALL_LOG") && acquire_ns > 250000000ull)
+    fprintf(stderr, "[stall] surface acquire %.0f ms status=%d\n",
+            (double)acquire_ns / 1000000.0, (int)st.status);
+#endif
 #if defined(WGPU_STRLEN)
   if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
       st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
@@ -2023,8 +2119,14 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   to.aspect = WGPUTextureAspect_All;
   wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &extent);
   WGPUCommandBuffer copy = wgpuCommandEncoderFinish(enc, NULL);
+#if defined(WEBLOX_HAVE_SDL3)
+  const u64 submit_start = SDL_GetTicksNS();
+#endif
   wgpuQueueSubmit(g_queue, 1, &cmd);
   if (copy) wgpuQueueSubmit(g_queue, 1, &copy);
+#if defined(WEBLOX_HAVE_SDL3)
+  const u64 submit_ns = SDL_GetTicksNS() - submit_start;
+#endif
   {
     static int desc_logged = 0;
     if (!desc_logged) {
@@ -2037,7 +2139,18 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   }
   gpu_probe_texture(src);
   gpu_probe_texture_tagged(st.texture, "surface");
+#if defined(WEBLOX_HAVE_SDL3)
+  const u64 present_start = SDL_GetTicksNS();
+#endif
   wgpuSurfacePresent((WGPUSurface)g_surface);
+#if defined(WEBLOX_HAVE_SDL3)
+  const u64 present_ns = SDL_GetTicksNS() - present_start;
+  if (getenv("WC_STALL_LOG") &&
+      (submit_ns > 250000000ull || present_ns > 250000000ull))
+    fprintf(stderr, "[stall] gpu submit %.0f ms present %.0f ms\n",
+            (double)submit_ns / 1000000.0,
+            (double)present_ns / 1000000.0);
+#endif
   ++g_presents;
   if (copy) wgpuCommandBufferRelease(copy);
   wgpuCommandEncoderRelease(enc);

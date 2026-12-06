@@ -1,14 +1,19 @@
 // Port of v3-wasm2c/http.c to the clean C11 host.  libcurl replaces the
 // spawned curl process; yyjson replaces the hand-rolled join-patch scanner.
 //
-// The request is still synchronous (curl_easy_perform), but completion
-// callbacks are *queued* here and delivered by weblox_http_pump(), matching the
-// asynchronous XHR shape the guest expects.
+// Requests run on one process-wide CURLM* served by a single I/O thread.  A
+// caller inside a fibre parks until its job completes; a caller on the native
+// host stack waits on the condition.  emscripten_fetch completions are queued
+// here and delivered by weblox_http_pump(), matching the asynchronous XHR shape
+// the guest expects.
 #include "http.h"
 #include "guest.h"
 #include "fs.h"
 #include "ua.h"
 #include "webtransport.h"
+#ifdef WEBLOX_HAVE_SDL3
+#include "fibers.h"
+#endif
 
 #include <curl/curl.h>
 #include <yyjson.h>
@@ -70,6 +75,15 @@ enum weblox_fetch_layout {
  * completion is a response the guest waits for forever. */
 #define MAX_CBS      (64u << 10)
 #define MAX_GHDRS    128
+/* Bound how many transfers one process keeps in flight.  The engine can file
+ * hundreds of fetches in a burst; a browser caps connections per host too, and
+ * an unbounded set here would hold every response body in host memory at once.
+ * Extra jobs stay in the pending queue and start as slots free. */
+#define HTTP_MAX_ACTIVE 12u
+/* Finish at most this many jobs per pump.  One pump runs inside a single
+ * engine turn, so draining a 100-job burst in one turn would copy every body
+ * into guest memory before the next frame.  The queue keeps the rest. */
+#define HTTP_FINISH_BUDGET 8
 
 // All guest reads/writes funnel through guest.h's guest_ptr().  These small
 // wrappers only add the width conversions the ABI needs.
@@ -121,17 +135,15 @@ static int http_thread_log(void) {
 }
 
 /* ------------------------------------------------------ curl lifecycle ---
- * libcurl keeps its DNS cache and connection pool on the easy handle, not in
- * the process.  Creating a fresh handle per request therefore pays a resolve +
- * TCP + TLS handshake every time.  Measured 2026-12-06 on a Crossroads join:
- * 582 asset GETs in ~8 minutes (~1.4/s), every one on a new connection.
- *
- * One handle per thread, reset between requests, keeps the pool: the same
- * thread reuses a keep-alive connection to fts.rbxcdn.com and
- * contentdelivery.roblox.com.  `WC_HTTP_FRESH=1` restores the per-request
- * handle so the two paths can be compared from one binary. */
-static WEBLOX_TLS CURL* g_easy;
-
+ * All requests are owned by one process-wide curl multi handle and driven by
+ * one I/O thread.  libcurl keeps its DNS cache, its TLS session cache and its
+ * connection pool on the multi handle, so every request -- join, preload,
+ * texture, mesh, POST -- reuses the same connections.  A multi handle also
+ * lets several transfers be in flight at once, which is the browser's fetch
+ * shape: `emscripten_start_fetch` returns immediately instead of performing
+ * the transfer on the engine's thread.  `WC_HTTP_FRESH=1` asks each easy
+ * handle to discard its connection, so an A/B from one binary is still
+ * possible. */
 static void curl_global_once(void) { curl_global_init(CURL_GLOBAL_ALL); }
 
 #if defined(_WIN32)
@@ -151,22 +163,16 @@ static pthread_once_t g_curl_once = PTHREAD_ONCE_INIT;
 static void curl_ensure(void) { pthread_once(&g_curl_once, curl_global_once); }
 #endif
 
-static CURL* easy_begin(void) {
+// A direct easy handle for the two host-only paths that need options the job
+// pool does not model (the optional cookie-jar bootstrap and the join
+// prefetch's share handle).  They run before the event loop, so performing on
+// the caller's thread is the same as before the job pool existed.
+static CURL* http_direct_begin(void) {
   curl_ensure();
-  if (getenv("WC_HTTP_FRESH")) return curl_easy_init();
-  CURL* curl = g_easy;
-  if (!curl) {
-    curl = curl_easy_init();
-    g_easy = curl;
-  } else {
-    curl_easy_reset(curl);
-  }
-  return curl;
+  return curl_easy_init();
 }
-
-// Clean up only a handle that is not this thread's cached one.
-static void easy_end(CURL* curl) {
-  if (curl && curl != g_easy) curl_easy_cleanup(curl);
+static void http_direct_end(CURL* curl) {
+  if (curl) curl_easy_cleanup(curl);
 }
 
 // Monotonic milliseconds for the fetch timing below.
@@ -315,7 +321,10 @@ static int call_table_index(w2c_WebClient* inst, u32 fetch, u32 index) {
   return 1;
 }
 
+static int http_finish_jobs(w2c_WebClient* inst);
+
 int weblox_http_pump(w2c_WebClient* inst) {
+  const int completed = http_finish_jobs(inst);
   cb_t item;
   while (cb_pop(&item)) {
     if (http_thread_log())
@@ -327,7 +336,7 @@ int weblox_http_pump(w2c_WebClient* inst) {
     }
     if (call_table_index(inst, item.fetch, item.index)) return 1;
   }
-  return 0;
+  return completed;
 }
 
 // ------------------------------------------------------------ curl buffers --
@@ -372,6 +381,339 @@ static size_t curl_write(char* ptr, size_t size, size_t nmemb, void* userdata) {
   buf_t* b = (buf_t*)userdata;
   size_t n = size * nmemb;
   return buf_append(b, ptr, n) ? n : 0;
+}
+
+/* ------------------------------------------------------------- fetch jobs ---
+ * A job is one transfer.  The caller builds the headers and copies any POST
+ * body, then files the job; the I/O thread owns the curl multi and marks the
+ * job done; the thread that filed it decides what the result means.  Keeping
+ * the guest-memory writes on the owner thread is what makes the disk cache,
+ * the fetch object and the completion ring thread-local in exactly the same
+ * way they were when the transfer was synchronous. */
+typedef struct http_job http_job;
+struct http_job {
+  http_job* next;             /* owner thread's live list */
+  http_job* pending_next;     /* I/O thread's submission queue */
+  CURL* easy;
+  struct curl_slist* headers;
+  char* method;
+  char* url;
+  buf_t request_body;         /* POST copy; guest memory may change */
+  buf_t out;                  /* response body */
+  buf_t resp_headers;
+  int capture_headers;
+  u32 fetch;                  /* start_fetch object, 0 for blocking GET */
+  u32 cb_ready, cb_ok, cb_err;
+  int is_join;
+  int canceled;
+  int done;
+  int parked;
+  int active;
+  void* fiber;                /* parked fibre waiting for this job */
+  long code;
+  CURLcode rc;
+  double started_ms;
+};
+
+#if defined(_WIN32)
+static CRITICAL_SECTION g_job_lock;
+static CONDITION_VARIABLE g_job_cond;
+static CONDITION_VARIABLE g_job_io_cond;
+static INIT_ONCE g_job_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK job_once_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+  (void)once;
+  (void)param;
+  (void)ctx;
+  InitializeCriticalSection(&g_job_lock);
+  InitializeConditionVariable(&g_job_cond);
+  InitializeConditionVariable(&g_job_io_cond);
+  return TRUE;
+}
+static void job_init(void) {
+  InitOnceExecuteOnce(&g_job_once, job_once_cb, NULL, NULL);
+}
+static void job_lock(void) { EnterCriticalSection(&g_job_lock); }
+static void job_unlock(void) { LeaveCriticalSection(&g_job_lock); }
+static void job_wait(void) {
+  SleepConditionVariableCS(&g_job_cond, &g_job_lock, INFINITE);
+}
+static void job_wait_io(void) {
+  SleepConditionVariableCS(&g_job_io_cond, &g_job_lock, INFINITE);
+}
+static void job_signal(void) { WakeAllConditionVariable(&g_job_cond); }
+static void job_signal_io(void) { WakeAllConditionVariable(&g_job_io_cond); }
+#else
+static pthread_mutex_t g_job_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_job_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_job_io_cond = PTHREAD_COND_INITIALIZER;
+static void job_init(void) {}
+static void job_lock(void) { pthread_mutex_lock(&g_job_lock); }
+static void job_unlock(void) { pthread_mutex_unlock(&g_job_lock); }
+static void job_wait(void) { pthread_cond_wait(&g_job_cond, &g_job_lock); }
+static void job_wait_io(void) { pthread_cond_wait(&g_job_io_cond, &g_job_lock); }
+static void job_signal(void) { pthread_cond_broadcast(&g_job_cond); }
+static void job_signal_io(void) { pthread_cond_broadcast(&g_job_io_cond); }
+#endif
+
+static WEBLOX_TLS http_job* g_jobs;
+static http_job* g_pending_head;
+static http_job* g_pending_tail;
+static CURLM* g_multi;
+static int g_active_jobs;
+static int g_io_started;
+static int g_io_stop;
+
+static void http_io_main(void) {
+  job_init();
+  for (;;) {
+    job_lock();
+    while (!g_pending_head && g_active_jobs == 0 && !g_io_stop) job_wait_io();
+    if (g_io_stop) {
+      job_unlock();
+      break;
+    }
+    while (g_pending_head && g_active_jobs < HTTP_MAX_ACTIVE) {
+      http_job* job = g_pending_head;
+      g_pending_head = job->pending_next;
+      job->pending_next = NULL;
+      if (!g_multi) g_multi = curl_multi_init();
+      if (!g_multi ||
+          curl_multi_add_handle(g_multi, job->easy) != CURLM_OK) {
+        job->code = 0;
+        job->rc = CURLE_FAILED_INIT;
+        job->done = 1;
+        job_signal();
+        continue;
+      }
+      job->active = 1;
+      ++g_active_jobs;
+    }
+    if (!g_pending_head) g_pending_tail = NULL;
+    job_unlock();
+
+    if (!g_multi) continue;
+    int running = 0;
+    curl_multi_perform(g_multi, &running);
+    for (;;) {
+      int queued = 0;
+      CURLMsg* msg = curl_multi_info_read(g_multi, &queued);
+      if (!msg) break;
+      if (msg->msg != CURLMSG_DONE) continue;
+      http_job* job = NULL;
+      curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, (char**)&job);
+      long code = 0;
+      curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &code);
+      curl_multi_remove_handle(g_multi, msg->easy_handle);
+      curl_easy_cleanup(msg->easy_handle);
+      if (!job) continue;
+      job_lock();
+      job->easy = NULL;
+      job->code = code;
+      job->rc = msg->data.result;
+      job->done = 1;
+      if (job->active) {
+        job->active = 0;
+        --g_active_jobs;
+      }
+      job_signal();
+      job_unlock();
+    }
+    // Woken by traffic immediately; the 10 ms cap bounds the delay for a job
+    // filed while the multi is already busy.
+    curl_multi_poll(g_multi, NULL, 0, 10, NULL);
+  }
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI http_io_main_win(LPVOID arg) {
+  (void)arg;
+  http_io_main();
+  return 0;
+}
+static int http_io_start_thread(void) {
+  HANDLE thread = CreateThread(NULL, 0, http_io_main_win, NULL, 0, NULL);
+  if (!thread) return 0;
+  CloseHandle(thread);
+  return 1;
+}
+#else
+static void* http_io_main_posix(void* arg) {
+  (void)arg;
+  http_io_main();
+  return NULL;
+}
+static int http_io_start_thread(void) {
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, http_io_main_posix, NULL) != 0) return 0;
+  pthread_detach(thread);
+  return 1;
+}
+#endif
+
+static http_job* http_job_create(const char* url, const char* method,
+                                 struct curl_slist* headers, const void* body,
+                                 size_t body_len, size_t max_bytes,
+                                 int capture_headers, int fail_on_error) {
+  curl_ensure();
+  http_job* job = (http_job*)calloc(1, sizeof *job);
+  if (!job) {
+    if (headers) curl_slist_free_all(headers);
+    return NULL;
+  }
+  job->headers = headers;
+  job->method = dup_str(method && *method ? method : "GET");
+  job->url = dup_str(url);
+  job->capture_headers = capture_headers;
+  job->out.limit = max_bytes ? max_bytes : MAX_BODY;
+  job->resp_headers.limit = MAX_BODY;
+  job->started_ms = now_ms();
+  if (body && body_len) {
+    job->request_body.data = (char*)malloc(body_len);
+    if (job->request_body.data) {
+      memcpy(job->request_body.data, body, body_len);
+      job->request_body.len = body_len;
+      job->request_body.cap = body_len;
+      job->request_body.limit = body_len;
+    }
+  }
+  job->easy = curl_easy_init();
+  if (!job->easy || !job->url || !job->method) {
+    if (job->easy) curl_easy_cleanup(job->easy);
+    if (job->headers) curl_slist_free_all(job->headers);
+    free(job->method);
+    free(job->url);
+    free(job->request_body.data);
+    free(job);
+    return NULL;
+  }
+  CURL* c = job->easy;
+  curl_easy_setopt(c, CURLOPT_URL, job->url);
+  curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(c, CURLOPT_FAILONERROR, fail_on_error ? 1L : 0L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, job->method);
+  curl_easy_setopt(c, CURLOPT_USERAGENT, weblox_user_agent());
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_write);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &job->out);
+  curl_easy_setopt(c, CURLOPT_PRIVATE, job);
+  if (job->headers) curl_easy_setopt(c, CURLOPT_HTTPHEADER, job->headers);
+  if (job->request_body.data) {
+    curl_easy_setopt(c, CURLOPT_POSTFIELDS, job->request_body.data);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE_LARGE,
+                     (curl_off_t)job->request_body.len);
+  }
+  if (capture_headers) {
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, curl_write);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &job->resp_headers);
+  }
+  if (getenv("WC_HTTP_FRESH")) {
+    curl_easy_setopt(c, CURLOPT_FORBID_REUSE, 1L);
+    curl_easy_setopt(c, CURLOPT_FRESH_CONNECT, 1L);
+  }
+  return job;
+}
+
+static void http_job_free(http_job* job) {
+  if (!job) return;
+  if (job->easy) curl_easy_cleanup(job->easy);
+  if (job->headers) curl_slist_free_all(job->headers);
+  free(job->method);
+  free(job->url);
+  free(job->request_body.data);
+  free(job->out.data);
+  free(job->resp_headers.data);
+  free(job);
+}
+
+static void http_job_unlink(http_job* job) {
+  http_job** link = &g_jobs;
+  while (*link && *link != job) link = &(*link)->next;
+  if (*link) *link = job->next;
+}
+
+static void http_job_submit(http_job* job) {
+  job_init();
+  job->next = g_jobs;
+  g_jobs = job;
+  job_lock();
+  if (!g_io_started) {
+    g_io_started = 1;
+    if (!http_io_start_thread()) {
+      g_io_started = 0;
+      job->rc = CURLE_FAILED_INIT;
+      job->done = 1;
+      job_signal();
+      job_unlock();
+      return;
+    }
+  }
+  if (g_pending_tail)
+    g_pending_tail->pending_next = job;
+  else
+    g_pending_head = job;
+  g_pending_tail = job;
+  job_signal_io();
+  job_unlock();
+}
+
+static _Atomic unsigned long g_http_parks;
+static _Atomic unsigned long g_http_blocks;
+
+void weblox_http_stats(unsigned long* parks, unsigned long* blocks) {
+  if (parks) *parks = atomic_load(&g_http_parks);
+  if (blocks) *blocks = atomic_load(&g_http_blocks);
+}
+
+static void http_job_wait(http_job* job) {
+  if (!job) return;
+  static WEBLOX_TLS int park_logged;
+  int suspended = 0;
+#ifdef WEBLOX_HAVE_SDL3
+  // Inside a fibre there is a stack to suspend, so the frame does not block:
+  // the host pump resumes it when the I/O thread marks the job done.  On the
+  // native host stack (join prefetch, prepare) there is nothing to suspend and
+  // the caller waits on the condition instead.
+  if (!weblox_fiber_on_host_stack() && weblox_fiber_current_handle()) {
+    job_lock();
+    if (!job->done) {
+      job->parked = 1;
+      job->fiber = weblox_fiber_current_handle();
+    }
+    job_unlock();
+    if (job->parked) {
+      suspended = 1;
+      atomic_fetch_add(&g_http_parks, 1);
+      if (!park_logged) {
+        park_logged = 1;
+        fprintf(stderr, "[http] suspending a fibre for %s\n", job->url);
+      }
+      weblox_fiber_park();
+      job_lock();
+      job->parked = 0;
+      job_unlock();
+    }
+  }
+#endif
+  if (!suspended) {
+    // Only count a real block: the loop below is also the finish path for a
+    // job that was already done before this call.
+    job_lock();
+    if (!job->done) atomic_fetch_add(&g_http_blocks, 1);
+    job_unlock();
+  }
+  job_lock();
+  while (!job->done) job_wait();
+  job_unlock();
+}
+
+// Mark in-flight jobs for a fetch object that the guest is freeing.  The I/O
+// thread still owns the transfer; the owner thread drops the result when it
+// completes (the guest may reuse the address immediately).
+static void http_job_cancel(u32 fetch) {
+  for (http_job* job = g_jobs; job; job = job->next)
+    if (job->fetch == fetch) job->canceled = 1;
 }
 
 // ------------------------------------------------------------------ cookie --
@@ -742,7 +1084,7 @@ static size_t jar_sink(char* ptr, size_t size, size_t nmemb, void* userdata) {
 // Seed the share with `.ROBLOSECURITY` and let www.roblox.com set the rest.
 static int cookie_jar_bootstrap(const char* cookie) {
   if (!cookie || !*cookie) return -1;
-  CURL* curl = easy_begin();
+  CURL* curl = http_direct_begin();
   if (!curl) return -1;
   cookie_share_enable(curl);
   const char* value = cookie;
@@ -758,13 +1100,13 @@ static int cookie_jar_bootstrap(const char* cookie) {
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, jar_sink);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
   CURLcode rc = curl_easy_perform(curl);
-  easy_end(curl);
+  http_direct_end(curl);
   if (rc != CURLE_OK) {
     fprintf(stderr, "[http] cookie jar bootstrap: %s\n", curl_easy_strerror(rc));
     return -1;
   }
   struct curl_slist* cookies = NULL;
-  CURL* list = easy_begin();
+  CURL* list = http_direct_begin();
   if (list) {
     cookie_share_enable(list);
     curl_easy_getinfo(list, CURLINFO_COOKIELIST, &cookies);
@@ -772,7 +1114,7 @@ static int cookie_jar_bootstrap(const char* cookie) {
     for (struct curl_slist* c = cookies; c; c = c->next) ++n;
     fprintf(stderr, "[http] cookie jar: %d cookie(s)\n", n);
     curl_slist_free_all(cookies);
-    easy_end(list);
+    http_direct_end(list);
   }
   return 0;
 }
@@ -893,7 +1235,7 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
         (long long)place, id1, id2);
     if (body_len <= 0 || (size_t)body_len >= sizeof body) return -1;
 
-    CURL* curl = easy_begin();
+    CURL* curl = http_direct_begin();
     if (!curl) return -1;
     if (getenv("WC_COOKIE_JAR")) {
       static int bootstrapped;
@@ -942,7 +1284,7 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
     reply.data = (char*)malloc(reply.cap);
     if (!reply.data) {
       curl_slist_free_all(list);
-      easy_end(curl);
+      http_direct_end(curl);
       return -1;
     }
     reply.data[0] = 0;
@@ -973,7 +1315,7 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
     CURLcode rc = curl_easy_perform(curl);
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    easy_end(curl);
+    http_direct_end(curl);
     curl_slist_free_all(list);
     if (rc != CURLE_OK || reply.overflow || !reply.data) {
       fprintf(stderr, "[http] gamejoin attempt %d failed (%d)\n", attempt + 1,
@@ -1076,9 +1418,6 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out,
   *out_len = 0;
   if (!url || !*url) return -1;
   const double started = now_ms();
-  CURL* curl = easy_begin();
-  if (!curl) return -1;
-  buf_t body = {NULL, 0, 0, max_bytes ? max_bytes : MAX_BODY, 0};
   struct curl_slist* list = NULL;
   const int roblox = host_is(url, "roblox.com") || strstr(url, ".roblox.com") ||
                      host_is(url, "rbxcdn.com") || strstr(url, ".rbxcdn.com");
@@ -1105,32 +1444,28 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out,
     if (next) list = next;
     next = curl_slist_append(list, "Referer: https://www.roblox.com/");
     if (next) list = next;
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
   }
-  curl_easy_setopt(curl, CURLOPT_URL, url);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, weblox_user_agent());
-  // The browser fetch() hands the engine decoded bytes; without this libcurl
-  // returned the raw gzip stream and image decoders failed with
-  // `Failed to resolve texture format | 1f 8b 08 ...` (measured 2026-12-04).
-  curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
-  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-  CURLcode rc = curl_easy_perform(curl);
-  if (list) curl_slist_free_all(list);
-  easy_end(curl);
-  if (rc != CURLE_OK || body.overflow || !body.data) {
-    fprintf(stderr, "[http] GET %s failed (%d)\n", url, (int)rc);
-    free(body.data);
+  http_job* job = http_job_create(url, "GET", list, NULL, 0,
+                                  max_bytes ? max_bytes : MAX_BODY, 0, 1);
+  if (!job) {
+    fprintf(stderr, "[http] GET %s: job create failed\n", url);
     return -1;
   }
-  fprintf(stderr, "[http] GET %s -> %zu bytes in %.0f ms\n", url, body.len,
-          now_ms() - started);
-  *out = body.data;
-  *out_len = body.len;
+  http_job_submit(job);
+  http_job_wait(job);
+  if (job->rc != CURLE_OK || job->out.overflow || !job->out.data) {
+    fprintf(stderr, "[http] GET %s failed (%d)\n", url, (int)job->rc);
+    http_job_unlink(job);
+    http_job_free(job);
+    return -1;
+  }
+  fprintf(stderr, "[http] GET %s -> %zu bytes in %.0f ms\n", url,
+          job->out.len, now_ms() - started);
+  *out = job->out.data;
+  *out_len = job->out.len;
+  job->out.data = NULL;
+  http_job_unlink(job);
+  http_job_free(job);
   return 0;
 }
 
@@ -1194,6 +1529,96 @@ static void finish_fetch(u32 fetch, u32 data, size_t len, long code,
   cb_push(fetch, (code >= 200 && code < 300) ? cb_ok : cb_err);
 }
 
+/* Run on the thread that filed each job.  A finished start_fetch job becomes a
+ * guest fetch object here (guest allocator, header table and completion ring
+ * are all thread-local); a finished blocking GET belongs to a fibre that is
+ * parked inside weblox_http_get(), so resume that fibre and let it copy the
+ * bytes.  Jobs still in flight, or owned by a blocking waiter, are untouched. */
+static int http_finish_jobs(w2c_WebClient* inst) {
+  int did = 0;
+  int budget = HTTP_FINISH_BUDGET;
+  http_job* job = g_jobs;
+  while (job && budget > 0) {
+    http_job* next = job->next;
+    int done;
+    job_lock();
+    done = job->done;
+    job_unlock();
+    if (!done) {
+      job = next;
+      continue;
+    }
+    if (job->canceled) {
+      http_job_unlink(job);
+      http_job_free(job);
+      did = 1;
+      --budget;
+      job = next;
+      continue;
+    }
+    if (job->fetch) {
+      http_job_unlink(job);
+      if (guest_ptr(job->fetch, FETCH_ATTR + ATTR_SIZE + 4)) {
+        if (job->is_join && job->code >= 200 && job->code < 300 &&
+            job->out.data) {
+          size_t patched_len = 0;
+          char* patched = patch_join(job->out.data, job->out.len, &patched_len);
+          if (patched) {
+            free(job->out.data);
+            job->out.data = patched;
+            job->out.len = patched_len;
+            fprintf(stderr, "[http] injected gameFqdn %s\n", g_last_fqdn);
+          }
+        }
+        if (job->out.data && job->code == 200 &&
+            str_equal_ci(job->method, "GET"))
+          weblox_fetch_cache_put(job->url, job->out.data, job->out.len,
+                                 job->resp_headers.data);
+        long code = job->code;
+        if (job->rc != CURLE_OK && !job->out.data) code = 0;
+        u32 data = 0;
+        if (job->out.data && job->out.len && weblox_instance) {
+          data = w2c_WebClient_malloc(weblox_instance, (u32)job->out.len);
+          if (data) {
+            unsigned char* dst = guest_ptr(data, job->out.len);
+            if (dst)
+              memcpy(dst, job->out.data, job->out.len);
+            else
+              data = 0;
+          }
+        }
+        fprintf(stderr, "[http] -> %ld %zu bytes in %.0f ms\n", code,
+                job->out.len, now_ms() - job->started_ms);
+        finish_fetch(job->fetch, data, job->out.data ? job->out.len : 0, code,
+                     job->resp_headers.data, job->cb_ready, job->cb_ok,
+                     job->cb_err);
+        did = 1;
+        --budget;
+      } else {
+        fprintf(stderr, "[http] dropping completion for stale fetch %u\n",
+                job->fetch);
+        --budget;
+      }
+      http_job_free(job);
+      job = next;
+      continue;
+    }
+    if (job->parked) {
+      http_job_unlink(job);
+      job->parked = 0;
+#ifdef WEBLOX_HAVE_SDL3
+      weblox_fiber_resume_parked(job->fiber, 0);
+#endif
+      did = 1;
+      --budget;
+      job = next;
+      continue;
+    }
+    job = next;
+  }
+  return did;
+}
+
 void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
   (void)env;
   u32 attr = fetch + FETCH_ATTR;
@@ -1232,15 +1657,6 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
       free(cached_headers);
       return;
     }
-  }
-
-  const double started = now_ms();
-  CURL* curl = easy_begin();
-  if (!curl) {
-    fprintf(stderr, "[http] curl init failed\n");
-    hdr_set(fetch, NULL);
-    cb_push(fetch, cb_err);
-    return;
   }
 
   struct curl_slist* list = NULL;
@@ -1312,77 +1728,39 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
   }
 #undef ADD_OWNED
 
-  buf_t body = {NULL, 0, 0, MAX_BODY, 0};
-  buf_t headers = {NULL, 0, 0, MAX_BODY, 0};
-  curl_easy_setopt(curl, CURLOPT_URL, url);
-  curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
-  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-  curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curl_write);
-  curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
-  if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, weblox_user_agent());
-
   u32 bodyp = gu32(attr + ATTR_BODY);
   u32 bodylen = gu32(attr + ATTR_SIZE);
+  const unsigned char* bytes = NULL;
   if (bodyp && bodylen) {
-    const unsigned char* bytes = guest_ptr(bodyp, bodylen);
-    if (bytes) {
-      curl_easy_setopt(curl, CURLOPT_POSTFIELDS, bytes);
-      curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)bodylen);
-    } else {
+    bytes = guest_ptr(bodyp, bodylen);
+    if (!bytes)
       fprintf(stderr, "[http] invalid request body %u/%u\n", bodyp, bodylen);
-    }
   }
 
-  CURLcode rc = curl_easy_perform(curl);
-  long code = 0;
-  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-  easy_end(curl);
-  if (list) curl_slist_free_all(list);
+  http_job* job = http_job_create(url, method, list, bytes,
+                                  bytes ? (size_t)bodylen : 0, MAX_BODY, 1, 0);
   for (int i = 0; i < owned_count; ++i) free(owned[i]);
-
-  if (rc != CURLE_OK && !body.data) code = 0;
-  if (body.data && code >= 200 && code < 300 && is_join) {
-    size_t patched_len = 0;
-    char* patched = patch_join(body.data, body.len, &patched_len);
-    if (patched) {
-      free(body.data);
-      body.data = patched;
-      body.len = patched_len;
-      fprintf(stderr, "[http] injected gameFqdn %s\n", g_last_fqdn);
-    }
+  if (!job) {
+    fprintf(stderr, "[http] fetch job create failed\n");
+    hdr_set(fetch, NULL);
+    cb_push(fetch, cb_err);
+    return;
   }
-
-  if (body.data && code == 200 && str_equal_ci(method, "GET"))
-    weblox_fetch_cache_put(url, body.data, body.len, headers.data);
-
-  u32 data = 0;
-  if (body.data && body.len && weblox_instance) {
-    data = w2c_WebClient_malloc(weblox_instance, (u32)body.len);
-    if (data) {
-      unsigned char* dst = guest_ptr(data, body.len);
-      if (dst) memcpy(dst, body.data, body.len);
-      else data = 0;
-    }
-  }
-  fprintf(stderr, "[http] -> %ld %zu bytes in %.0f ms\n", code, body.len,
-          now_ms() - started);
-
-  // XHR never invokes its handlers inline; the host event loop pumps them.
-  finish_fetch(fetch, data, body.data ? body.len : 0, code, headers.data,
-               cb_ready, cb_ok, cb_err);
-  free(headers.data);
-  free(body.data);
+  job->fetch = fetch;
+  job->cb_ready = cb_ready;
+  job->cb_ok = cb_ok;
+  job->cb_err = cb_err;
+  job->is_join = is_join;
+  // XHR never invokes its handlers inline.  The I/O thread performs the
+  // transfer; weblox_http_pump() finishes it on this thread, which owns the
+  // guest fetch object, the header table and the completion ring.
+  http_job_submit(job);
 }
 
 void w2c_env_emscripten_fetch_free(struct w2c_env* env, u32 fetch) {
   (void)env;
   hdr_set(fetch, NULL);
+  http_job_cancel(fetch);
   weblox_http_drop(fetch);
 }
 

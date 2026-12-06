@@ -23,26 +23,38 @@ bridge is the JSPI import `rbx_futex_wait_main_jspi`. With JSPI/Asyncify an
 frame keeps running, many fetches stay in flight, and the caller resumes when
 the promise settles.
 
-## This host's shape
+## This host's shape (updated 2026-12-06)
 
-There is no JSPI and no Asyncify in the pinned `WC.h` (348 imports: 342 `env`
-functions + 6 WASI; `emscripten_has_asyncify` is JS glue, not an import), so
-every async import is a plain blocking C call:
+The pinned `WC.h` has no JSPI and no Asyncify import, but the host has a
+stack-switching mechanism of its own: the minicoro fibres already used for
+`rbx_futex_wait_main_jspi`. Since 2026-12-06 both fetch imports use it:
 
-- `js_fetch_file` → `weblox_http_get` → `curl_easy_perform`
-- `emscripten_start_fetch` → `curl_easy_perform`, with the completion queued and
-  pumped later by `weblox_http_pump`
+- `js_fetch_file` → `weblox_http_get`: the request is queued on one
+  process-wide `CURLM*` served by a single I/O thread, and the **calling fibre
+  parks** until the job completes. The host pump keeps running callbacks and
+  turns instead of sitting in `curl_easy_perform`.
+- `emscripten_start_fetch` queues a job and returns immediately; its completion
+  is delivered by `weblox_http_pump`, like a browser XHR task.
 
-The fetches themselves do run on engine worker threads. `gdb -p` samples during
-a join put one `weblox-worker` in `curl_multi_poll`/`poll` while thread 1 sat in
-`webgpu_present` (Dawn → `drmSyncobjTimelineWait`). The problem is not that main
-runs curl; it is that **the waiting is synchronous**. When main awaits a result
-the engine holds on a worker, it parks inside `main_loop_iteration`, and
-`weblox_deferred` will not start another turn while a turn root is parked (the
-2026-12-05 panic guard). No turn, no frame: the window keeps the last one.
+At most **12** transfers are active at once (`HTTP_MAX_ACTIVE`), and one pump
+finishes at most **8** completed jobs (`HTTP_FINISH_BUDGET`); extra requests
+wait in the pending queue. A call made on the native host stack (the join
+prefetch and `prepare`, before any fibre exists) still waits on a condition —
+there is no stack to suspend there.
 
-That is the mechanism behind "stuck on one frame, then it fixes itself": the
-freeze lasts as long as the awaited fetch.
+Measured 2026-12-06, place 1818, `build-local`:
+
+- Cold content cache (`WC_CONTENT=/tmp/wc-empty`), 30 s: joined,
+  `FETCHSTATS parks=78 blocks=1`, **63** `js_fetch_file` calls, **0** local
+  hits, 9 `[http] suspending a fibre` lines. The one block is the join prefetch.
+- Warm cache, 90 s: `FETCHSTATS parks=0 blocks=1`, `RUN_TURNS=558486`,
+  `presents=3079` — the warm join does not touch the network through this path.
+
+One limit remains: a fetch awaited **inside the single rAF turn** parks that
+turn root, and `weblox_deferred` still refuses to start another engine turn
+while a turn root is parked (the 2026-12-05 re-entrancy guard). The cold run's
+78 parks were on engine workers, not the turn; which imports can run on main in
+0.749 is not measured, so a main-thread asset await may still pause frames.
 
 ## What was wrong, and what it cost
 
@@ -123,7 +135,21 @@ was the trigger, not a bad join. The cached `.rbxm` itself was valid
 (`<roblox!`, 15,714,082 B). The preload is now all-or-nothing: unless both
 files are on disk, neither is staged and the engine fetches what it needs.
 
-### 6. The completion ring dropped 64 responses per join
+### 6. One `curl_easy_perform` per fetch (fixed 2026-12-06)
+
+Before the pool, every fetch import was a blocking C call on the calling
+thread: `js_fetch_file` → `weblox_http_get` → `curl_easy_perform`, and
+`emscripten_start_fetch` → `curl_easy_perform` with the completion queued for
+`weblox_http_pump`. `gdb -p` during a join put one worker in
+`curl_multi_poll`/`poll` while thread 1 sat in `webgpu_present`; the problem was
+not where curl ran but that **the waiting was synchronous**, one transfer per
+worker.
+
+Fix: one process-wide multi handle, one I/O thread, fibre parking (above). The
+cold-cache 30 s run that used to serialise its 63 asset fetches now reports
+`parks=78 blocks=1` and joins.
+
+### 7. The completion ring dropped 64 responses per join
 
 `MAX_CBS` was a fixed 64-entry thread-local ring. The join's asset burst
 overflowed it: **64** `completion queue full, dropping fetch=…` lines in a 45 s
@@ -133,17 +159,19 @@ for forever. The ring grows on demand now (cap 65,536 per thread); the same
 
 ## What still differs from Chrome
 
-- **No stackful suspension.** One fetch is in flight per calling thread instead
-  of many, so a scene with N assets takes N × latency to fill in even when the
-  bytes are small (1.1 MB across 109 responses measured in one 40 s run).
-- **A main-thread await parks the frame.** Chrome's event loop keeps rendering
-  while the promise is pending; here the turn root is suspended until the data
-  arrives.
-- A JS host would also reuse one HTTP/2 connection for many concurrent streams;
-  a blocking easy handle cannot.
+- The concurrency is **12 native transfers on one I/O thread**, not the
+  browser's per-origin HTTP/2/3 connection pool with the network process's own
+  scheduler. A 60 s join still made hundreds of small GETs; the disk cache is
+  what keeps most of them off the network.
+- Completion runs on the pump, not as a browser task on the JS event loop. A
+  fetch awaited from the single rAF turn still holds the next turn while its
+  root is parked (see the limit above); worker fetches do not.
+- Chrome's `presentBrowserFrame` never waits for the display. A native FIFO
+  surface did, for ~1 s at a time; the surface is now **Mailbox** by default
+  (measured in [`RENDERING.md`](RENDERING.md)).
 
-Closing that gap means implementing suspension for async imports (JSPI-style
-stack switching, or Asyncify in the engine build), not another cache.
+Stackful suspension is no longer the gap; it was closed by the fibre pool on
+2026-12-06.
 
 ## Reading `BENCH`
 

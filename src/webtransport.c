@@ -182,6 +182,12 @@ typedef struct {
   u32 npins;
   u32 ring_data, ring_head, ring_tail, ring_slot, ring_nslots;
   u32 dropped;
+  /* WebClient.js polls WebTransport.getStats() every `stats_ms` and reports
+   * smoothedRtt/minRtt/rttvar plus packet counters to the engine.  The
+   * engine's peer clock and network interpolation consume those samples; a
+   * host that never reports them leaves the clock at zero. */
+  u32 stats_interval_ms;
+  int64_t next_stats_ns;
   /* TCB of the thread whose realm called `connect_js`.  WebClient.js runs the
    * transport callbacks in that realm, which is the WasmRna worker, not
    * main; signals are queued there and its wait loop dispatches them. */
@@ -231,6 +237,9 @@ typedef struct {
   int connect_sent;
   int connect_status; /* HTTP/3 :status of the CONNECT response, -1 if absent */
   char draft[16];     /* sec-webtransport-http3-draft response, empty if absent */
+  /* WebTransport datagrams carry a one-byte transport prefix that the browser
+   * API hides (session id / quarter-stream id; 0 for this CONNECT stream). */
+  int datagram_prefix;
   unsigned char pkt[WT_PKT_LEN];
   struct sockaddr_storage local;
   socklen_t local_len;
@@ -281,6 +290,7 @@ typedef struct {
    * counters belong to the realm that called connect_js, and writing them from
    * main races with the engine's own tail updates. */
   int is_data;
+  f64 stats[16]; /* for rbx_wasm_rna_on_connection_stats */
   u32 ring_kind;
   u32 sid;
   unsigned char* data;
@@ -406,6 +416,46 @@ static void wt_signal_owner(wt_conn* c, const char* name, const u32* args,
       for (u32 i = 0; i < argc && i < 5; ++i) s->args[i] = args[i];
     } else {
       fprintf(stderr, "[wt] signal queue alloc failed: %s\n", name);
+    }
+    SDL_UnlockMutex(g_sig_lock);
+  }
+  weblox_mailbox_signal(c->owner);
+}
+
+/* WebClient.js: `rbx_wasm_rna_on_connection_stats` takes the connection id
+ * and sixteen doubles.  Send the same shape from the native QUIC counters so
+ * the engine's peer clock sees the RTT samples Chrome would give it. */
+static void wt_stats_call(w2c_WebClient* inst, u32 id, const f64* v) {
+  if (!inst) return;
+  weblox_embind_call(
+      inst, "rbx_wasm_rna_on_connection_stats", weblox_arg_i32((int32_t)id),
+      weblox_arg_f64(v[0]), weblox_arg_f64(v[1]), weblox_arg_f64(v[2]),
+      weblox_arg_f64(v[3]), weblox_arg_f64(v[4]), weblox_arg_f64(v[5]),
+      weblox_arg_f64(v[6]), weblox_arg_f64(v[7]), weblox_arg_f64(v[8]),
+      weblox_arg_f64(v[9]), weblox_arg_f64(v[10]), weblox_arg_f64(v[11]),
+      weblox_arg_f64(v[12]), weblox_arg_f64(v[13]), weblox_arg_f64(v[14]),
+      weblox_arg_f64(v[15]), WEBLOX_ARG_END);
+}
+
+static void wt_stats_signal(wt_conn* c, const f64* v) {
+  w2c_WebClient* inst = weblox_fiber_instance();
+  u32 self = inst ? w2c_WebClient_pthread_self(inst) : 0;
+  if (!c || !c->owner || self == c->owner) {
+    wt_stats_call(inst ? inst : g_wt_signal_inst, c ? c->id : 0, v);
+    return;
+  }
+  if (!g_sig_lock) g_sig_lock = SDL_CreateMutex();
+  if (g_sig_lock) {
+    SDL_LockMutex(g_sig_lock);
+    if (wt_sig_reserve()) {
+      wt_sig* s = &g_sigs[g_sig_count++];
+      s->owner = c->owner;
+      s->name = "rbx_wasm_rna_on_connection_stats";
+      s->argc = 1;
+      s->args[0] = c->id;
+      s->is_data = 0;
+      s->data = NULL;
+      memcpy(s->stats, v, sizeof s->stats);
     }
     SDL_UnlockMutex(g_sig_lock);
   }
@@ -625,6 +675,10 @@ void weblox_wt_dispatch_pending(void) {
     }
     if (strcmp(local[i].name, "rbx_wasm_rna_on_connect_success") == 0) {
       if (c && c->report_handshake) wt_signal_handshake(c);
+    }
+    if (strcmp(local[i].name, "rbx_wasm_rna_on_connection_stats") == 0) {
+      wt_stats_call(inst, local[i].args[0], local[i].stats);
+      continue;
     }
     wt_signal_embind(inst, local[i].name, local[i].args, local[i].argc);
   }
@@ -1197,12 +1251,39 @@ static int wt_recv_stream_data(ngtcp2_conn* conn, uint32_t flags,
   return 0;
 }
 
+/* `WC_WT_DGRAM_LOG=1` dumps the first 32 bytes of each datagram.  The engine
+ * parses its own RbxTransport header out of this payload, so a malformed or
+ * shifted byte here shows up as `onDatagramReceived. Error parsing datagram
+ * header` on the engine side. */
+static void wt_dgram_log(const char* dir, const uint8_t* data, size_t len) {
+  if (!getenv("WC_WT_DGRAM_LOG") || !data || !len) return;
+  char hex[3 * 32 + 1];
+  size_t n = len < 32 ? len : 32;
+  for (size_t i = 0; i < n; ++i) snprintf(hex + i * 3, 4, "%02x ", data[i]);
+  hex[n * 3] = '\0';
+  fprintf(stderr, "[wt] dgram %s %zu B %s\n", dir, len, hex);
+}
+
 static int wt_recv_datagram(ngtcp2_conn* conn, uint32_t flags,
                             const uint8_t* data, size_t datalen,
                             void* user_data) {
   (void)conn; (void)flags;
   wt_conn* c = (wt_conn*)user_data;
   fprintf(stderr, "[wt] datagram in %zu B\n", datalen);
+  wt_dgram_log("in", data, datalen);
+  if (c->datagram_prefix && datalen > 0) {
+    /* Chrome's `datagrams.readable` yields only the bytes after this one-byte
+     * prefix; passing it through shifted every RbxTransport header by a byte,
+     * so the engine logged `Error parsing datagram (N bytes) header` and
+     * dropped every unreliable replication/time-sync packet (measured
+     * 2026-12-06: 1057/1057 incoming datagrams started 00 and none parsed). */
+    if (data[0] != 0) {
+      ++c->dropped;
+      return 0;
+    }
+    ++data;
+    --datalen;
+  }
   if (datalen > 0) wt_deliver(c, WT_RING_DATAGRAM, 0, data, (u32)datalen);
   return 0;
 }
@@ -1761,6 +1842,7 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
   if (!conn) { wt_signal_connect_error(&(wt_conn){.id = id}, -1); return; }
   memset(conn, 0, sizeof *conn);
   conn->connect_status = -1;
+  conn->datagram_prefix = 1;
   conn->sock = WT_BAD_SOCKET;
   conn->used = 1;
   conn->id = id;
@@ -2001,7 +2083,7 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
                                      u32 head, u32 tail, u32 slot, u32 nslots,
                                      u32 a, u32 b, u32 c, u32 d,
                                      u32 stats_interval_ms) {
-  (void)env; (void)a; (void)b; (void)c; (void)stats_interval_ms;
+  (void)env; (void)a; (void)b; (void)c;
   /* WebClient.js runs connect_js in the realm that owns the transport, which
    * is the WasmRna worker: the deferred call that reaches it carries
    * main=0 / ptr=61484496 (measured 2026-12-04).  Record that TCB so every
@@ -2020,6 +2102,9 @@ void w2c_env_rbx_wasm_rna_connect_js(struct w2c_env* env, u32 id, u32 url,
     if (conn) {
       conn->report_handshake = d;
       conn->owner = owner;
+      conn->stats_interval_ms = stats_interval_ms;
+      conn->next_stats_ns =
+          wt_now_ns() + (int64_t)stats_interval_ms * 1000000LL;
     }
   }
   if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
@@ -2141,15 +2226,24 @@ static void wt_send_datagram_impl(struct w2c_env* env, u32 id, u32 ptr,
     wt_signal_owner(conn, "rbx_wasm_rna_on_datagram_lost", args, 3);
     return;
   }
+  wt_dgram_log("out", bytes, len);
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
   if (conn->qc && conn->handshake_done) {
-    ngtcp2_vec vec;
-    vec.base = (uint8_t*)(uintptr_t)bytes;
-    vec.len = len;
+    unsigned char session = 0;
+    ngtcp2_vec vec[2];
+    int nvec = 0;
+    if (conn->datagram_prefix) {
+      vec[nvec].base = &session; /* the transport owns this byte, not the guest */
+      vec[nvec].len = 1;
+      ++nvec;
+    }
+    vec[nvec].base = (uint8_t*)(uintptr_t)bytes;
+    vec[nvec].len = len;
+    ++nvec;
     int accepted = 0;
     ngtcp2_ssize nwrite = ngtcp2_conn_writev_datagram(
         conn->qc, &conn->qpath, NULL, conn->pkt, sizeof conn->pkt, &accepted,
-        NGTCP2_WRITE_DATAGRAM_FLAG_NONE, ((u64)hi << 32) | lo, &vec, 1,
+        NGTCP2_WRITE_DATAGRAM_FLAG_NONE, ((u64)hi << 32) | lo, vec, nvec,
         wt_now_us());
     if (nwrite > 0) {
       wt_send_packet(conn, conn->pkt, (size_t)nwrite);
@@ -2455,6 +2549,32 @@ void wt_pump(void) {
         c->h3)
       wt_open_h3_connect(c);
     wt_flush_pending(c);
+    if (c->stats_interval_ms && c->handshake_done &&
+        wt_now_ns() >= c->next_stats_ns) {
+      c->next_stats_ns =
+          wt_now_ns() + (int64_t)c->stats_interval_ms * 1000000LL;
+      ngtcp2_conn_info info;
+      memset(&info, 0, sizeof info);
+      ngtcp2_conn_get_conn_info(c->qc, &info);
+      const f64 v[16] = {
+          (f64)info.smoothed_rtt / 1e6, (f64)info.min_rtt / 1e6,
+          (f64)info.rttvar / 1e6,        -1.0,
+          (f64)info.pkt_sent,            (f64)info.bytes_sent,
+          -1.0,                          (f64)info.pkt_recv,
+          (f64)info.bytes_recv,          (f64)info.pkt_lost,
+          (f64)info.bytes_lost,          (f64)c->dropped,
+          -1.0,                          -1.0,
+          -1.0,                          -1.0,
+      };
+      static int logged;
+      if (!logged) {
+        logged = 1;
+        fprintf(stderr, "[wt] stats rtt=%.1fms min=%.1fms sent=%llu recv=%llu\n",
+                v[0], v[1], (unsigned long long)info.pkt_sent,
+                (unsigned long long)info.pkt_recv);
+      }
+      wt_stats_signal(c, v);
+    }
   }
   if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
 #else

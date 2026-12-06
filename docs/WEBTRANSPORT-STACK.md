@@ -16,7 +16,8 @@ WebTransport session layer.
   `sec-webtransport-http3-draft02: 1`) and the `sec-webtransport-http3-draft:
   draft02` response check;
 - the unidirectional stream prefix (`0x54`) and bidirectional signal (`0x41`);
-- RFC 9297 quarter-stream-id DATAGRAM framing.
+- the one-byte WebTransport datagram prefix (session / quarter-stream id;
+  `00` for this CONNECT stream) and RFC 9297 DATAGRAM framing;
 
 nghttp3 has **no WebTransport layer and no custom-SETTINGS API** (upstream
 issue #501). The session framing is necessarily host-side on this stack.
@@ -89,6 +90,43 @@ capture alone.
 Five WebTransport implementations already failed identically at the session
 layer on 2026-11-25 (`build/deno-old/INVESTIGATION.md`), and that was traced
 to the gamejoin identity, not the transport.
+
+## Update 2026-12-06: stats polling, and the datagram prefix that broke the peer clock
+
+`rbx_wasm_rna_connect_js`'s 14th argument is `stats_ms` (`1000` in this
+build). The host now polls its ngtcp2 counters on that period and calls
+`rbx_wasm_rna_on_connection_stats(id, ...)` with the same 16 doubles
+`WebClient.js`'s `statsPoll` packs: smoothedRtt, minRtt, rttVariation,
+estimatedSendRate, packets/bytes sent (and overhead), packets/bytes received,
+packets/bytes lost, dropped datagrams, dropped/expired in/out. Units are
+milliseconds for the three RTT values, as Chrome's `getStats()` reports them.
+
+Measured 2026-12-06 in the 90 s place-1818 run: **82** stats callbacks, the
+first host sample `[wt] stats rtt=0.1ms min=0.1ms sent=168 recv=354`. The host
+prints only the first sample by design; `[embind] call
+rbx_wasm_rna_on_connection_stats(17)` confirms the 17-argument binding.
+
+The peer clock was uninitialised for a different reason: the host shifted
+every incoming WebTransport datagram by one byte. The browser's `WebTransport`
+API hides the one-byte transport prefix (session / quarter-stream id, `00` for
+this CONNECT stream); `src/webtransport.c` copied every received datagram,
+prefix included, into the engine's receive ring. The engine then logged
+`onDatagramReceived. recv 33 bytes` followed by `onDatagramReceived. Error
+parsing datagram (33 bytes) header` every 500 ms, and never applied a
+time-sync sample.
+
+Measured 2026-12-06: **1057 of 1057** incoming datagrams in a 15 s run started
+with `00`; stripping it makes the next byte `05` or `07`, the server's wire
+channel id. In a 30 s run the engine logged 0 parse errors and the host counted
+2,024 datagrams; 60 s runs counted 5,601–6,181. `PeerMonotonicClock::now called
+before initialized` fell from **3,785 in 60 s** (2,570 in 90 s) to **1**, at
+3.5 s during the join. Outgoing datagrams needed the same prefix; the host now
+prepends it before `ngtcp2_conn_writev_datagram`. Remote characters move, and
+the 33 B time-sync samples are what the clock was missing.
+
+Stats polling is unaffected and still uses the 16 doubles described above.
+`WC_WT_DGRAM_LOG=1` prints the first 32 bytes of every datagram in both
+directions when a further shift is suspected.
 
 ## What "hand it to the wasm" does and does not mean
 
