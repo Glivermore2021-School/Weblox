@@ -22,6 +22,9 @@ bool weblox_window_pump(void);
 // Swap the SDL GL buffers (present the frame the engine just rendered).
 void weblox_window_present(void);
 
+// Sleep between idle host turns without exposing SDL headers to main.c.
+void weblox_window_sleep_ms(int ms);
+
 // Current drawable size, in pixels.
 void weblox_window_size(int* width, int* height);
 

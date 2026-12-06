@@ -12,7 +12,6 @@
 #include "webtransport.h"
 #include "weblox_build_info.h"
 #ifdef WEBLOX_HAVE_SDL3
-#include <SDL3/SDL.h>
 #include "deferred.h"
 #include "fibers.h"
 #endif
@@ -637,7 +636,7 @@ int main(int argc, char** argv) {
        * with the engine's worker threads; measured 15.5k turns/s with no
        * work run.  Sleep after the turn is measured so engine_us stays the
        * engine's own cost. */
-      SDL_Delay(1);
+      weblox_window_sleep_ms(1);
     }
     if (first_frame_ns == 0) first_frame_ns = p_present - t_root;
     if (sample_buf && turns >= warmup_turns && samples < sample_cap) {

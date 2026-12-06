@@ -1147,6 +1147,14 @@ void weblox_window_present(void) {
 #endif
 }
 
+void weblox_window_sleep_ms(int ms) {
+#if defined(WEBLOX_HAVE_SDL3)
+  if (ms > 0) SDL_Delay((Uint32)ms);
+#else
+  (void)ms;
+#endif
+}
+
 void weblox_window_size(int* width, int* height) {
   if (width) *width = g_width;
   if (height) *height = g_height;

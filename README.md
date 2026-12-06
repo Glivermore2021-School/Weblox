@@ -204,7 +204,11 @@ Windows leg (whose compile command has no `WEBLOX_HAVE_NGTCP2`) both failed at
 `src/webtransport.c:2229` with `call to undeclared function 'wt_dgram_log'`.
 The helper is now unconditional. `weblox --self-test` also runs the prefix
 framing check and prints `SELFTEST datagram_prefix=ok`, so a regression is
-caught without a live join.
+caught without a live join. That exposed a second CI-only failure: all three
+legs then reached `main.c`, which included `<SDL3/SDL.h>` for `SDL_Delay(1)`
+although only `webloxhost` carries the SDL include path. Local builds masked
+it with system headers. `main.c` now calls `weblox_window_sleep_ms(1)` and
+includes no SDL header.
 
 ### The macOS O3 archive was republished; the old pin was stale (2026-12-06)
 
