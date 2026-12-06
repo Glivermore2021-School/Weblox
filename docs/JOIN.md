@@ -913,7 +913,7 @@ The host made only that trap non-fatal from 2026-12-03 to 2026-12-05:
 `WASM_RT_TRAP_UNALIGNED`, letting the generated helper fall through to the
 atomic, which x86 executes. **That return was removed on 2026-12-05** because
 Chrome rejects the access, so it is a real fault; every trap unwinds again (see
-README Findings). Measured while the return was in place: no `[trap]` line,
+docs/FINDINGS.md). Measured while the return was in place: no `[trap]` line,
 `draws=207 clears=144`, `RUN_TURNS=800`, and the frame capture at turn 400 was
 still **100% black** (1366x699, 954,834 px). So the trap was not what kept the
 frame black, and `rbx_wasm_rna_connect_js` was still never called.

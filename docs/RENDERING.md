@@ -249,7 +249,7 @@ A 2026-12-03 patch made `deps/wabt/wasm-rt-impl.c` return for
 there, and ignoring it here turned a located fault into a delayed Rust panic.
 `WASM_RT_TRAP_UNALIGNED` unwinds again. The pinned archives still carry the
 old runtime until `build-engine` republishes them; source mode is the faithful
-one until then (README Findings).
+one until then (docs/FINDINGS.md).
 
 **Corrected 2026-12-04:** the first rebuild still aborted. `wasm_rt_trap` was
 declared `WASM_RT_NO_RETURN`, so the compiler discarded the patch's `return`;

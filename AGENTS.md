@@ -6,7 +6,7 @@ Read this before changing anything on `main`.
 
 Get a working understanding of the docs before touching code — not all of them
 front to back, but the ones that own the area you are about to change. At
-minimum read this file and the README `Findings` section.
+minimum read this file and `docs/FINDINGS.md`.
 
 | If you are touching | Read first |
 | --- | --- |
@@ -23,12 +23,14 @@ If a doc contradicts what you find, fix the doc in the same change.
 **Every durable finding goes into a file in the same change.** Not in the final
 message, not "later".
 
-1. **`README.md`** — always. It carries the layout, the build, and a running
-   Findings section. A new version, hash, URL, measured time, limit or gotcha
-   gets an entry there.
-2. **A file under `docs/`** — when the finding needs more than a line. Link it
+1. **`docs/FINDINGS.md`** — always for findings. It carries the running log
+   of measured findings. A new version, hash, URL, measured time, limit or
+   gotcha gets an entry there.
+2. **`README.md`** — layout, build, and a one-line pointer to each finding
+   that should be visible from the README. New findings get a one-liner here.
+3. **A file under `docs/`** — when the finding needs more than a line. Link it
    from the README.
-3. **Both** — README gets the one-liner and the link; the doc gets the detail.
+4. **Both** — README gets the one-liner and the link; the doc gets the detail.
 
 If a finding contradicts text that is already written, **fix that text** and say
 in the commit what was wrong. Do not leave a correction under a wrong paragraph.
