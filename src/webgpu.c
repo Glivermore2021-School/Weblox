@@ -39,6 +39,9 @@
 
 #if defined(WEBLOX_HAVE_DAWN)
 #include <webgpu/webgpu.h>
+#if defined(WEBLOX_HAVE_DAWN_SURFACE)
+#include <dawn/webgpu.h>
+#endif
 #endif
 
 static int g_ready;
@@ -986,18 +989,34 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
   metal.layer = native_window;
   desc.nextInChain = (WGPUChainedStruct*)&metal;
 #elif defined(__linux__)
+  const char* drv = SDL_GetCurrentVideoDriver();
+  if (drv && !strcmp(drv, "wayland")) {
 #if defined(WGPU_STRLEN)
-  WGPUSurfaceSourceXlibWindow x11;
-  WGPUSType st = WGPUSType_SurfaceSourceXlibWindow;
+    WGPUSurfaceSourceWaylandSurface wl;
+    WGPUSType st = WGPUSType_SurfaceSourceWaylandSurface;
 #else
-  WGPUSurfaceDescriptorFromXlibWindow x11;
-  WGPUSType st = WGPUSType_SurfaceDescriptorFromXlibWindow;
+    WGPUSurfaceDescriptorFromWaylandSurface wl;
+    WGPUSType st = WGPUSType_SurfaceDescriptorFromWaylandSurface;
 #endif
-  memset(&x11, 0, sizeof x11);
-  x11.chain.sType = st;
-  x11.display = native_display;
-  x11.window = (uint64_t)(uintptr_t)native_window;
-  desc.nextInChain = (WGPUChainedStruct*)&x11;
+    memset(&wl, 0, sizeof wl);
+    wl.chain.sType = st;
+    wl.display = native_display;
+    wl.surface = native_window;
+    desc.nextInChain = (WGPUChainedStruct*)&wl;
+  } else {
+#if defined(WGPU_STRLEN)
+    WGPUSurfaceSourceXlibWindow x11;
+    WGPUSType st = WGPUSType_SurfaceSourceXlibWindow;
+#else
+    WGPUSurfaceDescriptorFromXlibWindow x11;
+    WGPUSType st = WGPUSType_SurfaceDescriptorFromXlibWindow;
+#endif
+    memset(&x11, 0, sizeof x11);
+    x11.chain.sType = st;
+    x11.display = native_display;
+    x11.window = (uint64_t)(uintptr_t)native_window;
+    desc.nextInChain = (WGPUChainedStruct*)&x11;
+  }
 #else
   (void)native_display;
   gpu_log_once("webgpu_create_surface (platform descriptor unavailable)");

@@ -396,6 +396,24 @@ int main(int argc, char** argv) {
   if (opt.input_test) return weblox_input_self_test();
   if (!opt.self_test) cookie_from_environment();
 
+  // Refuse to run without the two things a real join needs: a place to join
+  // and a cookie to authenticate with.  Without them the host would just open
+  // an empty window, which is never what the user wants.
+  if (!opt.self_test && !opt.input_test) {
+    const int has_place = getenv("WC_PLACE") != NULL;
+    const int has_cookie =
+        getenv("WC_COOKIE") != NULL || getenv("WC_COOKIE_FILE") != NULL ||
+        getenv("ROBLOX_ROBLOSECURITY") != NULL ||
+        getenv("RBX_ROBLOSECURITY") != NULL;
+    if (!has_place || !has_cookie) {
+      print_usage(argv[0]);
+      fprintf(stderr,
+              "\nerror: --place-id and --roblosecurity (or their WC_* env "
+              "vars) are required to run\n");
+      return WEBLOX_EXIT_USAGE;
+    }
+  }
+
   printf("CPP_BEGIN\n");
   wasm_rt_init();
   printf("RT_INIT\n");

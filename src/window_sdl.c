@@ -1000,10 +1000,24 @@ bool weblox_window_init(int width, int height) {
   // Keep SIGTERM/SIGINT available to the host so bounded test runs can be
   // killed; SDL otherwise installs graceful shutdown handlers for them.
   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+  /* Prefer X11 (XWayland) on Linux: the WebGPU surface and the engine's
+   * renderer both work there.  Fall back to Wayland if X11 is unavailable. */
+#if defined(__linux__)
+  if (!SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11") ||
+      !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
+    SDL_Quit();
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
+      fprintf(stderr, "[window] SDL_Init failed: %s\n", SDL_GetError());
+      return false;
+    }
+  }
+#else
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
     fprintf(stderr, "[window] SDL_Init failed: %s\n", SDL_GetError());
     return false;
   }
+#endif
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -1041,10 +1055,16 @@ bool weblox_window_init(int width, int height) {
     native = (void*)(uintptr_t)SDL_GetNumberProperty(
         props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
     display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
+    if (!native) {
+      /* Fall back to Wayland when X11/XWayland is unavailable. */
+      native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, NULL);
+      display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, NULL);
+    }
 #endif
     if (native) webgpu_create_surface(native, display);
   }
 #endif
+  SDL_ShowWindow(g_window);
   g_ready = 1;
   fprintf(stderr, "[window] SDL3 GLES window %dx%d ready\n", g_width, g_height);
   return true;
@@ -1139,6 +1159,9 @@ void weblox_window_present(void) {
    * A created surface is not enough: on 2026-12-06 the engine created one and
    * then drew 279k GL frames with presents=0, and this early return left the
    * window black.  Skip the swap only once WebGPU has put a frame on screen. */
+  /* On Wayland, skip the GL swap to avoid compositor issues. */
+  const char* drv = SDL_GetCurrentVideoDriver();
+  if (drv && !strcmp(drv, "wayland")) return;
   if (webgpu_surface_active() && webgpu_presents() > 0) return;
   screenshot_if_requested();
   if (g_ready && g_window) SDL_GL_SwapWindow(g_window);
