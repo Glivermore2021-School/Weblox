@@ -45,9 +45,13 @@ on:
 permissions:
   contents: write
 
-# Two concurrent jobs uploading to one Release race on the asset endpoints.
+# Two concurrent jobs uploading to one Release race on the asset endpoints,
+# so publishing runs serialize.  Measurement runs (publish=false) upload
+# nothing and get their own group; otherwise a second dispatch cancels the
+# sole pending run even with cancel-in-progress:false (O2 run 47602999903 was
+# cancelled by the six-leg matrix dispatch on 2026-12-06).
 concurrency:
-  group: build-engine
+  group: build-engine-${{ inputs.publish }}
   cancel-in-progress: false
 
 jobs:

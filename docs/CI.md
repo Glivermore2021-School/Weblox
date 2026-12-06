@@ -192,6 +192,12 @@ all compile, archive and package steps are skipped. Without that check a
 re-dispatch at an already-published opt recompiled the whole engine (17 min at
 O0, 4 h at O3) only to skip the upload at the end.
 
+The concurrency group is `build-engine-<publish>`, so publishing runs still
+serialize but a `publish=false` measurement can run beside them. GitHub keeps
+only one *pending* run per group: dispatching a second one cancels the first
+even with `cancel-in-progress: false`. That cancelled O2 run `47602999903`
+when the six-leg matrix run was dispatched seven minutes later.
+
 There is no `push` trigger. A push run carries no inputs, so it would default
 to `opt=O0` and `publish=true` and could publish a development bundle; the
 three push runs measured on 2026-11-30 were also all `cancelled` with zero jobs
