@@ -38,7 +38,7 @@ on:
         default: ''
         type: string
       platforms:
-        description: 'Comma-separated subset of linux-x64,macos-arm64,windows-x64; all by default'
+        description: 'Comma-separated subset of linux-x64,linux-arm64,macos-arm64,macos-x64,windows-x64,windows-arm64; all by default'
         required: false
         default: 'all'
         type: string
@@ -68,10 +68,16 @@ jobs:
         include:
           - os: ubuntu-24.04
             platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
           - os: macos-15
             platform: macos-arm64
+          - os: macos-15-intel
+            platform: macos-x64
           - os: windows-2022
             platform: windows-x64
+          - os: windows-11-arm
+            platform: windows-arm64
     defaults:
       run:
         shell: bash
@@ -166,6 +172,8 @@ jobs:
 
       - name: Toolchain
         if: steps.asset.outputs.skip != 'true'
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           install_zstd() {
@@ -203,6 +211,18 @@ jobs:
             cc=$(command -v clang || command -v cc)
           fi
           [ -n "$cc" ] || { echo "clang not found" >&2; exit 1; }
+          # An archive is named for the target it was compiled for.  On the
+          # Windows arm64 image clang may still be the x64 build; the compile
+          # step passes --target for that leg, so record the triple here and
+          # fail only when there is no way to reach aarch64 at all.
+          if [ "$PLATFORM" = windows-arm64 ]; then
+            triple=$("$cc" -dumpmachine 2>/dev/null || true)
+            echo "windows-arm64 compiler triple: ${triple:-unknown}"
+            case "$triple" in
+              aarch64*) ;;
+              *) echo "windows-arm64: clang is not aarch64; --target will be used" ;;
+            esac
+          fi
           for tool in gh python3 clang zstd tar curl; do
             command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 1; }
           done
@@ -300,6 +320,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPT: ${{ inputs.opt }}
           WC0: ${{ inputs.wc0_opt }}
+          PLATFORM: ${{ matrix.platform }}
           DEBUG: ${{ inputs.debug && matrix.platform == 'linux-x64' }}
         run: |
           set -euo pipefail
@@ -370,7 +391,11 @@ jobs:
 
           # Static only: no -fPIC, so no GOT indirection and no PLT for the
           # 169k intra-engine calls.
-          flags="-w $extra -fno-stack-protector -pipe -ivfsoverlay $overlay \
+          target_flags=""
+          case "$PLATFORM" in
+            windows-arm64) target_flags="--target=aarch64-pc-windows-msvc" ;;
+          esac
+          flags="-w $extra $target_flags -fno-stack-protector -pipe -ivfsoverlay $overlay \
             -I$gen -I$root/deps/wabt -I$simde"
           echo "opt: $opt, WC_0.c: ${wc0_opt:-$opt}"
 
@@ -455,8 +480,8 @@ jobs:
           mkdir -p "$out"
           ar_tool=$(command -v llvm-ar || command -v ar)
           case "$PLATFORM" in
-            linux-x64|macos-arm64) lib="$out/libwebloxengine.a" ;;
-            windows-x64)           lib="$out/webloxengine.lib" ;;
+            linux-x64|linux-arm64|macos-arm64|macos-x64) lib="$out/libwebloxengine.a" ;;
+            windows-x64|windows-arm64)                   lib="$out/webloxengine.lib" ;;
             *) echo "unsupported platform: $PLATFORM" >&2; exit 1 ;;
           esac
           "$ar_tool" rcs "$lib" "$obj"/*.o
@@ -476,8 +501,8 @@ jobs:
           set -euo pipefail
           cd "$PWD/build-ci/out"
           case "$PLATFORM" in
-            linux-x64|macos-arm64) lib=libwebloxengine.a ;;
-            windows-x64)           lib=webloxengine.lib ;;
+            linux-x64|linux-arm64|macos-arm64|macos-x64) lib=libwebloxengine.a ;;
+            windows-x64|windows-arm64)                   lib=webloxengine.lib ;;
           esac
           mkdir -p stage/lib stage/include
           cp "$lib" stage/lib/

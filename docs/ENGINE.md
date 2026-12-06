@@ -325,17 +325,23 @@ runners exist for `macos-15-intel` (x64, 4 vCPU / 14 GB), `ubuntu-24.04-arm`
 free and unlimited on a public repository. The 6 h cap that killed the macOS
 leg is not the obstacle there — the platform identity is.
 
+`build-engine.yml` now has all six hosted legs: `linux-x64` on
+`ubuntu-24.04`, `linux-arm64` on `ubuntu-24.04-arm`, `macos-arm64` on
+`macos-15`, `macos-x64` on `macos-15-intel`, `windows-x64` on `windows-2022`
+and `windows-arm64` on `windows-11-arm`. The engine archive does not link
+Dawn, so a prebuilt leg needs no Dawn archive; `deps/pins.env` already carries
+`NATIVE_DAWN_*` hashes for all six targets for the host bundles.
+
+What is still missing is the host-side platform identity.
 `CMakeLists.txt` sets `WEBLOX_PLATFORM` by OS alone (`windows-x64`,
 `macos-arm64`, `linux-x64`), and `deps/pins.env` carries one
-`ENGINE_<OS>_STATIC_<opt>_SHA256` per OS. The Dawn prebuilt archives are also
-per target: [`DAWN.md`](DAWN.md) records `"target": "linux-x64"` in the
-archive's `meta.json`, and CMake refuses a target mismatch. Adding an
-architecture therefore means a platform name derived from
-`CMAKE_SYSTEM_PROCESSOR`, a new pin family per opt level, an asset name CMake
-accepts, and either a Dawn archive for that target or a
-`WEBLOX_DAWN_PREBUILT=OFF` host leg. The order of cost is linux-arm64, then
-macos-x64, then windows-arm64, which additionally needs the ARM64 VC++ runtime
-path in the bundle. None of the three has been built yet.
+`ENGINE_<OS>_STATIC_<opt>_SHA256` per OS. A host bundle on a new architecture
+therefore needs a platform name derived from `CMAKE_SYSTEM_PROCESSOR`, a new
+pin family per opt level, and a Dawn archive whose `meta.json` target matches
+([`DAWN.md`](DAWN.md) records that CMake refuses a mismatch). The order of
+host cost is linux-arm64, then macos-x64, then windows-arm64, which
+additionally needs the ARM64 VC++ runtime path in the bundle. None of the
+three engine legs has produced a pinned archive yet.
 
 ## An opt-level escape for the one giant function
 

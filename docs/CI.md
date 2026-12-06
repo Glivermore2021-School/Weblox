@@ -180,7 +180,8 @@ Manual (`workflow_dispatch`) builder for the prebuilt engine bundles. Inputs:
   replace a pinned all-O3 asset. Measured with `opt=O3 wc0_opt=O0
   publish=false` (run `46713292685`): 43 m 59 s on linux-x64 and 29 m 56 s on
   windows-x64.
-- `platforms` — comma-separated subset of `linux-x64,macos-arm64,windows-x64`
+- `platforms` — comma-separated subset of
+  `linux-x64,linux-arm64,macos-arm64,macos-x64,windows-x64,windows-arm64`
   (default `all`). A leg outside the list exits in its second step and uploads
   no `timings-<platform>` artifact, so a skipped leg cannot be mistaken for a
   measurement.
@@ -233,8 +234,8 @@ the cache exists for. The compiler is not a key input: `compiler_check=string`
 puts its identity into every object's hash, so a compiler upgrade misses each
 object instead of returning one built by a different compiler.
 
-`max_size` is 1.5 GB per platform, so three platforms and both opt levels stay
-inside the 10 GB per-repository Actions cache limit; overflow evicts
+`max_size` is 1.5 GB per platform, so the six platforms and both opt levels
+exceed the 10 GB per-repository Actions cache limit; overflow evicts
 oldest-first and costs time, never correctness. `CCACHE_NOHASHDIR` keeps the
 checkout path out of the hash, and the absolute `-ivfsoverlay` path is stable
 on hosted runners. A cache hit shows as roughly 0 s in the timings artifact, so

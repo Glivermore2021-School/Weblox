@@ -220,6 +220,20 @@ that produced it — the evidence the 47% Linux size question below never had.
 The Apple-clang archive (120,740,121 B, `95621875…`) stays pinned until the
 LLVM 18 leg publishes.
 
+### The engine matrix now covers all six hosted OS/arch legs (2026-12-06)
+
+`build-engine.yml` had three legs; it now also builds `linux-arm64` on
+`ubuntu-24.04-arm`, `macos-x64` on `macos-15-intel` and `windows-arm64` on
+`windows-11-arm`. The archive is generated C plus the WABT runtime, so these
+legs do not need Dawn; `deps/pins.env` already carries the six
+`NATIVE_DAWN_*` hashes for host bundles. The Windows arm64 leg passes
+`--target=aarch64-pc-windows-msvc` when its clang is the x64 build, and the
+archive/package names cover the new targets. No new archive is pinned yet:
+the first run was dispatched, not measured. Host bundles on those
+architectures still need `WEBLOX_PLATFORM` to come from
+`CMAKE_SYSTEM_PROCESSOR` and matching Dawn assets, as
+[`docs/ENGINE.md`](docs/ENGINE.md#other-architectures) records.
+
 ### One parked turn root, and crash reports that survive the console (2026-12-06)
 
 The RSL panic reproduced on Linux: place 1818 exited after 23 s with
