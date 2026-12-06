@@ -124,6 +124,11 @@ jobs:
             fi
           done
           if [ "$has_pin" = "false" ]; then
+            PUBLISH="${{ inputs.publish }}"; PUBLISH="${PUBLISH:-false}"
+            if [ "$PUBLISH" = "true" ]; then
+              echo "::error::No engine archive pinned for ${{ matrix.platform }} — cannot publish an incomplete release"
+              exit 1
+            fi
             echo "::warning::No engine archive pinned for ${{ matrix.platform }} — skipping build"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
