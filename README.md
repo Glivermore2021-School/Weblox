@@ -229,9 +229,10 @@ legs do not need Dawn; `deps/pins.env` already carries the six
 `NATIVE_DAWN_*` hashes for host bundles. The Windows arm64 leg passes
 `--target=aarch64-pc-windows-msvc` when its clang is the x64 build, and the
 archive/package names cover the new targets. No new archive is pinned yet:
-the first run was dispatched, not measured. Host bundles on those
-architectures still need `WEBLOX_PLATFORM` to come from
-`CMAKE_SYSTEM_PROCESSOR` and matching Dawn assets, as
+the first run was dispatched, not measured. `CMakeLists.txt` now derives
+`WEBLOX_PLATFORM` from `CMAKE_SYSTEM_PROCESSOR`, and the Dawn hashes for all
+six targets were already in `deps/pins.env`; host bundles still need the new
+engine archives and their pins, as
 [`docs/ENGINE.md`](docs/ENGINE.md#other-architectures) records.
 
 ### One parked turn root, and crash reports that survive the console (2026-12-06)

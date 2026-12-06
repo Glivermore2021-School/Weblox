@@ -332,16 +332,18 @@ and `windows-arm64` on `windows-11-arm`. The engine archive does not link
 Dawn, so a prebuilt leg needs no Dawn archive; `deps/pins.env` already carries
 `NATIVE_DAWN_*` hashes for all six targets for the host bundles.
 
-What is still missing is the host-side platform identity.
-`CMakeLists.txt` sets `WEBLOX_PLATFORM` by OS alone (`windows-x64`,
-`macos-arm64`, `linux-x64`), and `deps/pins.env` carries one
-`ENGINE_<OS>_STATIC_<opt>_SHA256` per OS. A host bundle on a new architecture
-therefore needs a platform name derived from `CMAKE_SYSTEM_PROCESSOR`, a new
-pin family per opt level, and a Dawn archive whose `meta.json` target matches
-([`DAWN.md`](DAWN.md) records that CMake refuses a mismatch). The order of
-host cost is linux-arm64, then macos-x64, then windows-arm64, which
-additionally needs the ARM64 VC++ runtime path in the bundle. None of the
-three engine legs has produced a pinned archive yet.
+`CMakeLists.txt` now derives `WEBLOX_PLATFORM` from `CMAKE_SYSTEM_PROCESSOR`
+(`windows-arm64`, `macos-x64`, `linux-arm64`), so a native runner names its own
+bundle instead of the OS default. What is still missing is the engine pin
+family: `deps/pins.env` carries `ENGINE_<TARGET>_STATIC_<opt>_SHA256` and
+currently has only the original three targets. A host bundle on a new
+architecture therefore needs the archive from the new leg plus a pin per opt
+level; the Dawn side is ready, because `deps/pins.env` already carries all six
+`NATIVE_DAWN_*` hashes and `cmake/Dependencies.cmake` selects them from
+`CMAKE_SYSTEM_PROCESSOR`. The order of host cost is linux-arm64, then
+macos-x64, then windows-arm64, which additionally needs the ARM64 VC++ runtime
+path in the bundle. None of the three engine legs has produced a pinned
+archive yet.
 
 ## An opt-level escape for the one giant function
 
