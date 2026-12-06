@@ -411,7 +411,7 @@ jobs:
           case "$PLATFORM" in
             windows-arm64) target_flags="--target=aarch64-pc-windows-msvc" ;;
           esac
-          flags="-w $extra $target_flags -fno-stack-protector -pipe -ivfsoverlay $overlay \
+          flags="-w -Wno-incompatible-pointer-types $extra $target_flags -fno-stack-protector -pipe -ivfsoverlay $overlay \
             -I$gen -I$root/deps/wabt -I$simde"
           echo "opt: $opt, WC_0.c: ${wc0_opt:-$opt}"
 

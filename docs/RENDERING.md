@@ -377,16 +377,18 @@ worker threads. It made 11 gaps, the last at 17.7 s, then **no gap for the
 remaining 32 s** (1,157 presents). Sampling `/proc/<pid>/task/*/stat` every
 20 ms showed CPU busy in threads named `weblox-worker`, not in a host turn:
 
-| gap | busiest worker CPU | all-thread CPU | max host turn | parks |
+| gap | busiest worker CPU | all-thread CPU | max turn (engine) | parks |
 | --- | --- | --- | --- | --- |
 | 1,407 ms | 1.21 s | 1.73 s | 9 ms | 0 |
 | 1,560 ms | 1.34 s | 2.99 s | 438 ms | 0 |
 | 564 ms | 0.28 s | 0.93 s | 31 ms | 0 |
 
 Every one of those `[gap]` lines reported `parks=0 blocks=0`; the datagram
-delta was tens of packets, not a replication burst. These are the engine's
-asset decode/stream jobs running on its pthread workers, and the renderer waits
-for them. They are not a host stall inside a turn.
+delta was tens of packets, not a replication burst. The 438 ms turn in the
+1.56 s gap was engine time, not host time; the worker CPU still dominates the
+gap. These are the engine's asset decode/stream jobs running on its pthread
+workers, and the renderer waits for them. They are not a host stall inside a
+turn.
 
 A 60 s run with **43 gaps** looked much worse, but it was still loading: it
 made only 577 presents and `defaultLoadingScreenRemoved` arrives near the end

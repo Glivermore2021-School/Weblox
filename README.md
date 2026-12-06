@@ -195,6 +195,19 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Natural Disaster Survival (place 189707) joins and renders on the same path (2026-12-06)
+
+A 60 s run of place 189707 with `WC_STALL_LOG=1` (O3 host, WebGPU, warm content
+cache) logged `EXPERIENCE JOINED`, `Assigned peer id = 861`, 0 datagram parse
+errors, 1 `PeerMonotonicClock::now called before initialized` (at 4.08 s during
+join), 3 gaps (all before 6 s, worst 1,139 ms, all with max turn under 449 ms),
+0 surface-acquire and 0 presentBrowserFrame stalls, 2,057 presents, 222 shaders,
+68 pipelines, 0 traps and 0 uncaptured WebGPU errors. A 20 s run had 7 gaps
+(all before ~11 s) and 411 presents. The pattern matches Crossroads (place
+1818): gaps are load-time asset streaming, not gameplay, and the datagram
+prefix fix, peer clock and rendering path behave identically. A window capture
+was saved to `/tmp/nds-window.xwd`.
+
 ### The datagram logger was behind the TLS guard, so Ubuntu and Windows did not compile (2026-12-06)
 
 `wt_dgram_log` was defined inside `#if defined(WEBLOX_HAVE_NGTCP2_TLS)` but
@@ -208,7 +221,8 @@ caught without a live join. That exposed a second CI-only failure: all three
 legs then reached `main.c`, which included `<SDL3/SDL.h>` for `SDL_Delay(1)`
 although only `webloxhost` carries the SDL include path. Local builds masked
 it with system headers. `main.c` now calls `weblox_window_sleep_ms(1)` and
-includes no SDL header.
+includes no SDL header. Host-smoke run `47688868186` on `ac16da7` passed
+linux-x64, windows-x64 and macos-arm64.
 
 ### The macOS O3 archive was republished; the old pin was stale (2026-12-06)
 
@@ -236,7 +250,8 @@ O2 build needs source mode or a published O2 archive; it was not run here.
 A focused 50 s run with 11 gaps sampled `/proc/<pid>/task/*/stat` every 20 ms.
 During a 1,407 ms gap the busiest `weblox-worker` used 1.21 s of CPU (1.73 s
 across all threads); during a 1,560 ms gap it used 1.34 s (2.99 s total). Most
-gaps had a host turn under 32 ms, and every `[gap]` line reported `parks=0
+gaps had a max engine turn under 32 ms with a 0 ms host phase, and every
+`[gap]` line reported `parks=0
 blocks=0` with only tens of datagrams. No gap occurred after 17.7 s; the last
 32 s had none. A 60 s run with 43 gaps was still loading (577 presents, loading
 screen removed near the end), so those are load, not gameplay. This is engine
