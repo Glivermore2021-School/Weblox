@@ -180,12 +180,44 @@ jobs:
             echo "zstd not found; installing"
             install_zstd
           fi
+          # Apple clang's O3 on the 1.2 M-line ctors function is ~3x an upstream
+          # clang and put the macos-arm64 O3 leg past GitHub's 6 h job cap (run
+          # 47564885723: cancelled at 6h0m18s with 17 of 35 TUs done).  The
+          # macos-15-arm64 image ships Homebrew LLVM 18.1.8, the same major as
+          # the clang 18.1.3 that built the pinned Linux O3 archive, so use that
+          # keg instead of /usr/bin/clang.  A missing keg is a hard failure, not
+          # a silent fallback to Apple's compiler.
+          if [ "${RUNNER_OS}" = macOS ]; then
+            llvm_prefix=$(brew --prefix llvm@18 2>/dev/null || true)
+            if [ ! -x "$llvm_prefix/bin/clang" ]; then
+              echo "Homebrew llvm@18 is not installed; installing it"
+              brew install llvm@18
+              llvm_prefix=$(brew --prefix llvm@18)
+            fi
+            [ -x "$llvm_prefix/bin/clang" ] \
+              || { echo "Homebrew llvm@18 clang is missing" >&2; exit 1; }
+            echo "CC=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+            echo "CXX=$llvm_prefix/bin/clang++" >> "$GITHUB_ENV"
+            cc=$llvm_prefix/bin/clang
+          else
+            cc=$(command -v clang || command -v cc)
+          fi
+          [ -n "$cc" ] || { echo "clang not found" >&2; exit 1; }
           for tool in gh python3 clang zstd tar curl; do
             command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 1; }
           done
           command -v llvm-ar >/dev/null 2>&1 || command -v ar >/dev/null 2>&1 \
             || { echo "no archiver (llvm-ar/ar)" >&2; exit 1; }
-          clang --version | head -1
+          # The archive carries no toolchain metadata, so the timings artifact
+          # records the compiler that produced it.  This is the evidence the
+          # 47% Linux size question could not be settled without.
+          mkdir -p "$PWD/build-ci"
+          {
+            echo "runner: ${RUNNER_OS} ${RUNNER_ARCH}"
+            echo "compiler path: $cc"
+            "$cc" --version
+          } > "$PWD/build-ci/compiler.txt"
+          cat "$PWD/build-ci/compiler.txt"
           zstd --version
 
       - name: Fetch generated sources
@@ -287,7 +319,7 @@ jobs:
           extra="-DWASM_RT_MAX_CALL_STACK_DEPTH=4096"
           overlay_args=""
           if [ "$DEBUG" = true ]; then overlay_args="--trap-trace"; fi
-          cc=$(command -v clang || command -v cc)
+          cc=${CC:-$(command -v clang || command -v cc)}
           [ -n "$cc" ] || { echo "clang not found" >&2; exit 1; }
           # A cache hit reports ~0 s in the timings artifact.  The stats dump at
           # the end of this step is what distinguishes a hit from a fast compile.
@@ -406,7 +438,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: timings-${{ matrix.platform }}${{ steps.asset.outputs.suffix }}
-          path: build-ci/timings.txt
+          path: |
+            build-ci/timings.txt
+            build-ci/compiler.txt
           if-no-files-found: ignore
 
       - name: Archive

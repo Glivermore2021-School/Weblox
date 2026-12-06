@@ -363,4 +363,6 @@ assets were downloaded, hashed and pinned (`95621875…` / `82c82e2d…`, `WC.h`
 O3 archive on 2026-12-05 (126,355,803 B, `3de3e78f…`, 2 h 6 m 46 s). Run
 `47564885723` has since replaced the Linux and Windows O3 archives with
 trap-hook builds (97,508,779 B `79ed5670…` / 103,399,907 B `fbb83613…`); the
-macOS O3 archive is still the one from `47445526632` while its leg rebuilds.
+macOS O3 archive is still the one from `47445526632` because its Apple-clang
+rebuild was cancelled at GitHub's 6 h job cap; that leg now uses Homebrew LLVM
+18.1.8.

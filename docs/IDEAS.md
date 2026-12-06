@@ -117,9 +117,10 @@ opt level, so it can never replace a pinned all-O3 asset.
 
 Deferred, both **unknown**:
 
-- **macOS with Homebrew LLVM 20.1.8** instead of Apple clang. The 5 h O3 leg
-  and the 12,832 s `WC_0.c` compile are not yet attributed to compiler versus
-  runner (`docs/ENGINE.md`).
+- **macOS with Homebrew LLVM instead of Apple clang.** In progress: the leg now
+  uses the preinstalled LLVM 18.1.8 after Apple clang was cancelled at the 6 h
+  cap. The 5 h O3 leg and the 12,832 s `WC_0.c` compile are still not attributed
+  to compiler versus runner (`docs/ENGINE.md`).
 - **A rendered-scene benchmark with vsync off.** The current harness is a
   non-rendered loop and `present_us_median` dominates it, so it cannot compare
   two engines on anything but startup and turn cost.

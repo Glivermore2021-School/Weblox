@@ -54,8 +54,9 @@ WebTransport probe imports are implemented. The 0.749 O3 archives exist for
 all three platforms. Run `47564885723` (2026-12-05) rebuilt linux-x64
 (**97,508,779 B**, SHA-256 `79ed5670…`, 2 h 38 m) and windows-x64
 (**103,399,907 B**, `fbb83613…`, 1 h 45 m) with the trap hook; macos-arm64 is
-still **120,740,121 B** / `95621875…` from run `47445526632` while that leg
-rebuilds. Every published 0.749 archive carries `WC.h` `5f58ea91…`, so any of
+still **120,740,121 B** / `95621875…` from run `47445526632` because its
+Apple-clang rebuild was cancelled at the 6 h job cap with 17/35 TUs done. The
+leg now compiles with Homebrew LLVM 18.1.8 (see [Build cost](#build-cost)). Every published 0.749 archive carries `WC.h` `5f58ea91…`, so any of
 them pairs with this header. The Linux archive has now been three sizes for
 that one header (97,517,327 B on 2026-12-03, 126,355,803 B on 2026-12-05,
 97,508,779 B later on 2026-12-05); see
@@ -226,6 +227,15 @@ recorded per-TU timing: **1 h 38 m 13 s** on linux-x64, **1 h 27 m 24 s** on
 windows-x64 and **5 h 02 m 41 s** on macos-arm64. The macOS job also waited
 **10 m 03 s** for a runner, so the run took **5 h 13 m** wall clock.
 
+**The 6 h cap is now the binding limit (2026-12-06).** Run `47564885723`'s
+`macos-arm64` job compiled for **6 h 0 m 18 s** and was cancelled by
+`timeout-minutes: 360`, GitHub's per-job maximum. Its `timings-macos-arm64`
+artifact, uploaded `always()`, holds the partial file: **17 of 35** units,
+**29,984 s** summed, with `WC_0.c` at **17,521 s** — 1.37x the 12,832 s in run
+`46497731647`. The 18 missing units are `WC_3`–`WC_9`, `WC_24`–`WC_31` and the
+three `rt-*` objects. This set does not fit in 6 h under Apple clang, and the
+5 h 02 m leg above was an optimistic sample rather than a stable baseline.
+
 **The gap: 2.7x-3.1x compile time on macOS.** Summed over the 35 objects, the
 per-TU times macOS recorded are **27,789 s** against Linux's **10,393 s** and
 Windows's **9,109 s** — 2.7x and 3.1x on identical sources. Those sums are
@@ -267,13 +277,16 @@ function](#an-opt-level-escape-for-the-one-giant-function).
 on macOS. Two upstream-clang legs land within 12% of each other; Apple clang
 on the M1 is 3.1x the Linux time. That is consistent with an Apple-clang
 optimizer problem on the 1.2 M-line function, but the runner is not excluded
-yet. The macOS 26 image already ships **Homebrew LLVM 20.1.8** at
-`$(brew --prefix llvm@20)/bin/clang`; the workflow's `clang` resolves to
-Apple's. Swapping the macOS leg to the Homebrew compiler is the cheapest next
-test: native Mach-O, same `-O3`, no cross toolchain. If it lands near 4,000 s,
-the 5 h is a compiler problem and no Ubuntu cross-build is needed. If it stays
-near 12,800 s, the M1 runner is the cause and cross-compiling the archive on
-Ubuntu (Zig `aarch64-macos`, native link+smoke gate) is the fallback.
+yet. The `macos-15-arm64` runner readme (image `20261130.0572.1`) lists
+**Homebrew LLVM 18.1.8** at `$(brew --prefix llvm@18)/bin/clang` — the same
+major as the clang 18.1.3 behind the pinned Linux archive, and preinstalled,
+unlike the `llvm@20` keg the macOS 26 image advertises. `build-engine.yml` now
+exports that path as `CC` on macOS and fails if it is missing, instead of
+letting `clang` resolve to Apple's. Native Mach-O, same `-O3`, no cross
+toolchain. If the LLVM 18 leg lands near 4,000 s for `WC_0.c`, the gap was
+Apple clang and no Ubuntu cross-build is needed. If it stays near 12,800 s,
+the M1 runner is the cause and cross-compiling the archive on Ubuntu (Zig
+`aarch64-macos`, native link+smoke gate) is the fallback.
 
 **Contention is the third candidate.** The ratios are not size-monotonic:
 `WC_24` is 1.17x and `WC_11` 1.20x, while `WC_16` is 3.74x and `WC_15` 3.67x.
@@ -282,7 +295,9 @@ overlap it can change their wall time. A 20-minute screen on one macOS runner �
 `WC_30.c` alone with Apple clang and with Homebrew LLVM — separates the three
 candidates: near 300 s alone means contention, near 840 s with Apple and
 near 300 s with Homebrew means the compiler, near 840 s with both means the
-runner.
+runner. That screen was not run: the 6 h cancellation forced the compiler
+switch first, and the full LLVM 18 leg answers the same question on the real
+workload.
 
 **Reopened (2026-11-30).** Build speed is active again; the earlier "keep
 three native builds, accept 5 h" decision is superseded. The first measurement

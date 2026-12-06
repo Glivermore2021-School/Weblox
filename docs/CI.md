@@ -44,8 +44,10 @@ the full Chocolatey `openssl` package pinned as
 `OPENSSL_ROOT_DIR`, which `FindOpenSSL` reads from the environment.
 The macOS leg passes `install-lld: 'true'` because the static link needs
 `ld64.lld`; see [`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for
-why.  All three legs use the default O3; macOS's 0.749 O3 archive was published
-on 2026-12-05, so no fallback is expected.  CMake still falls back to the next
+why.  All three legs use the default O3; the macOS 0.749 O3 archive on the
+Release is the pre-trap-hook build, and its Apple-clang rebuild was cancelled at
+the 6 h job cap, so the macOS leg compiles with Homebrew LLVM 18.1.8 (see
+[`docs/ENGINE.md`](ENGINE.md#build-cost)).  CMake still falls back to the next
 published level (O2, O1, then O0) when a platform has no O3, never to an
 unpinned bundle.  Measured 2026-12-04: the `macos-15` leg of build-engine run
 47435430012 acquired a runner and started its steps (it then skipped because
@@ -107,6 +109,15 @@ A macOS leg cancelled with an empty `runner_name` and zero steps is
 infrastructure: re-run it with `gh run rerun <run-id> --failed`. Do **not**
 silence it with `continue-on-error` — the platform is supported, and a genuine
 macOS regression must red the gate.
+
+The slower macOS failure is the compile itself. Run `47564885723`'s
+`macos-arm64` job was cancelled at **6 h 0 m 18 s** with the annotation `The job
+has exceeded the maximum execution time of 6h0m0s`, after 17 of 35 TUs.
+`timeout-minutes: 360` equals GitHub's per-job ceiling, so there is no headroom
+to raise; a macOS leg must fit in 6 h. That is why the macOS compile uses
+Homebrew LLVM 18.1.8 instead of Apple clang, and why the timings artifact now
+also carries `compiler.txt` with the `clang --version` that produced the
+archive.
 
 ## `generate-c.yml`
 

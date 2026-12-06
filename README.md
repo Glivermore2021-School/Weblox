@@ -108,8 +108,9 @@ next to the executable. See [`docs/DAWN.md`](docs/DAWN.md).
 at O3 by `build-engine.yml`. The 0.749 O3 archives exist for all three
 platforms. Linux (97,508,779 B, SHA-256 `79ed5670…`) and Windows (103,399,907 B,
 `fbb83613…`) were rebuilt by run `47564885723` on 2026-12-05 and carry the trap
-hook; macOS is still 120,740,121 B / `95621875…` from run `47445526632` while
-its leg rebuilds. Every extracted `WC.h` hashes to `5f58ea91…`, the same module
+hook; macOS is still 120,740,121 B / `95621875…` from run `47445526632`: its
+Apple-clang rebuild was cancelled at GitHub's 6 h job cap, and the leg now uses
+Homebrew LLVM 18.1.8 (see Findings). Every extracted `WC.h` hashes to `5f58ea91…`, the same module
 as the generated C. The O0 archives remain for the debug loop. The compiler is
 not pinned, and two Linux O3 builds from the same clang 18.1.3 differ by 47% in
 size, so an archive's size says nothing about its module — see
@@ -191,6 +192,33 @@ that `prepare.c` keeps `FFlagWasmPreferWebGPU=False` because none is measured,
 predate that entry: the default is still GL, but WebGPU is measured and
 selectable through `WC_SETTINGS`.
 
+### The macOS O3 leg exceeded GitHub's 6-hour job cap (2026-12-06)
+
+Run `47564885723` rebuilt O3 with the trap hook. Linux (2 h 38 m) and Windows
+(1 h 45 m) published; `macos-arm64` was **cancelled at 6 h 0 m 18 s** (started
+2026-12-05T20:38:05Z, killed 2026-12-06T02:38:23Z) with the annotation `The job
+has exceeded the maximum execution time of 6h0m0s` — `build-engine.yml` sets
+`timeout-minutes: 360`, which is also GitHub's per-job ceiling, so the limit
+cannot be raised.
+
+The `timings-macos-arm64` artifact is uploaded `always()`, so the partial file
+survived: **17 of 35** translation units, **29,984 s** of per-TU wall time at 3
+jobs, and `WC_0.c` at **17,521 s** (4 h 52 m) against 12,832 s in run
+`46497731647`. The 18 unfinished units are `WC_3`–`WC_9`, `WC_24`–`WC_31` and
+the three `rt-*` objects. This set therefore does not fit in 6 h under Apple
+clang, and the earlier 5 h 02 m leg was an optimistic sample, not a baseline.
+
+The leg now compiles with **Homebrew LLVM 18.1.8** instead of Apple clang
+21.0.0: the `macos-15-arm64` runner readme (image `20261130.0572.1`) lists it at
+`$(brew --prefix llvm@18)/bin/clang`, the same major as the clang 18.1.3 that
+built the 97,508,779 B Linux O3 archive. `build-engine.yml` exports that path as
+`CC` on macOS and fails if the keg is missing rather than silently falling back
+to `/usr/bin/clang`. Each timings artifact now also carries `compiler.txt`
+(`clang --version` and the runner), so an archive can be traced to the compiler
+that produced it — the evidence the 47% Linux size question below never had.
+The Apple-clang archive (120,740,121 B, `95621875…`) stays pinned until the
+LLVM 18 leg publishes.
+
 ### Unaligned atomics trap again, and the trap dumps the import ring (2026-12-05)
 
 Chrome rejects an unaligned atomic — V8 throws on `i64.atomic.load align=3
@@ -214,10 +242,13 @@ three O0 archives with this runtime. Run 47564885723 then rebuilt O3 for
 linux-x64 (97,508,779 B, 2 h 38 m) and windows-x64 (103,399,907 B, 1 h 45 m):
 both carry the weak `weblox_wasm_trap_notify` reference and neither contains
 the old `unaligned atomic ignored` string, and their `WC.h` hashes to
-`WC_H_SHA256`. The macOS O3 leg was still building at 23:30Z, so macOS O3 is
-the pre-change archive, and O3 is what a prebuilt build selects by default:
-until that leg lands, a prebuilt macOS run can still ignore an unaligned
-atomic. `WEBLOX_ENGINE_OPT=O0` selects the rebuilt ones everywhere. A run that
+`WC_H_SHA256`. The macOS O3 leg did not finish: it was cancelled at
+**02:38:23Z after 6 h 0 m 18 s**, GitHub's per-job cap, with **17 of 35 TUs**
+compiled (`WC_0.c` alone 17,521 s). macOS O3 is therefore still the pre-change
+archive, and O3 is what a prebuilt build selects by default: until that leg
+lands, a prebuilt macOS run can still ignore an unaligned atomic. The leg now
+uses Homebrew LLVM 18.1.8 instead of Apple clang; see the Finding at the top of
+this section. `WEBLOX_ENGINE_OPT=O0` selects the rebuilt ones everywhere. A run that
 prints `[trap] unaligned atomic ignored` is running an old archive's runtime,
 not this host.
 
@@ -1393,10 +1424,11 @@ only 22.6% of `WC_0.c`'s O3 compile time (measured, see
 The other ~154k functions and 94,443 `wrap_*` thunks in that TU are the bulk.
 The macOS job used Apple clang 21.0.0
 while Linux and Windows used upstream clang 21.1.8 and 20.1.8 and compiled
-`WC_0` in 4,084 s and 3,651 s against 12,832 s. Build speed is active again;
-a 20-minute `WC_30` screen on one Mac (alone, Apple clang vs the preinstalled
-Homebrew LLVM) separates contention from compiler and runner before any
-cross toolchain. See [`docs/ENGINE.md`](docs/ENGINE.md#build-cost).
+`WC_0` in 4,084 s and 3,651 s against 12,832 s. Build speed is active again.
+The 20-minute `WC_30` screen on one Mac was preempted by the 6 h cancellation:
+the leg now runs the full build with Homebrew LLVM 18.1.8, which separates
+compiler from runner on the real workload. See
+[`docs/ENGINE.md`](docs/ENGINE.md#build-cost).
 
 The **O0** run for `1ef` (46494254684, commit `7d7dc20`) now records per-TU
 time and size. A rerun skips the compile entirely when the target asset is
