@@ -195,6 +195,61 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### The datagram logger was behind the TLS guard, so Ubuntu and Windows did not compile (2026-12-06)
+
+`wt_dgram_log` was defined inside `#if defined(WEBLOX_HAVE_NGTCP2_TLS)` but
+called from `wt_send_datagram_impl` outside that guard. Local Linux builds
+have TLS; the host-smoke Ubuntu leg (where ngtcp2 configure failed) and the
+Windows leg (whose compile command has no `WEBLOX_HAVE_NGTCP2`) both failed at
+`src/webtransport.c:2229` with `call to undeclared function 'wt_dgram_log'`.
+The helper is now unconditional. `weblox --self-test` also runs the prefix
+framing check and prints `SELFTEST datagram_prefix=ok`, so a regression is
+caught without a live join.
+
+### The macOS O3 archive was republished; the old pin was stale (2026-12-06)
+
+The macOS host-smoke leg failed downloading
+`engine-macos-arm64-static-o3.tar.zst`: expected `95621875…`, actual
+`17f35f31…`. The downloaded 93,171,132 B file is valid zstd and contains
+`include/WC.h` with the pinned `WC_H_SHA256` (`5f58ea91…`) and
+`lib/libwebloxengine.a`. `deps/pins.env` now pins `17f35f31…`; the old
+“120,740,121 B / 95621875…” sentence in `docs/ENGINE.md` was stale.
+
+### O2 is not published; asking for it selects O0 (2026-12-06)
+
+`deps/pins.env` has O0 and O3 engine pins, no O1/O2. Configuring
+`-DWEBLOX_ENGINE_OPT=O2` therefore falls back O2 -> O1 -> O0 with a warning;
+the resulting 1.1 GiB archive is O0, not O2. Its self-test passes, but a 30 s
+live run made **3 presents** (O3 makes about 1,165 in the same window), so it
+is not a useful performance build. The host itself at `-O2` against the O3
+engine (`build-host-o2`) passed self-test and, on a warm content cache, made
+905 presents and 4 gaps in 30 s, versus 1,165 presents and 7 gaps for the O3
+host in the same setup. Those are one run each, not a benchmark. A real engine
+O2 build needs source mode or a published O2 archive; it was not run here.
+
+### The remaining spikes are engine worker asset streaming (2026-12-06)
+
+A focused 50 s run with 11 gaps sampled `/proc/<pid>/task/*/stat` every 20 ms.
+During a 1,407 ms gap the busiest `weblox-worker` used 1.21 s of CPU (1.73 s
+across all threads); during a 1,560 ms gap it used 1.34 s (2.99 s total). Most
+gaps had a host turn under 32 ms, and every `[gap]` line reported `parks=0
+blocks=0` with only tens of datagrams. No gap occurred after 17.7 s; the last
+32 s had none. A 60 s run with 43 gaps was still loading (577 presents, loading
+screen removed near the end), so those are load, not gameplay. This is engine
+asset decode/stream work on its worker threads, not a host turn stall; no
+host-side fix is known. Focusing the window changed the present count but did
+not remove the gaps. Details and the GPU comparison are in
+[`docs/RENDERING.md`](docs/RENDERING.md#remaining-gaps-are-engine-worker-streaming-2026-12-06).
+
+### Default WebGPU is the Intel GPU; software Vulkan is about 8x slower (2026-12-06)
+
+30 s focused runs on this box: the default WebGPU path made **1,165 presents
+with 7 gaps**; forcing `VK_ICD_FILENAMES=…/lvp_icd.json` made **142 presents
+with 18 gaps**. The default is the Intel UHD 620, not llvmpipe. GL is a slower
+fallback: the hardware GL run made 52,459 `glDraw*` calls and the software GL
+run 19,524, and neither increments `webgpu_presents`, so their `[gap]` count
+is not comparable.
+
 ### Unreliable datagrams were shifted one byte, which froze players and the peer clock (2026-12-06)
 
 RbxTransport sends positions, time sync and most replication as WebTransport

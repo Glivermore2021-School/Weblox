@@ -33,6 +33,7 @@
 #include "ua.h"
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,6 +101,57 @@ typedef int wt_socket;
 #else
 #define WT_BACKEND_READY 0
 #endif
+
+/* `WC_WT_DGRAM_LOG=1` dumps the first 32 bytes of each datagram.  The engine
+ * parses its own RbxTransport header out of this payload, so a malformed or
+ * shifted byte here shows up as `onDatagramReceived. Error parsing datagram
+ * header` on the engine side.  This lives outside the ngtcp2/TLS guards: the
+ * send path calls it even when the transport backend is compiled out, which is
+ * the configuration the CI smoke legs use. */
+static void wt_dgram_log(const char* dir, const uint8_t* data, size_t len) {
+  if (!getenv("WC_WT_DGRAM_LOG") || !data || !len) return;
+  char hex[3 * 32 + 1];
+  size_t n = len < 32 ? len : 32;
+  for (size_t i = 0; i < n; ++i) snprintf(hex + i * 3, 4, "%02x ", data[i]);
+  hex[n * 3] = '\0';
+  fprintf(stderr, "[wt] dgram %s %zu B %s\n", dir, len, hex);
+}
+
+static _Atomic unsigned long long g_wt_dgrams_in, g_wt_dgram_bytes_in;
+static _Atomic unsigned long long g_wt_dgrams_out, g_wt_dgram_bytes_out;
+
+void weblox_wt_get_dgram_stats(weblox_wt_dgram_stats* out) {
+  if (!out) return;
+  out->datagrams_in = atomic_load(&g_wt_dgrams_in);
+  out->bytes_in = atomic_load(&g_wt_dgram_bytes_in);
+  out->datagrams_out = atomic_load(&g_wt_dgrams_out);
+  out->bytes_out = atomic_load(&g_wt_dgram_bytes_out);
+}
+
+int weblox_wt_datagram_payload(const unsigned char* data, size_t len,
+                               const unsigned char** payload,
+                               size_t* payload_len) {
+  /* The prefix is the quarter-stream id of the CONNECT stream, which is 0.
+   * A non-zero value belongs to a different stream, and a datagram shorter
+   * than prefix+header cannot be an RbxTransport packet. */
+  if (!data || len < 2 || data[0] != 0) return 0;
+  if (payload) *payload = data + 1;
+  if (payload_len) *payload_len = len - 1;
+  return 1;
+}
+
+int weblox_wt_datagram_selftest(void) {
+  static const unsigned char framed[] = {0x00, 0x05, 0x00, 0x01};
+  static const unsigned char wrong[] = {0x01, 0x05};
+  const unsigned char* p = NULL;
+  size_t n = 0;
+  if (!weblox_wt_datagram_payload(framed, sizeof framed, &p, &n)) return 0;
+  if (p != framed + 1 || n != 3 || p[0] != 0x05 || p[2] != 0x01) return 0;
+  if (weblox_wt_datagram_payload(wrong, sizeof wrong, &p, &n)) return 0;
+  if (weblox_wt_datagram_payload(framed, 1, &p, &n)) return 0;
+  if (weblox_wt_datagram_payload(NULL, 0, &p, &n)) return 0;
+  return 1;
+}
 
 #if defined(WEBLOX_HAVE_NGHTTP3)
 typedef struct wt_write {
@@ -1251,38 +1303,29 @@ static int wt_recv_stream_data(ngtcp2_conn* conn, uint32_t flags,
   return 0;
 }
 
-/* `WC_WT_DGRAM_LOG=1` dumps the first 32 bytes of each datagram.  The engine
- * parses its own RbxTransport header out of this payload, so a malformed or
- * shifted byte here shows up as `onDatagramReceived. Error parsing datagram
- * header` on the engine side. */
-static void wt_dgram_log(const char* dir, const uint8_t* data, size_t len) {
-  if (!getenv("WC_WT_DGRAM_LOG") || !data || !len) return;
-  char hex[3 * 32 + 1];
-  size_t n = len < 32 ? len : 32;
-  for (size_t i = 0; i < n; ++i) snprintf(hex + i * 3, 4, "%02x ", data[i]);
-  hex[n * 3] = '\0';
-  fprintf(stderr, "[wt] dgram %s %zu B %s\n", dir, len, hex);
-}
-
 static int wt_recv_datagram(ngtcp2_conn* conn, uint32_t flags,
                             const uint8_t* data, size_t datalen,
                             void* user_data) {
   (void)conn; (void)flags;
   wt_conn* c = (wt_conn*)user_data;
+  atomic_fetch_add(&g_wt_dgrams_in, 1);
+  atomic_fetch_add(&g_wt_dgram_bytes_in, datalen);
   fprintf(stderr, "[wt] datagram in %zu B\n", datalen);
   wt_dgram_log("in", data, datalen);
-  if (c->datagram_prefix && datalen > 0) {
+  if (c->datagram_prefix) {
     /* Chrome's `datagrams.readable` yields only the bytes after this one-byte
      * prefix; passing it through shifted every RbxTransport header by a byte,
      * so the engine logged `Error parsing datagram (N bytes) header` and
      * dropped every unreliable replication/time-sync packet (measured
      * 2026-12-06: 1057/1057 incoming datagrams started 00 and none parsed). */
-    if (data[0] != 0) {
+    const unsigned char* payload = data;
+    size_t payload_len = datalen;
+    if (!weblox_wt_datagram_payload(data, datalen, &payload, &payload_len)) {
       ++c->dropped;
       return 0;
     }
-    ++data;
-    --datalen;
+    data = payload;
+    datalen = payload_len;
   }
   if (datalen > 0) wt_deliver(c, WT_RING_DATAGRAM, 0, data, (u32)datalen);
   return 0;
@@ -2226,6 +2269,8 @@ static void wt_send_datagram_impl(struct w2c_env* env, u32 id, u32 ptr,
     wt_signal_owner(conn, "rbx_wasm_rna_on_datagram_lost", args, 3);
     return;
   }
+  atomic_fetch_add(&g_wt_dgrams_out, 1);
+  atomic_fetch_add(&g_wt_dgram_bytes_out, len);
   wt_dgram_log("out", bytes, len);
 #if defined(WEBLOX_HAVE_NGTCP2) && defined(WEBLOX_HAVE_NGHTTP3)
   if (conn->qc && conn->handshake_done) {

@@ -10,6 +10,7 @@
 #include "host.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 
 typedef void (*wt_signal_fn)(const char* name, const u32* args, u32 argc);
 
@@ -30,6 +31,27 @@ bool wt_connect(const char* url);
 void wt_set_signal(wt_signal_fn fn);
 
 u32 wt_active_connections(void);
+
+// Cumulative datagram counters.  `[gap]` prints their delta since the last
+// present so a spike can be tied to replication traffic rather than guessed at.
+typedef struct {
+  unsigned long long datagrams_in;
+  unsigned long long bytes_in;
+  unsigned long long datagrams_out;
+  unsigned long long bytes_out;
+} weblox_wt_dgram_stats;
+
+void weblox_wt_get_dgram_stats(weblox_wt_dgram_stats* out);
+
+// Strip the one-byte WebTransport datagram prefix.  Returns 1 when `data` is a
+// framed RbxTransport datagram, 0 when it is too short or the prefix is not the
+// CONNECT stream's zero.  `payload`/`payload_len` are optional outputs.
+int weblox_wt_datagram_payload(const unsigned char* data, size_t len,
+                               const unsigned char** payload,
+                               size_t* payload_len);
+
+// Framing regression check, run by `weblox --self-test`.
+int weblox_wt_datagram_selftest(void);
 
 // Compare a peer certificate SHA-256 (lowercase hex) with pins from joinScript.
 bool wt_pin_matches(u32 connection_id, const unsigned char* digest, size_t len);

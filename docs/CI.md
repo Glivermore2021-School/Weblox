@@ -44,12 +44,13 @@ the full Chocolatey `openssl` package pinned as
 `OPENSSL_ROOT_DIR`, which `FindOpenSSL` reads from the environment.
 The macOS leg passes `install-lld: 'true'` because the static link needs
 `ld64.lld`; see [`docs/ENGINE.md`](ENGINE.md#linking-on-macos) for
-why.  All three legs use the default O3; the macOS 0.749 O3 archive on the
-Release is the pre-trap-hook build, and its Apple-clang rebuild was cancelled at
-the 6 h job cap, so the macOS leg compiles with Homebrew LLVM 18.1.8 (see
-[`docs/ENGINE.md`](ENGINE.md#build-cost)).  CMake still falls back to the next
+why.  All three legs use the default O3. The macOS O3 asset downloaded on
+2026-12-06 is **93,171,132 B** / `17f35…`; its `WC.h` matches
+`WC_H_SHA256`, and `deps/pins.env` was updated after the old `9562…` pin
+failed the host-smoke hash check.  CMake still falls back to the next
 published level (O2, O1, then O0) when a platform has no O3, never to an
-unpinned bundle.  Measured 2026-12-04: the `macos-15` leg of build-engine run
+unpinned bundle.  That fallback goes *down*: requesting O2 when only O0 and O3
+exist selects O0, not O3.  Measured 2026-12-04: the `macos-15` leg of build-engine run
 47435430012 acquired a runner and started its steps (it then skipped because
 the dispatch selected `platforms=linux-x64`), unlike the macOS leg of run
 47145531396, which was cancelled before starting.  Whether the pinned
@@ -61,6 +62,18 @@ the job regenerates `data/meta.json` from `data/WebClient.fsindex.txt` and fails
 if the committed file differs, so a stale asset size fails the change that made
 it stale instead of surfacing at boot. Every leg consumes the same prebuilt
 static archive; no leg compiles the engine.
+
+Host coverage is three legs: `ubuntu-24.04` (linux-x64), `windows-2022`
+(windows-x64) and `macos-15` (macos-arm64); `build-host.yml` packages the same
+three. `build-engine.yml` has six legs (linux-x64, linux-arm64, macos-arm64,
+macos-x64, windows-x64, windows-arm64), but there is no host smoke or host
+package leg for linux-arm64 or macos-x64. CMake supports those targets; they
+were not built here.
+
+On 2026-12-06 the first run against the datagram change failed Ubuntu and
+Windows at `src/webtransport.c:2229` because `wt_dgram_log` sat inside the TLS
+guard; it is now unconditional. macOS failed earlier, at configure, on the
+stale archive hash. All three are failures the matrix is meant to catch.
 Source mode (`-DWEBLOX_ENGINE_MODE=source`) remains the validation path for
 generated-C changes; `WEBLOX_ENGINE_OPT=auto` (the default) gives it O0.
 `prebuilt` uses the same option to select `engine-<platform>-static-o0` or

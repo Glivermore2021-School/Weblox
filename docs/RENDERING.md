@@ -353,13 +353,14 @@ lines, not the raw counts: after the change no turn blocked in acquire or
 present. The remaining 1 s gap had no `[stall]` line, i.e. the host was not
 blocked inside a turn.
 
-### Remaining gaps are engine-side (2026-12-06)
+### Remaining gaps are engine worker streaming (2026-12-06)
 
 `WC_STALL_LOG=1` now also prints one `[gap]` line per present gap over 250 ms:
-gap length, turns since the previous present, and the longest turn in the gap
-with its pump/engine/host/present split. `[slow]` is printed for shader-module,
-render-pipeline or compute-pipeline creation over 50 ms. The first gap of a
-60 s run reads:
+gap length, turns since the previous present, the longest turn in the gap with
+its pump/engine/host/present split, and the datagram/fetch deltas since the
+previous present. `[slow]` is printed for shader-module, render-pipeline or
+compute-pipeline creation over 50 ms. The first gap of an earlier 60 s run
+reads:
 
 ```
 [gap] t=3622ms gap=913ms turns=1514 max_turn=4ms (pump 0 engine 4 host 0 present 0) presents=12
@@ -369,8 +370,49 @@ In that run there were 8 gaps (worst 913 ms, 2,384 presents), **all before
 11.4 s**; the last 48.6 s had none. Seven of the eight had a longest turn under
 32 ms and no `[slow]` line, so the host was not blocked — the engine did not
 call `presentBrowserFrame`. Two other 60 s runs had 11 and 18 gaps (worst 1,449
-and 1,155 ms) with the same short-turn shape. These are the engine's own
-load/stream work, not a host stall inside a turn.
+and 1,155 ms) with the same short-turn shape.
+
+A focused 50 s run on 2026-12-06 attributes the remaining gaps to the engine's
+worker threads. It made 11 gaps, the last at 17.7 s, then **no gap for the
+remaining 32 s** (1,157 presents). Sampling `/proc/<pid>/task/*/stat` every
+20 ms showed CPU busy in threads named `weblox-worker`, not in a host turn:
+
+| gap | busiest worker CPU | all-thread CPU | max host turn | parks |
+| --- | --- | --- | --- | --- |
+| 1,407 ms | 1.21 s | 1.73 s | 9 ms | 0 |
+| 1,560 ms | 1.34 s | 2.99 s | 438 ms | 0 |
+| 564 ms | 0.28 s | 0.93 s | 31 ms | 0 |
+
+Every one of those `[gap]` lines reported `parks=0 blocks=0`; the datagram
+delta was tens of packets, not a replication burst. These are the engine's
+asset decode/stream jobs running on its pthread workers, and the renderer waits
+for them. They are not a host stall inside a turn.
+
+A 60 s run with **43 gaps** looked much worse, but it was still loading: it
+made only 577 presents and `defaultLoadingScreenRemoved` arrives near the end
+of its log. Loading-screen time must not be counted as steady-state gameplay.
+The 20 s final run made 603 presents with no `[gap]` lines.
+
+Focusing the X window is a confounder in short runs. The Weblox window was
+mapped but `_NET_ACTIVE_WINDOW` named another window; raising/focusing it
+raised the present count (500 presents/35 s focused versus 120/25 s before the
+test), but the gaps remained. Focus is not the cause or the fix.
+
+### The default WebGPU path is the Intel GPU (2026-12-06)
+
+30 s focused runs, same settings and warm content cache:
+
+| path | presents | gaps >250 ms | notes |
+| --- | --- | --- | --- |
+| WebGPU, default adapter | 1,165 | 7 | Intel UHD 620 (Vulkan) |
+| WebGPU, `VK_ICD_FILENAMES=…/lvp_icd.json` | 142 | 18 | llvmpipe, ~8x fewer presents |
+| GL, hardware | — | — | 52,459 `glDraw*` calls; GL does not increment `webgpu_presents` |
+| GL, `LIBGL_ALWAYS_SOFTWARE=1` | — | — | 19,524 `glDraw*` calls |
+
+The default run is not software Vulkan. Forcing llvmpipe makes the same join
+much slower and adds gaps, so it is not a useful fallback for this stutter.
+The GL path has no comparable present counter; its draw counts are not frame
+counts.
 
 The host loop also stops spinning between turns: `weblox_deferred_pump` reports
 whether it ran anything, and `main.c` sleeps 1 ms when it did not, matching the

@@ -447,6 +447,12 @@ int main(int argc, char** argv) {
               "beside the executable)\n");
       _Exit(WEBLOX_EXIT_STARTUP);
     }
+    if (!weblox_wt_datagram_selftest()) {
+      fprintf(stderr,
+              "[host] self-test: datagram prefix framing failed\n");
+      _Exit(WEBLOX_EXIT_STARTUP);
+    }
+    printf("SELFTEST datagram_prefix=ok\n");
     printf("SELFTEST meta=%s\n", meta);
     _Exit(0);
   }
@@ -523,6 +529,15 @@ int main(int argc, char** argv) {
   long long gap_turns = 0;
   long long gap_max_turn_ns = 0, gap_max_pump_ns = 0, gap_max_engine_ns = 0;
   long long gap_max_host_ns = 0, gap_max_present_ns = 0;
+  /* Transport/fetch totals at the last present.  The delta printed with a gap
+   * distinguishes replication bursts and parked asset fetches from a frame the
+   * engine simply did not present. */
+  weblox_wt_dgram_stats gap_dgram_base = {0};
+  unsigned long gap_parks_base = 0, gap_blocks_base = 0;
+  weblox_wt_get_dgram_stats(&gap_dgram_base);
+#ifdef WEBLOX_USE_HTTP
+  weblox_http_stats(&gap_parks_base, &gap_blocks_base);
+#endif
   const int stall_log = getenv("WC_STALL_LOG") != NULL;
   const long long t_loop = now_ns();
   /* No budget means run until the window closes or Ctrl+C, the same default
@@ -578,6 +593,13 @@ int main(int argc, char** argv) {
     {
       const u64 presents_now = webgpu_presents();
       if (presents_now != presents_seen) {
+        weblox_wt_dgram_stats dg;
+        weblox_wt_get_dgram_stats(&dg);
+        unsigned long parks_now = gap_parks_base;
+        unsigned long blocks_now = gap_blocks_base;
+#ifdef WEBLOX_USE_HTTP
+        weblox_http_stats(&parks_now, &blocks_now);
+#endif
         /* The first present ends startup and the join handshake; it is not a
          * frame-to-frame stall and would otherwise dominate the maximum. */
         if (presents_seen != 0) {
@@ -588,18 +610,25 @@ int main(int argc, char** argv) {
             fprintf(stderr,
                     "[gap] t=%lldms gap=%lldms turns=%lld max_turn=%lldms"
                     " (pump %lld engine %lld host %lld present %lld)"
-                    " presents=%llu\n",
+                    " presents=%llu dgram_in=%llu dgram_bytes=%llu"
+                    " parks=%lu blocks=%lu\n",
                     (p_present - t_loop) / 1000000, gap / 1000000, gap_turns,
                     gap_max_turn_ns / 1000000, gap_max_pump_ns / 1000000,
                     gap_max_engine_ns / 1000000, gap_max_host_ns / 1000000,
                     gap_max_present_ns / 1000000,
-                    (unsigned long long)presents_now);
+                    (unsigned long long)presents_now,
+                    dg.datagrams_in - gap_dgram_base.datagrams_in,
+                    dg.bytes_in - gap_dgram_base.bytes_in,
+                    parks_now - gap_parks_base, blocks_now - gap_blocks_base);
         }
         last_present_ns = p_present;
         presents_seen = presents_now;
         gap_turns = 0;
         gap_max_turn_ns = gap_max_pump_ns = gap_max_engine_ns = 0;
         gap_max_host_ns = gap_max_present_ns = 0;
+        gap_dgram_base = dg;
+        gap_parks_base = parks_now;
+        gap_blocks_base = blocks_now;
       }
     }
     if (!ran) {

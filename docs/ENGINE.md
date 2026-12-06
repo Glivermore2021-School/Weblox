@@ -53,10 +53,12 @@ pinned in `deps/pins.env`. The import audit leaves
 WebTransport probe imports are implemented. The 0.749 O3 archives exist for
 all three platforms. Run `47564885723` (2026-12-05) rebuilt linux-x64
 (**97,508,779 B**, SHA-256 `79ed5670…`, 2 h 38 m) and windows-x64
-(**103,399,907 B**, `fbb83613…`, 1 h 45 m) with the trap hook; macos-arm64 is
-still **120,740,121 B** / `95621875…` from run `47445526632` because its
-Apple-clang rebuild was cancelled at the 6 h job cap with 17/35 TUs done. The
-leg now compiles with Homebrew LLVM 18.1.8 (see [Build cost](#build-cost)). Every published 0.749 archive carries `WC.h` `5f58ea91…`, so any of
+(**103,399,907 B**, `fbb83613…`, 1 h 45 m) with the trap hook. The
+macos-arm64 asset downloaded on 2026-12-06 is **93,171,132 B** /
+`17f35f31…`; its `include/WC.h` is `5f58ea91…` and it contains
+`lib/libwebloxengine.a`. The old **120,740,121 B** / `95621875…` pin failed
+the host-smoke hash check, so `deps/pins.env` now names the current asset. The
+leg compiles with Homebrew LLVM 18.1.8 (see [Build cost](#build-cost)). Every published 0.749 archive carries `WC.h` `5f58ea91…`, so any of
 them pairs with this header. The Linux archive has now been three sizes for
 that one header (97,517,327 B on 2026-12-03, 126,355,803 B on 2026-12-05,
 97,508,779 B later on 2026-12-05); see
@@ -130,6 +132,13 @@ The opt level is part of the asset name. Without it, a rebuild at a different
 `opt` silently replaces an asset whose SHA-256 is pinned in `deps/pins.env`,
 and every consumer fails hash verification. That happened once; the naming rule
 is the fix.
+
+O1 and O2 are not published for 0.749: `deps/pins.env` has O0 and O3 only.
+`-DWEBLOX_ENGINE_OPT=O2` therefore falls back O2 -> O1 -> O0, not to O3, and
+the warning can be missed. Measured 2026-12-06: the O0 fallback self-tests but
+made **3 presents** in a 30 s live run, while O3 made about **1,165**. Use O3
+for a performance build, or source mode with O2 for a real O2 compile (not
+measured here).
 
 **Static only.** No `.so`, `.dylib` or `.dll` is produced or shipped. A static
 archive has no export table, so the PE 65,535-symbol ceiling does not exist and
