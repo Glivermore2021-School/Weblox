@@ -166,6 +166,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | [`docs/WEBTRANSPORT-STACK.md`](docs/WEBTRANSPORT-STACK.md) | libwtf/picoquic comparison and why ngtcp2 + nghttp3 stays |
 | [`docs/ENGINE-SOURCE.md`](docs/ENGINE-SOURCE.md) | what is inside the wasm, the JS loader contract, the WebGPU discrepancy |
 | [`docs/JOIN.md`](docs/JOIN.md) | gamejoin request, loader handoff, host pre-join, the replication stream |
+| [`docs/FETCH.md`](docs/FETCH.md) | asset fetching: blocking vs JSPI imports, connection reuse, the content mirror and the engine-fetch cache |
 | [`docs/RENDERING.md`](docs/RENDERING.md) | WebGPU-first decision, GL fallback gate, the visible-frame measurements |
 | [`docs/ENGINE-UPDATE.md`](docs/ENGINE-UPDATE.md) | the per-client engine update runbook |
 | [`data/README.md`](data/README.md) | the client asset index and how to regenerate it |
@@ -193,6 +194,45 @@ that `prepare.c` keeps `FFlagWasmPreferWebGPU=False` because none is measured,
 predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
+
+### Asset fetches paid a handshake each, and both caches were dead (2026-12-06)
+
+`js_fetch_file` and `emscripten_start_fetch` created a fresh `curl_easy_init()`
+handle per request, so every asset GET paid a resolve + TCP + TLS handshake
+(582 GETs in a 7.5-minute join). One handle per thread, reset between requests,
+measured on the same binary over two 60 s joins (`WC_HTTP_FRESH=1` is the old
+path): fetch median **607 → 147 ms**, mean 697 → 216, p95 1076 → 674, max
+2588 → 1165, and HTTP 200 responses **54 → 244**.
+
+Four more defects in the same path, each measured:
+
+- `weblox_fs_write_file` never created the parent directory, so every mirrored
+  asset was dropped silently: **0** `[fetch] cached` lines over 100+
+  `js_fetch_file` calls, and no `data/content` after an hour of play. A 40 s
+  run now writes **95 files / 75 MB**; the next launch serves **96** files
+  locally instead of downloading them.
+- The mirror key included the CDN's per-join `?__token__=…`, so a working
+  mirror would file each join's copy under a new name; the key is the path.
+- Textures and meshes do not go through `js_fetch_file` at all, so nothing
+  cached the engine's own GETs: **86** CDN GETs in a 40 s run with the content
+  mirror already warm. They now use a disk cache for content-addressed CDN
+  paths: **295** `[http] disk hit` responses in a 45 s run.
+- Preloading `InExperience.rbxm` from that cache without its 128 B
+  `InExperience_checksum` made the engine throw `Unrecognized format` and stop
+  at `Error loading core scripts`, with `presents=0` (reproduced twice with the
+  cache, never without it). The pair is now all-or-nothing.
+- The per-thread completion ring held 64 entries and dropped **64**
+  completions in a 45 s join — each a response the guest waits for forever.
+  It grows on demand now; 0 drops.
+
+This is not a caching-only gap. The page's async imports are JSPI
+(`handleAsync`, `rbx_futex_wait_main_jspi`), so an awaited fetch suspends the
+wasm stack and the event loop keeps rendering. The pinned engine has no
+asyncify imports and wasm2c has no stackful suspension, so each awaited import
+blocks its caller: one fetch in flight per worker, and a main-thread await
+parks the turn until the data arrives. That is the freeze the user sees, and
+closing it needs suspension, not another cache. Numbers, probes and the cache
+layout: [`docs/FETCH.md`](docs/FETCH.md).
 
 ### The black window was the WebGL backend, not the join (2026-12-06)
 

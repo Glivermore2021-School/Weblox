@@ -64,7 +64,11 @@ enum weblox_fetch_layout {
 
 #define MAX_BODY     (256u << 20)
 #define MAX_HEADERS  64
-#define MAX_CBS      64
+/* Upper bound on the completion ring; it grows on demand from 64.  The old
+ * fixed 64 dropped completions during the join's asset burst (measured
+ * 2026-12-06: 64 `completion queue full` lines in one 45 s run), and a dropped
+ * completion is a response the guest waits for forever. */
+#define MAX_CBS      (64u << 10)
 #define MAX_GHDRS    128
 
 // All guest reads/writes funnel through guest.h's guest_ptr().  These small
@@ -116,6 +120,75 @@ static int http_thread_log(void) {
   return cached;
 }
 
+/* ------------------------------------------------------ curl lifecycle ---
+ * libcurl keeps its DNS cache and connection pool on the easy handle, not in
+ * the process.  Creating a fresh handle per request therefore pays a resolve +
+ * TCP + TLS handshake every time.  Measured 2026-12-06 on a Crossroads join:
+ * 582 asset GETs in ~8 minutes (~1.4/s), every one on a new connection.
+ *
+ * One handle per thread, reset between requests, keeps the pool: the same
+ * thread reuses a keep-alive connection to fts.rbxcdn.com and
+ * contentdelivery.roblox.com.  `WC_HTTP_FRESH=1` restores the per-request
+ * handle so the two paths can be compared from one binary. */
+static WEBLOX_TLS CURL* g_easy;
+
+static void curl_global_once(void) { curl_global_init(CURL_GLOBAL_ALL); }
+
+#if defined(_WIN32)
+static INIT_ONCE g_curl_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK curl_once_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+  (void)once;
+  (void)param;
+  (void)ctx;
+  curl_global_once();
+  return TRUE;
+}
+static void curl_ensure(void) {
+  InitOnceExecuteOnce(&g_curl_once, curl_once_cb, NULL, NULL);
+}
+#else
+static pthread_once_t g_curl_once = PTHREAD_ONCE_INIT;
+static void curl_ensure(void) { pthread_once(&g_curl_once, curl_global_once); }
+#endif
+
+static CURL* easy_begin(void) {
+  curl_ensure();
+  if (getenv("WC_HTTP_FRESH")) return curl_easy_init();
+  CURL* curl = g_easy;
+  if (!curl) {
+    curl = curl_easy_init();
+    g_easy = curl;
+  } else {
+    curl_easy_reset(curl);
+  }
+  return curl;
+}
+
+// Clean up only a handle that is not this thread's cached one.
+static void easy_end(CURL* curl) {
+  if (curl && curl != g_easy) curl_easy_cleanup(curl);
+}
+
+// Monotonic milliseconds for the fetch timing below.
+static double now_ms(void) {
+#if defined(_WIN32)
+  static LARGE_INTEGER frequency;
+  static int have_frequency;
+  if (!have_frequency) {
+    QueryPerformanceFrequency(&frequency);
+    have_frequency = 1;
+  }
+  LARGE_INTEGER counter;
+  QueryPerformanceCounter(&counter);
+  if (!frequency.QuadPart) return 0.0;
+  return (double)counter.QuadPart * 1000.0 / (double)frequency.QuadPart;
+#else
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+  return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+#endif
+}
+
 static char* dup_str(const char* s) {
   size_t n = strlen(s) + 1;
   char* p = (char*)malloc(n);
@@ -161,16 +234,35 @@ typedef struct {
   u32 fetch;
   u32 index;  // indirect function table index from the guest attribute block
 } cb_t;
-static WEBLOX_TLS cb_t g_cb[MAX_CBS];
+static WEBLOX_TLS cb_t* g_cb;
+static WEBLOX_TLS unsigned g_cb_cap;
 static WEBLOX_TLS unsigned g_cb_head;
 static WEBLOX_TLS unsigned g_cb_count;
 
+static int cb_reserve(unsigned want) {
+  if (want <= g_cb_cap) return 1;
+  unsigned cap = g_cb_cap ? g_cb_cap : 64;
+  while (cap < want && cap < MAX_CBS) cap *= 2;
+  if (cap > MAX_CBS) cap = MAX_CBS;
+  if (want > cap) return 0;
+  cb_t* grown = (cb_t*)malloc((size_t)cap * sizeof *grown);
+  if (!grown) return 0;
+  for (unsigned i = 0; i < g_cb_count; ++i)
+    grown[i] = g_cb[(g_cb_head + i) % g_cb_cap];
+  free(g_cb);
+  g_cb = grown;
+  g_cb_cap = cap;
+  g_cb_head = 0;
+  return 1;
+}
+
 static void cb_push(u32 fetch, u32 index) {
   if (!index) return;
-  if (g_cb_count >= MAX_CBS) {
-    fprintf(stderr, "[http] completion queue full, dropping fetch=%u\n", fetch);
+  if (!cb_reserve(g_cb_count + 1)) {
+    fprintf(stderr, "[http] completion queue full (%u), dropping fetch=%u\n",
+            g_cb_cap, fetch);
   } else {
-    unsigned slot = (g_cb_head + g_cb_count) % MAX_CBS;
+    unsigned slot = (g_cb_head + g_cb_count) % g_cb_cap;
     g_cb[slot].fetch = fetch;
     g_cb[slot].index = index;
     ++g_cb_count;
@@ -182,9 +274,9 @@ static void cb_push(u32 fetch, u32 index) {
 
 static int cb_pop(cb_t* out) {
   int ok = 0;
-  if (g_cb_count) {
+  if (g_cb_count && g_cb_cap) {
     *out = g_cb[g_cb_head];
-    g_cb_head = (g_cb_head + 1) % MAX_CBS;
+    g_cb_head = (g_cb_head + 1) % g_cb_cap;
     --g_cb_count;
     ok = 1;
   }
@@ -192,13 +284,14 @@ static int cb_pop(cb_t* out) {
 }
 
 void weblox_http_drop(u32 fetch) {
+  if (!g_cb_cap) return;
   unsigned i = 0;
   while (i < g_cb_count) {
-    unsigned slot = (g_cb_head + i) % MAX_CBS;
+    unsigned slot = (g_cb_head + i) % g_cb_cap;
     if (g_cb[slot].fetch == fetch) {
       for (unsigned j = i; j + 1 < g_cb_count; ++j) {
-        unsigned dst = (g_cb_head + j) % MAX_CBS;
-        unsigned src = (g_cb_head + j + 1) % MAX_CBS;
+        unsigned dst = (g_cb_head + j) % g_cb_cap;
+        unsigned src = (g_cb_head + j + 1) % g_cb_cap;
         g_cb[dst] = g_cb[src];
       }
       --g_cb_count;
@@ -649,7 +742,7 @@ static size_t jar_sink(char* ptr, size_t size, size_t nmemb, void* userdata) {
 // Seed the share with `.ROBLOSECURITY` and let www.roblox.com set the rest.
 static int cookie_jar_bootstrap(const char* cookie) {
   if (!cookie || !*cookie) return -1;
-  CURL* curl = curl_easy_init();
+  CURL* curl = easy_begin();
   if (!curl) return -1;
   cookie_share_enable(curl);
   const char* value = cookie;
@@ -665,13 +758,13 @@ static int cookie_jar_bootstrap(const char* cookie) {
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, jar_sink);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
   CURLcode rc = curl_easy_perform(curl);
-  curl_easy_cleanup(curl);
+  easy_end(curl);
   if (rc != CURLE_OK) {
     fprintf(stderr, "[http] cookie jar bootstrap: %s\n", curl_easy_strerror(rc));
     return -1;
   }
   struct curl_slist* cookies = NULL;
-  CURL* list = curl_easy_init();
+  CURL* list = easy_begin();
   if (list) {
     cookie_share_enable(list);
     curl_easy_getinfo(list, CURLINFO_COOKIELIST, &cookies);
@@ -679,7 +772,7 @@ static int cookie_jar_bootstrap(const char* cookie) {
     for (struct curl_slist* c = cookies; c; c = c->next) ++n;
     fprintf(stderr, "[http] cookie jar: %d cookie(s)\n", n);
     curl_slist_free_all(cookies);
-    curl_easy_cleanup(list);
+    easy_end(list);
   }
   return 0;
 }
@@ -800,7 +893,7 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
         (long long)place, id1, id2);
     if (body_len <= 0 || (size_t)body_len >= sizeof body) return -1;
 
-    CURL* curl = curl_easy_init();
+    CURL* curl = easy_begin();
     if (!curl) return -1;
     if (getenv("WC_COOKIE_JAR")) {
       static int bootstrapped;
@@ -849,7 +942,7 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
     reply.data = (char*)malloc(reply.cap);
     if (!reply.data) {
       curl_slist_free_all(list);
-      curl_easy_cleanup(curl);
+      easy_end(curl);
       return -1;
     }
     reply.data[0] = 0;
@@ -880,7 +973,7 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
     CURLcode rc = curl_easy_perform(curl);
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(curl);
+    easy_end(curl);
     curl_slist_free_all(list);
     if (rc != CURLE_OK || reply.overflow || !reply.data) {
       fprintf(stderr, "[http] gamejoin attempt %d failed (%d)\n", attempt + 1,
@@ -982,7 +1075,8 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out,
   *out = NULL;
   *out_len = 0;
   if (!url || !*url) return -1;
-  CURL* curl = curl_easy_init();
+  const double started = now_ms();
+  CURL* curl = easy_begin();
   if (!curl) return -1;
   buf_t body = {NULL, 0, 0, max_bytes ? max_bytes : MAX_BODY, 0};
   struct curl_slist* list = NULL;
@@ -1027,14 +1121,14 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out,
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
   CURLcode rc = curl_easy_perform(curl);
   if (list) curl_slist_free_all(list);
-  curl_easy_cleanup(curl);
+  easy_end(curl);
   if (rc != CURLE_OK || body.overflow || !body.data) {
     fprintf(stderr, "[http] GET %s failed (%d)\n", url, (int)rc);
     free(body.data);
     return -1;
   }
-  if (strstr(url, "users.roblox.com"))
-    fprintf(stderr, "[http] GET %s -> %zu bytes\n", url, body.len);
+  fprintf(stderr, "[http] GET %s -> %zu bytes in %.0f ms\n", url, body.len,
+          now_ms() - started);
   *out = body.data;
   *out_len = body.len;
   return 0;
@@ -1077,6 +1171,29 @@ static int add_header(struct curl_slist** list, char* text, char** owned,
 }
 
 // --------------------------------------------------------------- imports ---
+// Publish a finished response the way an XHR completion does: fill the fetch
+// object, keep the header text, and queue the guest's callbacks.  Shared by
+// the network path and the disk-cache hit so both look identical to the guest.
+static void finish_fetch(u32 fetch, u32 data, size_t len, long code,
+                         const char* headers, u32 cb_ready, u32 cb_ok,
+                         u32 cb_err) {
+  guest_put_u32(fetch + FETCH_DATA, data);
+  guest_put_u64(fetch + FETCH_NUM_BYTES, len);
+  guest_put_u64(fetch + FETCH_DATA_OFFSET, 0);
+  guest_put_u64(fetch + FETCH_TOTAL, len);
+  put_u16(fetch + FETCH_READY_STATE, 4);
+  put_u16(fetch + FETCH_STATUS,
+          (u16)((code > 0 && code <= 65535) ? code : 0));
+  unsigned char* status_text = guest_ptr(fetch + FETCH_STATUS_TEXT,
+                                         STATUS_TEXT_CAP);
+  if (status_text)
+    snprintf((char*)status_text, STATUS_TEXT_CAP, "%s",
+             code == 200 ? "OK" : code ? "Error" : "NetworkError");
+  hdr_set(fetch, headers);
+  cb_push(fetch, cb_ready);
+  cb_push(fetch, (code >= 200 && code < 300) ? cb_ok : cb_err);
+}
+
 void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
   (void)env;
   u32 attr = fetch + FETCH_ATTR;
@@ -1102,7 +1219,23 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
   int is_join = host_is(url, "gamejoin.roblox.com") && strstr(url, "/join");
   int roblox = host_is(url, "roblox.com") || strstr(url, ".roblox.com");
 
-  CURL* curl = curl_easy_init();
+  // Chrome answers a repeat GET from its HTTP cache; serve the same bodies
+  // from the mirror instead of re-downloading every texture and mesh.
+  if (str_equal_ci(method, "GET")) {
+    u32 cached_data = 0;
+    u32 cached_len = 0;
+    if (weblox_fetch_cache_get(url, &cached_data, &cached_len)) {
+      char* cached_headers = weblox_fetch_cache_headers(url);
+      fprintf(stderr, "[http] disk hit %u bytes %s\n", cached_len, url);
+      finish_fetch(fetch, cached_data, cached_len, 200, cached_headers,
+                   cb_ready, cb_ok, cb_err);
+      free(cached_headers);
+      return;
+    }
+  }
+
+  const double started = now_ms();
+  CURL* curl = easy_begin();
   if (!curl) {
     fprintf(stderr, "[http] curl init failed\n");
     hdr_set(fetch, NULL);
@@ -1209,7 +1342,7 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
   CURLcode rc = curl_easy_perform(curl);
   long code = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-  curl_easy_cleanup(curl);
+  easy_end(curl);
   if (list) curl_slist_free_all(list);
   for (int i = 0; i < owned_count; ++i) free(owned[i]);
 
@@ -1225,6 +1358,9 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
     }
   }
 
+  if (body.data && code == 200 && str_equal_ci(method, "GET"))
+    weblox_fetch_cache_put(url, body.data, body.len, headers.data);
+
   u32 data = 0;
   if (body.data && body.len && weblox_instance) {
     data = w2c_WebClient_malloc(weblox_instance, (u32)body.len);
@@ -1234,27 +1370,14 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
       else data = 0;
     }
   }
-  guest_put_u32(fetch + FETCH_DATA, data);
-  guest_put_u64(fetch + FETCH_NUM_BYTES, body.data ? body.len : 0);
-  guest_put_u64(fetch + FETCH_DATA_OFFSET, 0);
-  guest_put_u64(fetch + FETCH_TOTAL, body.data ? body.len : 0);
-  put_u16(fetch + FETCH_READY_STATE, 4);
-  put_u16(fetch + FETCH_STATUS,
-                (u16)((code > 0 && code <= 65535) ? code : 0));
-  unsigned char* status_text = guest_ptr(fetch + FETCH_STATUS_TEXT,
-                                         STATUS_TEXT_CAP);
-  if (status_text)
-    snprintf((char*)status_text, STATUS_TEXT_CAP, "%s",
-             code == 200 ? "OK" : code ? "Error" : "NetworkError");
-  fprintf(stderr, "[http] -> %ld %zu bytes\n", code, body.len);
-
-  hdr_set(fetch, headers.data);
-  free(headers.data);
-  free(body.data);
+  fprintf(stderr, "[http] -> %ld %zu bytes in %.0f ms\n", code, body.len,
+          now_ms() - started);
 
   // XHR never invokes its handlers inline; the host event loop pumps them.
-  cb_push(fetch, cb_ready);
-  cb_push(fetch, (code >= 200 && code < 300) ? cb_ok : cb_err);
+  finish_fetch(fetch, data, body.data ? body.len : 0, code, headers.data,
+               cb_ready, cb_ok, cb_err);
+  free(headers.data);
+  free(body.data);
 }
 
 void w2c_env_emscripten_fetch_free(struct w2c_env* env, u32 fetch) {

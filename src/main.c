@@ -507,6 +507,14 @@ int main(int argc, char** argv) {
   int samples = 0;
   int turns = 0;
   long long first_frame_ns = 0;
+  /* User-visible stall: the longest interval with no new frame on the native
+   * surface.  A fetch that parks the engine's turn shows up here, not in
+   * engine_us, because a parked turn returns from the pump immediately and is
+   * resumed on a later loop iteration. */
+  u64 presents_seen = webgpu_presents();
+  long long last_present_ns = now_ns();
+  long long worst_gap_ns = 0;
+  int stalls_over_250ms = 0;
   const long long t_loop = now_ns();
   /* No budget means run until the window closes or Ctrl+C, the same default
    * the sibling clients have.  A budget of 0 also means unbounded. */
@@ -538,6 +546,20 @@ int main(int argc, char** argv) {
     // engine number comparable between two builds.
     weblox_window_present();
     const long long p_present = now_ns();
+    {
+      const u64 presents_now = webgpu_presents();
+      if (presents_now != presents_seen) {
+        /* The first present ends startup and the join handshake; it is not a
+         * frame-to-frame stall and would otherwise dominate the maximum. */
+        if (presents_seen != 0) {
+          const long long gap = p_present - last_present_ns;
+          if (gap > worst_gap_ns) worst_gap_ns = gap;
+          if (gap > 250000000LL) ++stalls_over_250ms;
+        }
+        last_present_ns = p_present;
+        presents_seen = presents_now;
+      }
+    }
     if (first_frame_ns == 0) first_frame_ns = p_present - t_root;
     if (sample_buf && turns >= warmup_turns && samples < sample_cap) {
       engine_us[samples] = (p_engine - p_pump) / 1000;
@@ -560,7 +582,8 @@ int main(int argc, char** argv) {
     printf("BENCH ctors_ms=%lld prepare_ms=%lld first_frame_ms=%lld"
            " loop_ms=%lld frame_us=%lld turns=%d"
            " engine_us_median=%lld engine_us_p95=%lld"
-           " present_us_median=%lld host_us_median=%lld samples=%d\n",
+           " present_us_median=%lld host_us_median=%lld samples=%d"
+           " stall_ms=%lld stalls_over_250ms=%d presents=%llu\n",
            (t_ctors - t_ctors_begin) / 1000000,
            (t_prepare - t_ctors) / 1000000,
            first_frame_ns / 1000000,
@@ -571,7 +594,10 @@ int main(int argc, char** argv) {
            percentile_us(engine_us, samples, 95),
            percentile_us(present_us, samples, 50),
            percentile_us(host_us, samples, 50),
-           samples);
+           samples,
+           worst_gap_ns / 1000000,
+           stalls_over_250ms,
+           (unsigned long long)presents_seen);
     free(sample_buf);
   }
   if (root) weblox_root_free(root);

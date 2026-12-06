@@ -1,10 +1,18 @@
 // Portable stdio file helpers.  The reference implementation used pl_file and
-// POSIX mkdir/mkstemp; this host deliberately uses nothing outside C11 stdio.
+// POSIX mkdir/mkstemp; this host stays on C11 stdio plus the one directory
+// call each platform needs to create the parent of a file it writes.
 #include "fs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
 
 static const char* fs_root(void) {
   const char* e = getenv("WC_ROOT");
@@ -26,8 +34,36 @@ long weblox_fs_read_file(const char* path, void* dst, size_t cap) {
   return got == (size_t)size ? (long)got : -1;
 }
 
+// `data/content/textures/...` does not exist on a fresh checkout, and a bare
+// fopen("wb") then fails, so every asset the fetcher mirrored to disk was
+// dropped without a word (measured 2026-12-06: 0 `[fetch] cached` lines over
+// 100 js_fetch_file calls, and data/content absent after an hour of play).
+// Create each parent directory before the write.
+static void make_dir(const char* dir) {
+#if defined(_WIN32)
+  _mkdir(dir);
+#else
+  mkdir(dir, 0777);
+#endif
+}
+
+static void make_parent_dirs(const char* path) {
+  char dir[1024];
+  const size_t n = strlen(path);
+  if (n == 0 || n >= sizeof dir) return;
+  memcpy(dir, path, n + 1);
+  for (char* p = dir + 1; *p; ++p) {
+    if (*p != '/' && *p != '\\') continue;
+    const char sep = *p;
+    *p = 0;
+    make_dir(dir);
+    *p = sep;
+  }
+}
+
 int weblox_fs_write_file(const char* path, const void* src, size_t len) {
   if (!path || !*path) return 0;
+  make_parent_dirs(path);
   FILE* f = fopen(path, "wb");
   if (!f) return 0;
   size_t put = fwrite(src, 1, len, f);

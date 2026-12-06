@@ -387,6 +387,21 @@ static void preload_models(w2c_WebClient* inst) {
   static const char* const rels[] = {
       "/ExtraContent/models/InExperience/InExperience.rbxm",
       "/ExtraContent/models/InExperience/InExperience_checksum"};
+  /* The patch loader verifies this model against its sibling checksum.  A
+   * cached model without the checksum therefore makes getCachedPatch throw
+   * "Unrecognized format" and the client stops at "Error loading core
+   * scripts" before it can render (measured 2026-12-06: the disk cache held
+   * the 15,714,082 B .rbxm but not the 128 B checksum).  Treat the pair as
+   * all-or-nothing: with either file missing, preload neither and let the
+   * engine fetch both itself, which is the path that works. */
+  char model[1024];
+  char checksum[1024];
+  if (!find_content_file(content_root(), rels[0], model, sizeof model) ||
+      !find_content_file(content_root(), rels[1], checksum, sizeof checksum)) {
+    fprintf(stderr,
+            "[vfs] InExperience patch pair incomplete; not preloading\n");
+    return;
+  }
   for (size_t i = 0; i < sizeof rels / sizeof rels[0]; ++i)
     (void)preload_asset(inst, rels[i]);
 }

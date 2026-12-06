@@ -15,6 +15,16 @@ int weblox_http_pump(w2c_WebClient* inst);
 // Drop queued completions for a fetch object that is being freed.
 void weblox_http_drop(u32 fetch);
 
+// Disk cache for the engine's own GET fetches (emscripten_start_fetch), which
+// the browser would keep in its HTTP cache.  Only content-addressed CDN paths
+// are cached.  get: 1 when a body was staged in guest memory (`*data` is a
+// guest pointer the caller frees); headers: malloc'd response header text or
+// NULL; put: store a 200 GET response.
+int weblox_fetch_cache_get(const char* url, u32* data, u32* len);
+char* weblox_fetch_cache_headers(const char* url);
+void weblox_fetch_cache_put(const char* url, const void* bytes, size_t len,
+                            const char* headers);
+
 // Blocking GET used by the asset fetcher.  On success returns 0 and transfers
 // a NUL-terminated malloc'd buffer to *out (length in *out_len). Returns -1 on
 // transport, HTTP >= 400, or size-limit failure.
