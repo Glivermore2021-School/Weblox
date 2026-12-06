@@ -51,15 +51,14 @@ pinned in `deps/pins.env`. The import audit leaves
 `emscripten_get_visibility_status` and
 `emscripten_set_visibilitychange_callback_on_thread`) are implemented. The two
 WebTransport probe imports are implemented. The 0.749 O3 archives exist for
-all three platforms: linux-x64 (**126,355,803 B**, SHA-256 `3de3e78f…`),
-macos-arm64 (**120,740,121 B**, `95621875…`) and windows-x64
-(**136,035,737 B**, `82c82e2d…`). macOS and Windows were published by run
-`47445526632` on 2026-12-05, whose Linux leg died with the hosted runner; the
-`platforms=linux-x64` rerun `47473647819` published Linux the same day (linux
-job 03:30:52Z -> 05:37:38Z, 2 h 6 m 46 s, the other legs skipped in 5-15 s).
-Every published 0.749 archive carries `WC.h` `5f58ea91…`, so any of them pairs
-with this header. The Linux archive grew from 97,517,327 B (2026-12-03) to
-126,355,803 B for that same header; see
+all three platforms. Run `47564885723` (2026-12-05) rebuilt linux-x64
+(**97,508,779 B**, SHA-256 `79ed5670…`, 2 h 38 m) and windows-x64
+(**103,399,907 B**, `fbb83613…`, 1 h 45 m) with the trap hook; macos-arm64 is
+still **120,740,121 B** / `95621875…` from run `47445526632` while that leg
+rebuilds. Every published 0.749 archive carries `WC.h` `5f58ea91…`, so any of
+them pairs with this header. The Linux archive has now been three sizes for
+that one header (97,517,327 B on 2026-12-03, 126,355,803 B on 2026-12-05,
+97,508,779 B later on 2026-12-05); see
 [the toolchain note](#the-toolchain-is-not-pinned).
 
 **Dispatch from `main`.** `main` carries the 0.749 pins; before 2026-12-05
@@ -639,27 +638,35 @@ The short version:
 ## The toolchain is not pinned
 
 Added 2026-12-05. `verify-toolchain` only checks that `clang` exists, and
-`build-engine.yml` compiles with whatever `clang` the runner image ships. The
-two Linux O3 archives for the same 0.749 module prove that is not a fixed
-compiler:
+`build-engine.yml` compiles with whatever `clang` the runner image ships. That
+is still not a fixed compiler, but archive size does not measure it:
 
-| `engine-linux-x64-static-o3.tar.zst` | Built | `clang` in `WC_13.o` `.comment` |
-| --- | --- | --- |
-| 126,355,803 B, `3de3e78f…` | 2026-12-05, run `47473647819` | Ubuntu clang 18.1.3 (1ubuntu1) |
-| 97,517,327 B, `6053487e…` | 2026-12-03, run `47145531396` | Ubuntu clang 21.1.8 (6ubuntu1) |
+| `engine-linux-x64-static-o3.tar.zst` | Built | `clang` in `.comment` | `libwebloxengine.a` |
+| --- | --- | --- | --- |
+| 97,508,779 B, `79ed5670…` | 2026-12-05, run `47564885723` | Ubuntu clang 18.1.3 (1ubuntu1) | 520,022,864 B |
+| 126,355,803 B, `3de3e78f…` | 2026-12-05, run `47473647819` | Ubuntu clang 18.1.3 (1ubuntu1) | 763,407,744 B |
+| 97,517,327 B, `6053487e…` | 2026-12-03, run `47145531396` | Ubuntu clang 21.1.8 (6ubuntu1) | not kept |
 
-Both carry `WC.h` `5f58ea91…`, so the 29.6% compressed size difference is
-codegen, not a different module: all 35 members grew, and the archive is
-522,012,496 B -> 763,407,744 B uncompressed (`ar tv` on the extracted archives,
-2026-12-05).
+The first two rows are the correction. An earlier version of this section
+explained the 29.6% gap as codegen from 21.1.8 versus 18.1.3; the 2026-12-05
+rebuild used 18.1.3 as well and landed at the 2026-12-03 size, so the compiler
+string does not explain it. Both 18.1.3 archives carry `WC.h` `5f58ea91…` and
+the same 35 members, and their `WC_0.o` has the same 99,771 undefined symbols
+and the same section names, but 92,791,848 B against 73,017,040 B (`.text`
+35,880,679 B vs 26,886,592 B, `.rela.text` 20,671,072 B vs 9,945,744 B): the
+larger object leaves roughly twice as many calls across translation-unit
+boundaries, which is what a lower effective optimisation level looks like.
+`build-engine.yml` is byte-identical at both runs' commits and the generated
+`WC_*.c` byte counts match in both `timings-linux-x64` artifacts, so the flag
+text and the input were the same. **The cause is unknown**, and the 126 MB
+archive has since been replaced on the Release, so it can no longer be
+examined; settling it needs the archive kept together with the build's full
+`clang --version` and `clang -###` output.
 
-The compiler-relevant change between the two runs is the runner label:
-`ubuntu-latest` became `ubuntu-24.04` in `57e3487`. That is a correlation, not
-a proven cause; the run's own `clang --version | head -1` line is where to
-confirm it. Either way an engine archive depends on the image of the day, which
-is not what [`docs/RELEASE.md`](RELEASE.md) promises: the published archive
-holds only `include/WC.h` and `lib/libwebloxengine.a`, with no `meta.json` and
-no recorded toolchain (measured 2026-12-05).
+What the two runs do show is that an engine archive depends on the image of the
+day, which is not what [`docs/RELEASE.md`](RELEASE.md) promises: the published
+archive holds only `include/WC.h` and `lib/libwebloxengine.a`, with no
+`meta.json` and no recorded toolchain (measured 2026-12-05).
 
 To pin it: select `CC` explicitly in `verify-toolchain` (install
 `clang-<major>` when the image lacks it), fail on a version that differs from a

@@ -423,11 +423,12 @@ That is the intended failure mode for a partial bump, not a runner problem.
 The macOS leg was cancelled before starting (no runner), same as the macOS O3
 leg of `build-engine` run `47145531396`.
 
-The runner label pins the OS image, and the image decides `clang`: the
-2026-12-03 Linux O3 objects were built by clang 21.1.8 and the 2026-12-05 ones
-by 18.1.3, a 29.6% archive-size difference on the same module
-([`docs/ENGINE.md`](ENGINE.md#the-toolchain-is-not-pinned)). Treat a label bump
-as a codegen bump until the compiler is pinned in `verify-toolchain`.
+The runner label pins the OS image, and the image decides `clang`. It is not
+pinned, so treat a label bump as a codegen bump until `verify-toolchain` checks
+a version. Archive size does not measure that: Linux O3 archives built by the
+same clang 18.1.3 a few hours apart came out at 126,355,803 B and 97,508,779 B
+for the same module
+([`docs/ENGINE.md`](ENGINE.md#the-toolchain-is-not-pinned)).
 
 On Windows the same run printed `ngtcp2 TLS backend unavailable; connect()
 reports an error` while configuring the nested ngtcp2, so the Windows host

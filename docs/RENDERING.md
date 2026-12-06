@@ -360,5 +360,7 @@ The other legs were not cancelled (`fail-fast: false`, per-job Publish):
 `macos-arm64` published O3 at 02:05:04Z and `windows-x64` at 00:38:43Z. Both
 assets were downloaded, hashed and pinned (`95621875…` / `82c82e2d…`, `WC.h`
 `5f58ea91…`). The `platforms=linux-x64` rerun, `47473647819`, published the Linux
-O3 archive on 2026-12-05 (126,355,803 B, `3de3e78f…`, 2 h 6 m 46 s), so all
-three O3 pins are current.
+O3 archive on 2026-12-05 (126,355,803 B, `3de3e78f…`, 2 h 6 m 46 s). Run
+`47564885723` has since replaced the Linux and Windows O3 archives with
+trap-hook builds (97,508,779 B `79ed5670…` / 103,399,907 B `fbb83613…`); the
+macOS O3 archive is still the one from `47445526632` while its leg rebuilds.

@@ -106,13 +106,13 @@ next to the executable. See [`docs/DAWN.md`](docs/DAWN.md).
 `WEBLOX_ENGINE_OPT=auto` (the default) picks O3 for `prebuilt` and O0 for
 `source`; both modes accept an explicit O0/O1/O2/O3. Shipped bundles are built
 at O3 by `build-engine.yml`. The 0.749 O3 archives exist for all three
-platforms — Linux (126,355,803 B, SHA-256 `3de3e78f…`), macOS (120,740,121 B,
-`95621875…`) and Windows (136,035,737 B, `82c82e2d…`) — and every extracted
-`WC.h` hashes to `5f58ea91…`, the same module as the generated C. All three
-were built on 2026-12-05: macOS and Windows by run `47445526632`, whose Linux
-leg lost its runner, then Linux by the `platforms=linux-x64` rerun
-`47473647819` (2 h 6 m 46 s). The O0 archives remain for the debug loop. The
-compiler is not pinned, and the two Linux O3 builds show it — see
+platforms. Linux (97,508,779 B, SHA-256 `79ed5670…`) and Windows (103,399,907 B,
+`fbb83613…`) were rebuilt by run `47564885723` on 2026-12-05 and carry the trap
+hook; macOS is still 120,740,121 B / `95621875…` from run `47445526632` while
+its leg rebuilds. Every extracted `WC.h` hashes to `5f58ea91…`, the same module
+as the generated C. The O0 archives remain for the debug loop. The compiler is
+not pinned, and two Linux O3 builds from the same clang 18.1.3 differ by 47% in
+size, so an archive's size says nothing about its module — see
 [`docs/ENGINE.md`](docs/ENGINE.md#the-toolchain-is-not-pinned). A host
 built with `build-o3` (`cmake -S . -B build-o3`, default `auto`) boots to
 `SMOKE_OK mem=4294967296`, `startup_ms=552`, `join: initialized dm` and exits
@@ -208,14 +208,16 @@ linked against the vendored runtime traps `UNALIGNED` then `OOB` through
 `wasm_rt_impl_try`, sees the hook fire once per trap, and prints
 `TRAP_TEST_OK`.
 
-**O0 is rebuilt; O3 is not yet.** Run 47564877381 (2026-12-05, 17 min wall
+**O0 is done; O3 is half rebuilt.** Run 47564877381 (2026-12-05, 17 min wall
 clock: linux 12 m 33 s, macOS 12 m 59 s, Windows 16 m 35 s) republished all
-three O0 archives with this runtime: the Linux
-`rt-wasm-rt-impl.o` references `weblox_wasm_trap_notify` and no longer contains
-the old `unaligned atomic ignored` string, and every archive's `WC.h` hashes to
-`WC_H_SHA256`. The O3 archives still predate the change, and O3 is what a
-prebuilt build selects by default, so a prebuilt run can still ignore an
-unaligned atomic; `WEBLOX_ENGINE_OPT=O0` selects the rebuilt ones. A run that
+three O0 archives with this runtime. Run 47564885723 then rebuilt O3 for
+linux-x64 (97,508,779 B, 2 h 38 m) and windows-x64 (103,399,907 B, 1 h 45 m):
+both carry the weak `weblox_wasm_trap_notify` reference and neither contains
+the old `unaligned atomic ignored` string, and their `WC.h` hashes to
+`WC_H_SHA256`. The macOS O3 leg was still building at 23:30Z, so macOS O3 is
+the pre-change archive, and O3 is what a prebuilt build selects by default:
+until that leg lands, a prebuilt macOS run can still ignore an unaligned
+atomic. `WEBLOX_ENGINE_OPT=O0` selects the rebuilt ones everywhere. A run that
 prints `[trap] unaligned atomic ignored` is running an old archive's runtime,
 not this host.
 
@@ -424,10 +426,14 @@ downloaded, hashed and pinned; their `WC.h` matches `5f58ea91…`. The
 `platforms=linux-x64` rerun `47473647819` finished the set on 2026-12-05:
 `engine-linux-x64-static-o3.tar.zst` **126,355,803 B**, SHA-256 `3de3e78f…`,
 linux job 03:30:52Z -> 05:37:38Z (2 h 6 m 46 s) with the other two legs skipped
-in 5-15 s. That archive is 29.6% larger than the 2026-12-03 one for the same
-`WC.h`: the 2026-12-03 objects were compiled by Ubuntu clang 21.1.8 and the
-2026-12-05 objects by 18.1.3, and all 35 members grew (522,012,496 B ->
-763,407,744 B uncompressed). Nothing pins the compiler; see
+in 5-15 s. **Correction, measured later the same day:** this entry called the
+29.6% size difference compiler codegen, because `WC_13.o` reported Ubuntu clang
+21.1.8 for the 2026-12-03 archive and 18.1.3 for this one. That is wrong — run
+`47564885723` rebuilt Linux with clang 18.1.3 as well, and its
+`libwebloxengine.a` is 520,022,864 B, not 763,407,744 B, with the same `WC.h`,
+the same 35 members, the same undefined-symbol count and a byte-identical
+`build-engine.yml`. The cause of the larger build is unknown; the corrected
+section is
 [`docs/ENGINE.md`](docs/ENGINE.md#the-toolchain-is-not-pinned).
 
 One open runtime crash: two sessions died with `FatalRuntimeError (RSL -
@@ -661,12 +667,14 @@ is `.cache/js-749/`: `WebClient.js` **171,077 B**, SHA-256 `c09b2ddb…` (the pi
 unknown; both copies contain `rbx_wasm_rna_connect_js` once, so that string
 does not tell them apart. The host builds use the same generation: `build-o3`
 was built against the 2026-12-03 `engine-linux-x64-static-o3.tar.zst` (stamp
-`6053487e…`, since replaced by `3de3e78f…`) and `build-749` extracts
+`6053487e…`, since replaced by `79ed5670…`) and `build-749` extracts
 `engine-linux-x64-static-o0.tar.zst` (`914990cc…`, the 0.749 O0 pin at the
 time; Linux is now `9b769095…` after the 2026-12-04 runtime rebuild), and
-their executables measure **375,194,368 B** and **984,010,672 B**. No host has
-been relinked against `3de3e78f…` yet, so the pre-linked binary size for the
-current pin is unknown. The 296,473,616 B executable in `docs/ENGINE.md` is the
+their executables measure **375,194,368 B** and **984,010,672 B**. A fresh
+prebuilt host against the current pin (`79ed5670…`, 2026-12-05, downloaded and
+hash-checked by `cmake -S . -B /tmp/build-o3-check`) measures **373,781,896 B**
+and passes `--self-test`: `SMOKE_OK mem=4294967296`, `startup_ms=14`, exit 0,
+`wc.h 5f58ea91…`. The 296,473,616 B executable in `docs/ENGINE.md` is the
 `1ef` O3 one. The macOS leg of run `47145531396` was cancelled before it
 started; run `47445526632` published the macOS O3 archive on 2026-12-05
 (`95621875…`), so it is now pinned even though that run's Linux leg failed.
@@ -2409,17 +2417,32 @@ oracle's failure mode without changing the join.
   details are in
   [docs/JOIN.md](docs/JOIN.md#datamodel-arrives-the-transport-belongs-to-the-wasmrna-worker-2026-12-04).
 
-### The Linux O3 rebuild was compiled by a different clang
+### Two Linux O3 archives differ 47% under the same compiler
 
-Added 2026-12-05. `engine-linux-x64-static-o3.tar.zst` was republished as
-126,355,803 B / `3de3e78f…` (run `47473647819`, 2 h 6 m 46 s) after run
-`47445526632` lost its Linux runner; the previous one was 97,517,327 B /
-`6053487e…` (run `47145531396`). Both carry `WC.h` `5f58ea91…`, so the 29.6%
-difference is codegen. Extracted `WC_13.o` reports **Ubuntu clang 18.1.3** for
-the new archive and **21.1.8** for the old one, and every one of the 35 objects
-grew (522,012,496 B -> 763,407,744 B uncompressed). `verify-toolchain` only
-checks that `clang` exists, so the engine's codegen follows the runner image.
-Details and the pinning fix:
+Added 2026-12-05, replacing an entry that blamed the compiler. Three
+`engine-linux-x64-static-o3.tar.zst` builds now exist for one `WC.h`
+(`5f58ea91…`): 97,517,327 B on 2026-12-03 (clang 21.1.8), 126,355,803 B on
+2026-12-05 (`3de3e78f…`, clang 18.1.3), and 97,508,779 B later that day
+(`79ed5670…`, clang 18.1.3). The earlier entry explained the 29.6% step as
+codegen across compiler versions; the third build has the same compiler as the
+second and the size of the first, so that explanation does not hold.
+
+The two 18.1.3 archives were compared member by member: same 35 members, same
+`WC.h`, and `WC_0.o` has the same 99,771 undefined symbols and the same section
+names — but 92,791,848 B vs 73,017,040 B, with `.text` 35,880,679 B vs
+26,886,592 B and `.rela.text` 20,671,072 B vs 9,945,744 B. The larger object
+leaves roughly twice as many calls across translation-unit boundaries, which
+looks like a lower effective optimisation level, but the run's log is gone,
+`build-engine.yml` is byte-identical at both commits, and the generated
+`WC_*.c` byte counts match (`timings-linux-x64` artifacts from both runs), so
+the flag text and the input were the same. **The cause is unknown.** That
+archive has since been replaced on the Release, so the question can only be
+settled by keeping the next archive together with the full `clang --version`
+and `clang -###` output.
+
+What is not in doubt: `verify-toolchain` only checks that `clang` exists, so
+the engine's codegen follows the runner image, and archive size is not a usable
+proxy for either the module or the toolchain. Details:
 [`docs/ENGINE.md`](docs/ENGINE.md#the-toolchain-is-not-pinned).
 
 ### Dawn's dynamic-load warnings on Windows are not failures

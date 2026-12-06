@@ -27,10 +27,10 @@ whole-archive link, O0, 1.1 GB archive -> 962 MB executable: 18.96 s
 
 Nineteen seconds is acceptable for a host edit. The remaining cost is **size**,
 not link time: the O0 archive produces a 962 MB executable. The O3 set is now
-published and pinned: `engine-linux-x64-static-o3.tar.zst` is 126,355,803 B
-(`3de3e78f…`), macOS 120,740,121 B (`95621875…`) and Windows 136,035,737 B
-(`82c82e2d…`), all built 2026-12-05. Optimisation solves the size problem; a
-shared library is not needed for it.
+published and pinned: `engine-linux-x64-static-o3.tar.zst` is 97,508,779 B
+(`79ed5670…`) and Windows 103,399,907 B (`fbb83613…`) after the 2026-12-05
+trap-hook rebuild, macOS 120,740,121 B (`95621875…`) from the earlier build.
+Optimisation solves the size problem; a shared library is not needed for it.
 
 There is also no consumer that needs shared: the executor is a separate private
 build that links the host and engine libraries, and there is one engine instance

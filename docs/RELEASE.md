@@ -48,8 +48,9 @@ Both host archives are `.tar.zst` only. Zip was dropped once the next step after
 extracting a client became a terminal command, and it is 34–39% larger for the
 same contents (measured run `47535516860`, README).
 
-> **Measured 2026-12-05:** the engine archive (`3de3e78f…`) contains exactly
-> those two files. No published engine archive carries a `meta.json`, so the
+> **Measured 2026-12-05:** every engine archive (`79ed5670…` and its
+> predecessor `3de3e78f…`) contains exactly those two files. No published
+> engine archive carries a `meta.json`, so the
 > engine side of the "record the toolchain" rule below is still not implemented:
 > the compiler appears only in the run log, and it is not pinned
 > ([`docs/ENGINE.md`](ENGINE.md#the-toolchain-is-not-pinned)). The host side is.
