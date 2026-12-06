@@ -311,7 +311,31 @@ objects, so its four-job floor is `max(174, 2231/4 ≈ 558 s)` — O0 is balance
 not one-TU-bound. Each platform uploads `timings-<platform>` with `<seconds> <bytes> <file>` lines. The O3
 re-measurement above is that artifact: it puts the 4 h 11 m critical path on the
 macOS runner, not the bundle. These O3 archives are now pinned in
-`deps/pins.env`.
+`deps/pins.env`. A whole-build **O2 has never been measured or published**:
+`build-engine.yml` accepts `opt=O2` and CMake lists O2 in the fallback chain,
+but no `ENGINE_*_STATIC_O2_SHA256` exists, so nothing has ever selected it. The
+cheap measurement is `opt=O2 publish=false` on one platform; until then O2 is a
+supported name, not a tested artifact.
+
+## Other architectures
+
+Measured 2026-12-06 against GitHub's hosted-runner reference: standard public
+runners exist for `macos-15-intel` (x64, 4 vCPU / 14 GB), `ubuntu-24.04-arm`
+(arm64, 4 vCPU / 16 GB) and `windows-11-arm` (arm64, 4 vCPU / 16 GB); all are
+free and unlimited on a public repository. The 6 h cap that killed the macOS
+leg is not the obstacle there — the platform identity is.
+
+`CMakeLists.txt` sets `WEBLOX_PLATFORM` by OS alone (`windows-x64`,
+`macos-arm64`, `linux-x64`), and `deps/pins.env` carries one
+`ENGINE_<OS>_STATIC_<opt>_SHA256` per OS. The Dawn prebuilt archives are also
+per target: [`DAWN.md`](DAWN.md) records `"target": "linux-x64"` in the
+archive's `meta.json`, and CMake refuses a target mismatch. Adding an
+architecture therefore means a platform name derived from
+`CMAKE_SYSTEM_PROCESSOR`, a new pin family per opt level, an asset name CMake
+accepts, and either a Dawn archive for that target or a
+`WEBLOX_DAWN_PREBUILT=OFF` host leg. The order of cost is linux-arm64, then
+macos-x64, then windows-arm64, which additionally needs the ARM64 VC++ runtime
+path in the bundle. None of the three has been built yet.
 
 ## An opt-level escape for the one giant function
 
