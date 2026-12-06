@@ -44,9 +44,15 @@ jobs:
         include:
           - os: ubuntu-24.04
             install-lld: 'false'
+          - os: ubuntu-24.04-arm
+            install-lld: 'false'
           - os: windows-2022
             install-lld: 'false'
+          - os: windows-11-arm
+            install-lld: 'false'
           - os: macos-15
+            install-lld: 'true'
+          - os: macos-15-intel
             install-lld: 'true'
     defaults:
       run:

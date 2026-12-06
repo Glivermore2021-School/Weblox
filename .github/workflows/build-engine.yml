@@ -131,16 +131,28 @@ jobs:
           wanted() {
             case "$1" in
               macos|macos-arm64) echo macos-arm64 ;;
+              macos-x64)        echo macos-x64 ;;
               linux|linux-x64)   echo linux-x64 ;;
+              linux-arm64)      echo linux-arm64 ;;
               windows|windows-x64) echo windows-x64 ;;
+              windows-arm64)    echo windows-arm64 ;;
               *)                 echo "$1" ;;
             esac
           }
           target=$(wanted "$PLATFORM")
-          if [ "$PLATFORMS" != "all" ] \
-             && ! printf '%s\n' "$PLATFORMS" | tr ',' '\n' \
-                | while read -r want; do wanted "$want"; done \
-                | grep -qx "$target"; then
+          # Match without a subshell: bash does not reliably export shell
+          # functions into the `while` stage of a pipeline, so the old form
+          # silently treated every non-default architecture as "not in list".
+          matched=0
+          IFS=',' read -ra _wants <<< "$PLATFORMS"
+          for _want in "${_wants[@]}"; do
+            _want=$(echo "$_want" | tr -d '[:space:]')
+            if [ "$(wanted "$_want")" = "$target" ]; then
+              matched=1
+              break
+            fi
+          done
+          if [ "$PLATFORMS" != "all" ] && [ "$matched" = "0" ]; then
             echo "$PLATFORM is not in platforms=$PLATFORMS; nothing to do"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
