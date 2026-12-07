@@ -150,6 +150,31 @@ jobs:
             libegl1-mesa-dev libgles2-mesa-dev libasound2-dev libpulse-dev \
             libpipewire-0.3-dev libudev-dev libdbus-1-dev
 
+      # Ubuntu 24.04 ships OpenSSL 3.0.x which lacks QUIC APIs (SSL_provide_quic_data,
+      # SSL_set_quic_tls_cbs).  ngtcp2's QUIC crypto backend needs 3.2+.  Build
+      # from source so WebTransport actually links.
+      - name: Build OpenSSL from source (Linux)
+        if: steps.check-pin.outputs.skip != 'true' && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          if grep -q 'SSL_provide_quic_data' /usr/include/openssl/ssl.h 2>/dev/null; then
+            echo "System OpenSSL already has QUIC; skipping source build"
+            exit 0
+          fi
+          OPENSSL_VER=3.2.0
+          if [ ! -f /usr/local/openssl/lib/libssl.so ]; then
+            wget -q "https://github.com/openssl/openssl/archive/refs/tags/openssl-${OPENSSL_VER}.tar.gz" -O /tmp/openssl.tar.gz
+            rm -rf /tmp/openssl-src && mkdir -p /tmp/openssl-src
+            tar xzf /tmp/openssl.tar.gz -C /tmp/openssl-src --strip-components=1
+            cd /tmp/openssl-src
+            ./config --prefix=/usr/local/openssl --openssldir=/usr/local/openssl/ssl shared
+            make -j"$(nproc)"
+            sudo make install
+            sudo ldconfig
+          fi
+          echo "OPENSSL_ROOT_DIR=/usr/local/openssl" >> "$GITHUB_ENV"
+          /usr/local/openssl/bin/openssl version
+
       # A package must not carry a stale asset list: this is the same check
       # host-smoke runs, repeated here because this workflow produces the file
       # that ships.

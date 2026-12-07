@@ -58,6 +58,12 @@ runs:
           fi
           [ -n "$openssl_root" ] \
             || { echo "full OpenSSL still missing; only the light install is present" >&2; exit 1; }
+          # slproweb puts the import libs under lib/VC/x64/MD, which FindOpenSSL
+          # does not search.  Flatten them into lib/ so ngtcp2's nested configure
+          # can link the QUIC crypto backend.
+          if [ ! -f "$openssl_root/lib/libssl.lib" ] && [ -d "$openssl_root/lib/VC/x64/MD" ]; then
+            cp "$openssl_root/lib/VC/x64/MD"/*.lib "$openssl_root/lib/" 2>/dev/null || true
+          fi
           echo "OPENSSL_ROOT_DIR=$openssl_root" >> "$GITHUB_ENV"
           "$openssl_root/bin/openssl" version || true
         fi
