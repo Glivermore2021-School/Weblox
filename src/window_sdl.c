@@ -1160,8 +1160,12 @@ void weblox_window_present(void) {
    * then drew 279k GL frames with presents=0, and this early return left the
    * window black.  Skip the swap only once WebGPU has put a frame on screen. */
   /* On Wayland, skip the GL swap to avoid compositor issues. */
-  const char* drv = SDL_GetCurrentVideoDriver();
-  if (drv && !strcmp(drv, "wayland")) return;
+  static int is_wayland = -1;
+  if (is_wayland < 0) {
+    const char* drv = SDL_GetCurrentVideoDriver();
+    is_wayland = (drv && !strcmp(drv, "wayland")) ? 1 : 0;
+  }
+  if (is_wayland) return;
   if (webgpu_surface_active() && webgpu_presents() > 0) return;
   screenshot_if_requested();
   if (g_ready && g_window) SDL_GL_SwapWindow(g_window);

@@ -54,6 +54,9 @@ static WGPUQueue g_queue;
 static u32 g_preinit_device;
 static u64 g_shaders, g_pipelines, g_command_buffers, g_submits, g_draws, g_presents;
 static u64 g_drop_status, g_drop_handle, g_drop_no_encoder;
+static int g_stall_log_cached = -1;
+static int g_present_drop_log_cached = -1;
+static int g_present_clear_cached = -1;
 static u64 g_pass_draws;      /* draws recorded in the current render pass */
 static u32 g_pass_w, g_pass_h, g_pass_samples;
 static int g_pass_big;        /* current pass matches the canvas size range */
@@ -1043,6 +1046,15 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
 
 void* webgpu_surface_handle(void) { return g_surface; }
 
+static int wc_stall_log(void) {
+  if (g_stall_log_cached < 0) g_stall_log_cached = getenv("WC_STALL_LOG") != NULL;
+  return g_stall_log_cached;
+}
+static int wc_present_drop_log(void) {
+  if (g_present_drop_log_cached < 0)
+    g_present_drop_log_cached = getenv("WC_PRESENT_DROP_LOG") != NULL;
+  return g_present_drop_log_cached;
+}
 bool webgpu_surface_active(void) { return g_surface != NULL; }
 
 u64 webgpu_presents(void) { return g_presents; }
@@ -1233,7 +1245,7 @@ static u32 gpu_new_shader(WGPUDevice dev, u32 desc, u32 want) {
   WGPUShaderModule module = wgpuDeviceCreateShaderModule(dev, &d);
 #if defined(WEBLOX_HAVE_SDL3)
   const u64 shader_ns = SDL_GetTicksNS() - shader_start;
-  if (getenv("WC_STALL_LOG") && shader_ns > 50000000ull)
+  if (wc_stall_log() && shader_ns > 50000000ull)
     fprintf(stderr, "[slow] shader-module %.0f ms bytes=%zu\n",
             (double)shader_ns / 1000000.0, code_len);
 #endif
@@ -1384,7 +1396,7 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(dev, &d);
 #if defined(WEBLOX_HAVE_SDL3)
     const u64 pipe_ns = SDL_GetTicksNS() - pipe_start;
-    if (getenv("WC_STALL_LOG") && pipe_ns > 50000000ull)
+    if (wc_stall_log() && pipe_ns > 50000000ull)
       fprintf(stderr, "[slow] render-pipeline %.0f ms\n",
               (double)pipe_ns / 1000000.0);
 #endif
@@ -1411,7 +1423,7 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     WGPUComputePipeline cpipe = wgpuDeviceCreateComputePipeline(dev, &d);
 #if defined(WEBLOX_HAVE_SDL3)
     const u64 cpipe_ns = SDL_GetTicksNS() - cpipe_start;
-    if (getenv("WC_STALL_LOG") && cpipe_ns > 50000000ull)
+    if (wc_stall_log() && cpipe_ns > 50000000ull)
       fprintf(stderr, "[slow] compute-pipeline %.0f ms\n",
               (double)cpipe_ns / 1000000.0);
 #endif
@@ -1557,7 +1569,7 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     const u64 submit_start = SDL_GetTicksNS();
     wgpuQueueSubmit(q, count, list);
     const u64 submit_ns = SDL_GetTicksNS() - submit_start;
-    if (getenv("WC_STALL_LOG") && submit_ns > 250000000ull)
+    if (wc_stall_log() && submit_ns > 250000000ull)
       fprintf(stderr, "[stall] QueueSubmit %.0f ms count=%u\n",
               (double)submit_ns / 1000000.0, count);
 #else
@@ -1594,7 +1606,7 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
       const u64 write_start = SDL_GetTicksNS();
       wgpuQueueWriteTexture(q, &dst, src, (size_t)args[3], &layout, &extent);
       const u64 write_ns = SDL_GetTicksNS() - write_start;
-      if (getenv("WC_STALL_LOG") && write_ns > 250000000ull)
+      if (wc_stall_log() && write_ns > 250000000ull)
         fprintf(stderr, "[stall] QueueWriteTexture %.0f ms bytes=%llu\n",
                 (double)write_ns / 1000000.0,
                 (unsigned long long)args[3]);
@@ -2072,6 +2084,8 @@ static void gpu_present_clear(WGPUTexture tex) {
 }
 
 void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
+  if (g_present_clear_cached < 0)
+    g_present_clear_cached = getenv("WEBLOX_PRESENT_CLEAR") != NULL;
 #if defined(WEBLOX_HAVE_DAWN) && defined(WEBLOX_HAVE_DAWN_SURFACE)
   (void)device;
   if (!g_surface) return;
@@ -2083,7 +2097,7 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   wgpuSurfaceGetCurrentTexture((WGPUSurface)g_surface, &st);
 #if defined(WEBLOX_HAVE_SDL3)
   const u64 acquire_ns = SDL_GetTicksNS() - acquire_start;
-  if (getenv("WC_STALL_LOG") && acquire_ns > 250000000ull)
+  if (wc_stall_log() && acquire_ns > 250000000ull)
     fprintf(stderr, "[stall] surface acquire %.0f ms status=%d\n",
             (double)acquire_ns / 1000000.0, (int)st.status);
 #endif
@@ -2095,7 +2109,7 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
       logged = 1;
       fprintf(stderr, "[gpu] surface acquire failed status=%d\n", st.status);
     }
-    if (++g_drop_status % 100 == 0 && getenv("WC_PRESENT_DROP_LOG"))
+    if (++g_drop_status % 100 == 0 && wc_present_drop_log())
       fprintf(stderr, "[gpu] present drops: status=%llu handle=%llu encoder=%llu\n",
               (unsigned long long)g_drop_status,
               (unsigned long long)g_drop_handle,
@@ -2105,7 +2119,7 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
 #else
   if (st.status != WGPUSurfaceGetCurrentTextureStatus_Success) return;
 #endif
-  if (getenv("WEBLOX_PRESENT_CLEAR")) {
+  if (g_present_clear_cached) {
     gpu_present_clear(st.texture);
     wgpuSurfacePresent((WGPUSurface)g_surface);
     ++g_presents;
@@ -2115,7 +2129,7 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   WGPUTexture src = (WGPUTexture)gpu_get(texture);
   WGPUCommandBuffer cmd = (WGPUCommandBuffer)gpu_get(command_buffer);
   if (!src || !cmd || !g_queue) {
-    if (++g_drop_handle % 100 == 0 && getenv("WC_PRESENT_DROP_LOG"))
+    if (++g_drop_handle % 100 == 0 && wc_present_drop_log())
       fprintf(stderr, "[gpu] present drops: status=%llu handle=%llu encoder=%llu\n",
               (unsigned long long)g_drop_status,
               (unsigned long long)g_drop_handle,
@@ -2124,7 +2138,7 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   }
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
   if (!enc) {
-    if (++g_drop_no_encoder % 100 == 0 && getenv("WC_PRESENT_DROP_LOG"))
+    if (++g_drop_no_encoder % 100 == 0 && wc_present_drop_log())
       fprintf(stderr, "[gpu] present drops: status=%llu handle=%llu encoder=%llu\n",
               (unsigned long long)g_drop_status,
               (unsigned long long)g_drop_handle,
@@ -2187,7 +2201,7 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   wgpuSurfacePresent((WGPUSurface)g_surface);
 #if defined(WEBLOX_HAVE_SDL3)
   const u64 present_ns = SDL_GetTicksNS() - present_start;
-  if (getenv("WC_STALL_LOG") &&
+  if (wc_stall_log() &&
       (submit_ns > 250000000ull || present_ns > 250000000ull))
     fprintf(stderr, "[stall] gpu submit %.0f ms present %.0f ms\n",
             (double)submit_ns / 1000000.0,
@@ -2204,7 +2218,7 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
 }
 
 void webgpu_shutdown(void) {
-  if (getenv("WC_PRESENT_DROP_LOG"))
+  if (wc_present_drop_log())
     fprintf(stderr, "[gpu] present drops total: status=%llu handle=%llu encoder=%llu presents=%llu\n",
             (unsigned long long)g_drop_status,
             (unsigned long long)g_drop_handle,

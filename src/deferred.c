@@ -57,6 +57,8 @@ static void worker_async_push(u32 fn, u32 arg) {
   g_wa_tail = next;
 }
 static SDL_Mutex* g_lock;
+static int g_def_log_cached = -1;
+static int g_funcref_log_cached = -1;
 // Browsers call rAF every frame regardless of schedule_main_loop.  Keep the
 // flag set so the guest always gets a turn.
 static volatile int g_scheduled = 1;
@@ -86,6 +88,15 @@ typedef struct {
 
 static live_root g_live_roots[LIVE_ROOT_LIMIT];
 
+static int wc_def_log(void) {
+  if (g_def_log_cached < 0) g_def_log_cached = getenv("WC_DEF_LOG") != NULL;
+  return g_def_log_cached;
+}
+static int wc_funcref_log(void) {
+  if (g_funcref_log_cached < 0)
+    g_funcref_log_cached = getenv("WC_FUNCREF_LOG") != NULL;
+  return g_funcref_log_cached;
+}
 void weblox_deferred_enable_turns(void) { g_turns_ready = 1; }
 
 int weblox_deferred_turns_enabled(void) { return g_turns_ready != 0; }
@@ -106,14 +117,14 @@ void weblox_deferred_fill_funcrefs(w2c_WebClient* inst) {
    * so a genuine null call still traps as a null call, not as a type error. */
   for (u64 i = 1; i < table->size; ++i) {
     if (!table->data[i].func) {
-      if (holes < 8 && getenv("WC_FUNCREF_LOG"))
+      if (holes < 8 && wc_funcref_log())
         fprintf(stderr, "[def] funcref hole %llu (filled with type %p)\n",
                 (unsigned long long)i, (void*)fill.func_type);
       table->data[i] = fill;
       ++holes;
     }
   }
-  if (holes && getenv("WC_FUNCREF_LOG"))
+  if (holes && wc_funcref_log())
     fprintf(stderr, "[def] funcref holes=%llu size=%llu\n",
             (unsigned long long)holes, (unsigned long long)table->size);
   (void)holes;
@@ -157,9 +168,10 @@ void w2c_env_emscripten_async_call(struct w2c_env* env, u32 fn, u32 arg,
   (void)timeout_ms;
   {
     w2c_WebClient* inst = weblox_fiber_instance();
-    fprintf(stderr, "[def] async_call fn=%u arg=%u timeout=%u main=%d ptr=%u\n",
-            fn, arg, timeout_ms, weblox_fiber_on_main_thread(),
-            inst ? w2c_WebClient_pthread_self(inst) : 0);
+    if (wc_def_log())
+      fprintf(stderr, "[def] async_call fn=%u arg=%u timeout=%u main=%d ptr=%u\n",
+              fn, arg, timeout_ms, weblox_fiber_on_main_thread(),
+              inst ? w2c_WebClient_pthread_self(inst) : 0);
   }
   if (weblox_fiber_on_main_thread())
     queue_push(fn, arg);
@@ -214,7 +226,7 @@ void weblox_worker_service(w2c_WebClient* inst) {
       g_wa_head = (g_wa_head + 1) % WORKER_ASYNC_LIMIT;
       if (item.fn < table->size && table->data[item.fn].func) {
         wasm_rt_funcref_t* ref = &table->data[item.fn];
-        if (getenv("WC_DEF_LOG"))
+        if (wc_def_log())
           fprintf(stderr, "[def] worker run fn=%u ptr=%u\n", item.fn,
                   w2c_WebClient_pthread_self(inst));
         ((void (*)(void*, u32))ref->func)(ref->module_instance, item.arg);
@@ -249,7 +261,7 @@ int weblox_deferred_service(w2c_WebClient* inst, wasm_rt_trap_t* trap) {
   item = g_queue[g_head];
   g_head = (g_head + 1) % DEFERRED_LIMIT;
   SDL_UnlockMutex(g_lock);
-  fprintf(stderr, "[def] service fn=%u arg=%u\n", item.fn, item.arg);
+  if (wc_def_log()) fprintf(stderr, "[def] service fn=%u arg=%u\n", item.fn, item.arg);
 
   weblox_runtime_state saved;
   weblox_runtime_capture(&saved);
@@ -288,7 +300,7 @@ typedef struct {
 
 static void callback_root(void* arg) {
   callback_ctx* ctx = (callback_ctx*)arg;
-  fprintf(stderr, "[def] root fn=%u\n", ctx->fn);
+  if (wc_def_log()) fprintf(stderr, "[def] root fn=%u\n", ctx->fn);
   wasm_rt_trap_t trap = WASM_RT_TRAP_NONE;
   if (!weblox_deferred_service(ctx->inst, &trap) &&
       trap != WASM_RT_TRAP_NONE)
@@ -305,7 +317,7 @@ typedef struct {
 
 static void turn_root(void* arg) {
   turn_ctx* ctx = (turn_ctx*)arg;
-  if (getenv("WC_DEF_LOG")) fprintf(stderr, "[def] root fn=main_loop_iteration\n");
+  if (wc_def_log()) fprintf(stderr, "[def] root fn=main_loop_iteration\n");
   weblox_runtime_state saved;
   weblox_runtime_capture(&saved);
   wasm_rt_trap_t caught = wasm_rt_impl_try();
@@ -510,7 +522,7 @@ int weblox_deferred_pump(w2c_WebClient* inst) {
       // The previous turn is parked inside main_loop_iteration.  The browser
       // only schedules the next turn after its promise resolves; launching a
       // second one re-enters the RSL task queue and panics.
-      if (getenv("WC_DEF_LOG"))
+      if (wc_def_log())
         fprintf(stderr, "[def] turn deferred: previous turn still parked\n");
     } else if (g_last_turn_ns &&
                SDL_GetTicksNS() - g_last_turn_ns < 1000000ull) {
