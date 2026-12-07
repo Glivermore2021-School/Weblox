@@ -200,3 +200,6 @@ here if it needs to be visible from the README).
   packaging step now picks the newest VC redist directory (2026-12-07).
 - slproweb removed the pinned OpenSSL 3.5.4 installer; 3.5.10 is served with a
   hash that disagrees with its published JSON (2026-12-07).
+- wasm2rs 0.7.0 cannot transpile the Roblox WebClient: unsupported
+  `I32x4MinS` (and MinU/MaxS/MaxU) SIMD ops. Engine stays on wasm2c; only the
+  host is a Rust-port candidate (2026-12-07).

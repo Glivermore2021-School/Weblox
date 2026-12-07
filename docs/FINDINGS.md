@@ -86,6 +86,18 @@ the newest VC redist directory (`sort -V | tail -1`) instead of the first one
 lines from Dawn are harmless on this box: D3D12 still created a device on the
 RTX 3060.
 
+### wasm2rs cannot transpile the Roblox WebClient (2026-12-07)
+
+wasm2rs 0.7.0 (installed from crates.io, Rust 1.98) fails on `I32x4MinS`
+(`unsupported: operator I32x4MinS` in function 9250). Inspection of the
+wasm2rs source (`classify.rs`) shows it supports `I32x4Add`, `I32x4Sub`,
+`I32x4Mul`, comparisons and shifts, but has **no** `I32x4MinS`, `I32x4MinU`,
+`I32x4MaxS`, or `I32x4MaxU` (or their relaxed variants). The Roblox WebClient
+Wasm (100 MB) uses these instructions. Also, wasm2rs is a 0.x crate with a
+single maintainer. Conclusion: wasm2rs is not a drop-in replacement for wasm2c
+for this module. The engine stays on wasm2c; only the host is a Rust-port
+candidate.
+
 ### slproweb no longer serves the pinned OpenSSL 3.5.4 installer (2026-12-07)
 
 The Chocolatey `openssl` 3.5.4 nupkg points at
