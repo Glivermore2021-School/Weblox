@@ -992,14 +992,10 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
   const char* drv = SDL_GetCurrentVideoDriver();
   if (drv && !strcmp(drv, "wayland")) {
 #if defined(WGPU_STRLEN)
-    WGPUSurfaceSourceWaylandSurface wl;
-    WGPUSType st = WGPUSType_SurfaceSourceWaylandSurface;
+    WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
 #else
-    WGPUSurfaceDescriptorFromWaylandSurface wl;
-    WGPUSType st = WGPUSType_SurfaceDescriptorFromWaylandSurface;
+    WGPUSurfaceDescriptorFromWaylandSurface wl = { .chain = { .next = NULL, .sType = WGPUSType_SurfaceDescriptorFromWaylandSurface }, .display = NULL, .surface = NULL };
 #endif
-    memset(&wl, 0, sizeof wl);
-    wl.chain.sType = st;
     wl.display = native_display;
     wl.surface = native_window;
     desc.nextInChain = (WGPUChainedStruct*)&wl;
