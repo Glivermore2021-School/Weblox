@@ -30,9 +30,28 @@ the mix routine invokes asm-const 9185137 to copy interleaved Float32 PCM into
 Web Audio; here we emulate that handoff with a ring buffer. The host loop calls
 the mix export and SDL's audio callback drains the ring. Silence is written on
 underrun so a late engine turn never produces a device error. Device: 48 kHz
-stereo Float32. See `src/web_audio.h` for the API. Remaining work: measure
-frame-timing impact of `weblox_audio_service` in the main loop and verify no
-regressions.
+stereo Float32. See `src/web_audio.h` for the API.
+
+### Audio latency reduced and ring buffer made lock-free (2026-12-07)
+
+The ring buffer was 48000 frames (1 s), causing ~1 s of playback latency because
+the host mixed faster than the device drained. Reduced to 4096 frames (~85 ms)
+and added a 2-quanta mix threshold so the ring stays at 21-43 ms. The mutex
+protecting the ring was replaced with a lock-free SPSC queue using C11 atomics
+(acquire/release ordering), removing lock contention from the SDL audio callback
+path. This matches Chrome's AudioWorklet data-transfer model for the SPSC
+portion. The engine's ScriptProcessor quantum (1024 samples = 21.3 ms) plus the
+SDL device buffer (~10 ms) sets the floor; 0 ms is physically impossible for
+PCM audio.
+
+### Hot-path env var and fprintf caching (2026-12-07)
+
+`getenv()` was called every frame in `webgpu_present` (WC_STALL_LOG,
+WC_PRESENT_DROP_LOG, WEBLOX_PRESENT_CLEAR), `weblox_window_present`
+(SDL_GetCurrentVideoDriver), and the deferred pump. These are now cached as
+static variables initialized on first use. Unconditionally-logged `[def]`
+fprintf calls (async_call, service, root) are now gated behind WC_DEF_LOG.
+Measured: no functional change; reduces per-frame overhead.
 
 ### The published Windows O3 bundle silently shipped without WebTransport (2026-12-07)
 

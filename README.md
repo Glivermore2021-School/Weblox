@@ -191,7 +191,8 @@ findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
 - Present drops are zero; `WEBLOX_PRESENT_MODE=immediate` fixes perceived
-  input/camera lag, while audio remains an unported feature (2026-12-07).
+  input/camera lag. Audio is ported via SDL3 with a lock-free SPSC ring buffer
+  (~85 ms latency, matching ScriptProcessorNode quantum) (2026-12-07).
 - The published Windows O3 bundle silently lacked WebTransport and died with
   `no available transport` after a successful join; `build-host` now fails the
   configure instead of publishing that binary (2026-12-07).
