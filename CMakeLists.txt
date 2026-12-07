@@ -422,7 +422,7 @@ set(WEBLOX_HOST_SOURCES
   "${STUBS}"
   "${YYJSON_SOURCE}"
   src/mem.c src/imports.c src/asm_const.c src/time_js.c src/ua.c
-  src/misc_imports.c src/text_input.c src/websocket.c
+  src/misc_imports.c src/text_input.c src/websocket.c src/web_audio.c
   src/embind.c src/host_info.c src/prepare.c src/vfs.c
   ${HTTP_SOURCES} ${FIBER_SOURCES}
   src/window_sdl.c src/gl.c src/webgpu.c src/webgpu_imports.c
@@ -729,8 +729,8 @@ configure_file(cmake/weblox.pc.in "${CMAKE_BINARY_DIR}/weblox.pc" @ONLY)
 set(WEBLOX_PUBLIC_HEADERS
   src/abort_debug.h src/asm_const.h src/atomics.h src/deferred.h
   src/embind.h src/fibers.h src/fs.h src/gl.h src/guest.h src/host.h
-  src/http.h src/prepare.h src/text_input.h src/vfs.h src/webgpu.h
-  src/webtransport.h src/websocket.h src/window.h)
+  src/http.h src/prepare.h src/text_input.h src/vfs.h src/web_audio.h
+  src/webgpu.h src/webtransport.h src/websocket.h src/window.h)
 
 install(TARGETS webloxhost ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(TARGETS weblox RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

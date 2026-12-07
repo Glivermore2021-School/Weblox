@@ -180,6 +180,7 @@ jobs:
             -DWEBLOX_DAWN_PREBUILT=ON \
             -DWEBLOX_USE_SYSTEM_DEPS=OFF \
             -DWEBLOX_SDL3_CONSOLE=OFF \
+            -DWEBLOX_REQUIRE_WEBTRANSPORT=ON \
             -DCMAKE_INSTALL_PREFIX="$PWD/stage" 2>&1 | tee ci-logs/configure.log
 
       - name: Build
@@ -222,13 +223,16 @@ jobs:
                 -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
                 -property installationPath | tr -d '\r')
               if [ -n "$vs" ]; then
+                # A runner can carry several VC redist versions.  The first
+                # one find() returns may be stale (14.29 crashed MSVCP140.dll
+                # on Windows 11; measured 2026-12-07), so pick the newest.
                 crt_dir=$(find "$(cygpath -u "$vs")/VC/Redist/MSVC" \
-                  -type d -path '*/x64/Microsoft.VC*.CRT' 2>/dev/null | head -1)
+                  -type d -path '*/x64/Microsoft.VC*.CRT' 2>/dev/null | sort -V | tail -1)
               fi
             fi
             if [ -z "$crt_dir" ]; then
               crt_dir=$(find "/c/Program Files/Microsoft Visual Studio/2022" \
-                -type d -path '*/x64/Microsoft.VC*.CRT' 2>/dev/null | head -1)
+                -type d -path '*/x64/Microsoft.VC*.CRT' 2>/dev/null | sort -V | tail -1)
             fi
             [ -n "$crt_dir" ] || { echo "VC redist CRT directory not found" >&2; exit 1; }
             echo "CRT: $crt_dir"

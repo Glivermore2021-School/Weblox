@@ -53,6 +53,7 @@ static WGPUDevice g_device;
 static WGPUQueue g_queue;
 static u32 g_preinit_device;
 static u64 g_shaders, g_pipelines, g_command_buffers, g_submits, g_draws, g_presents;
+static u64 g_drop_status, g_drop_handle, g_drop_no_encoder;
 static u64 g_pass_draws;      /* draws recorded in the current render pass */
 static u32 g_pass_w, g_pass_h, g_pass_samples;
 static int g_pass_big;        /* current pass matches the canvas size range */
@@ -2094,6 +2095,11 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
       logged = 1;
       fprintf(stderr, "[gpu] surface acquire failed status=%d\n", st.status);
     }
+    if (++g_drop_status % 100 == 0 && getenv("WC_PRESENT_DROP_LOG"))
+      fprintf(stderr, "[gpu] present drops: status=%llu handle=%llu encoder=%llu\n",
+              (unsigned long long)g_drop_status,
+              (unsigned long long)g_drop_handle,
+              (unsigned long long)g_drop_no_encoder);
     return;
   }
 #else
@@ -2108,9 +2114,23 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   }
   WGPUTexture src = (WGPUTexture)gpu_get(texture);
   WGPUCommandBuffer cmd = (WGPUCommandBuffer)gpu_get(command_buffer);
-  if (!src || !cmd || !g_queue) return;
+  if (!src || !cmd || !g_queue) {
+    if (++g_drop_handle % 100 == 0 && getenv("WC_PRESENT_DROP_LOG"))
+      fprintf(stderr, "[gpu] present drops: status=%llu handle=%llu encoder=%llu\n",
+              (unsigned long long)g_drop_status,
+              (unsigned long long)g_drop_handle,
+              (unsigned long long)g_drop_no_encoder);
+    return;
+  }
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
-  if (!enc) return;
+  if (!enc) {
+    if (++g_drop_no_encoder % 100 == 0 && getenv("WC_PRESENT_DROP_LOG"))
+      fprintf(stderr, "[gpu] present drops: status=%llu handle=%llu encoder=%llu\n",
+              (unsigned long long)g_drop_status,
+              (unsigned long long)g_drop_handle,
+              (unsigned long long)g_drop_no_encoder);
+    return;
+  }
   WGPUExtent3D extent;
   memset(&extent, 0, sizeof extent);
   u32 src_w = wgpuTextureGetWidth(src), src_h = wgpuTextureGetHeight(src);
@@ -2184,6 +2204,12 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
 }
 
 void webgpu_shutdown(void) {
+  if (getenv("WC_PRESENT_DROP_LOG"))
+    fprintf(stderr, "[gpu] present drops total: status=%llu handle=%llu encoder=%llu presents=%llu\n",
+            (unsigned long long)g_drop_status,
+            (unsigned long long)g_drop_handle,
+            (unsigned long long)g_drop_no_encoder,
+            (unsigned long long)g_presents);
 #if defined(WEBLOX_HAVE_DAWN)
   if (g_surface) { wgpuSurfaceRelease((WGPUSurface)g_surface); g_surface = NULL; }
   if (g_queue) { wgpuQueueRelease(g_queue); g_queue = NULL; }

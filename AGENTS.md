@@ -2,6 +2,17 @@
 
 Read this before changing anything on `main`.
 
+## Core goal: full browser parity
+
+This host exists to run the Roblox web client (`WebClient`) outside the browser.
+The target is a **1:1 replica** of the browser experience: identical visuals,
+identical audio, identical functionality. Any feature the browser has (rendering,
+sound, input, networking, UI, accessibility, etc.) must work here the same way.
+When in doubt about whether something matters, assume it does — the browser is
+the spec. Do not treat "not ported yet" as "not needed"; treat it as "not done".
+
+## Before you start
+
 ## Before you start
 
 Get a working understanding of the docs before touching code — not all of them

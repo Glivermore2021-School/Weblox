@@ -13,6 +13,10 @@
 
 int weblox_deferred_init(void);  // idempotent
 
+// Fill lazily initialised funcref holes before calling a wasm export (such as
+// FMOD_JS_MixFunction) from the host directly.  Workers already do this.
+void weblox_deferred_fill_funcrefs(w2c_WebClient* inst);
+
 // Run one queued callback on the current stack inside a wasm_rt_try guard and
 // with the caller's runtime state saved/restored.  On a wasm trap, *trap is
 // set and 0 is returned: no longjmp escapes while a caller holds a mutex.

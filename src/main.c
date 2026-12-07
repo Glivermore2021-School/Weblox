@@ -8,6 +8,7 @@
 #include "window.h"
 #include "gl.h"
 #include "vfs.h"
+#include "web_audio.h"
 #include "webgpu.h"
 #include "webtransport.h"
 #include "weblox_build_info.h"
@@ -431,6 +432,7 @@ int main(int argc, char** argv) {
     webgpu_init();
     have_window = weblox_window_init(1280, 720);
     gl_init(weblox_window_gl_loader());
+    if (!getenv("WEBLOX_NO_AUDIO")) weblox_audio_init();
     wt_init();
     if (!have_window)
       fprintf(stderr, "[host] no window; running without a surface\n");
@@ -498,6 +500,7 @@ int main(int argc, char** argv) {
   // what tells an opt-level change on that function apart from the run loop.
   const long long t_ctors_begin = now_ns();
   w2c_WebClient_0x5F_wasm_call_ctors(&inst);
+  weblox_deferred_fill_funcrefs(&inst);
   const long long t_ctors = now_ns();
   weblox_thread_maybe_init_main(&inst);
   if (weblox_prepare(&inst) != 0) {
@@ -570,6 +573,7 @@ int main(int argc, char** argv) {
     const long long p_pump = now_ns();
     // The engine's rAF turn and any deferred callbacks run here.
     const int ran = weblox_deferred_pump(&inst);
+    if (!getenv("WEBLOX_NO_AUDIO")) weblox_audio_service(&inst);
     const long long p_engine = now_ns();
 #ifdef WEBLOX_USE_HTTP
     weblox_http_pump(&inst);

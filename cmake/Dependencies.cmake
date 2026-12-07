@@ -457,3 +457,17 @@ else()
   set(WEBLOX_HAVE_NGTCP2_TLS FALSE)
   message(STATUS "ngtcp2 TLS backend unavailable; connect() reports an error")
 endif()
+
+# A runnable bundle without the QUIC TLS backend reaches joinGameSucceeded and
+# then dies with "no available transport" (measured 2026-12-07 on the published
+# windows-x64 O3 bundle).  Optional-backend failures are silent by design so
+# host-smoke can run on a bare runner, but a release build must not publish that
+# binary.  Set this in build-host.yml, not in the default/smoke presets.
+option(WEBLOX_REQUIRE_WEBTRANSPORT
+       "fail configure when the QUIC/HTTP3 TLS backend is unavailable" OFF)
+if(WEBLOX_REQUIRE_WEBTRANSPORT AND
+   NOT (WEBLOX_HAVE_NGTCP2_TLS AND WEBLOX_HAVE_NGHTTP3))
+  message(FATAL_ERROR
+    "WEBLOX_REQUIRE_WEBTRANSPORT=ON but ngtcp2/nghttp3/OpenSSL did not build; "
+    "the client would join and then fail with 'no available transport'")
+endif()

@@ -189,3 +189,13 @@ the README.
 See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
+
+- Present drops are zero; `WEBLOX_PRESENT_MODE=immediate` fixes perceived
+  input/camera lag, while audio remains an unported feature (2026-12-07).
+- The published Windows O3 bundle silently lacked WebTransport and died with
+  `no available transport` after a successful join; `build-host` now fails the
+  configure instead of publishing that binary (2026-12-07).
+- Bundled VC++ 14.29 runtime DLLs crashed `MSVCP140.dll` on Windows 11; the
+  packaging step now picks the newest VC redist directory (2026-12-07).
+- slproweb removed the pinned OpenSSL 3.5.4 installer; 3.5.10 is served with a
+  hash that disagrees with its published JSON (2026-12-07).

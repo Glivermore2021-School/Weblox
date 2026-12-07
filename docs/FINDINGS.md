@@ -10,6 +10,74 @@ predate that entry. Since 2026-12-06 the default follows the compiled backend:
 WebGPU when Dawn is linked, GL otherwise; WebGPU is the path that renders the
 joined game.
 
+### Present drops are zero; `immediate` mode fixes perceived input/camera lag (2026-12-07)
+
+With the Clang-built Windows O3 host, full live settings and WebTransport, a
+25 s place-1818 run with `WC_PRESENT_DROP_LOG=1` printed
+`present drops total: status=0 handle=0 encoder=0 presents=442`: every
+`webgpu_present()` call succeeded. The engine simply calls present less often
+when the window is unfocused (a separate focused run made 874 presents in 20 s).
+On the user's focused window, `WEBLOX_PRESENT_MODE=immediate` removed almost all
+perceived input delay and camera judder versus the default `mailbox`; the
+remaining spikes are engine turns of 600ΓÇô1000 ms doing asset decode/shader
+compilation, not the present path. Recommended launcher sets `immediate`.
+
+### Audio is now ported via SDL3 (2026-12-07)
+
+`src/web_audio.c` implements an SDL3 playback backend for the 0.749 wasm2c
+engine. The browser's ScriptProcessor calls `FMOD_JS_MixFunction(frames)` and
+the mix routine invokes asm-const 9185137 to copy interleaved Float32 PCM into
+Web Audio; here we emulate that handoff with a ring buffer. The host loop calls
+the mix export and SDL's audio callback drains the ring. Silence is written on
+underrun so a late engine turn never produces a device error. Device: 48 kHz
+stereo Float32. See `src/web_audio.h` for the API. Remaining work: measure
+frame-timing impact of `weblox_audio_service` in the main loop and verify no
+regressions.
+
+### The published Windows O3 bundle silently shipped without WebTransport (2026-12-07)
+
+`weblox-windows-x64.tar.zst` (SHA-256 `44a5557501df36efdc2a3208e88dΓÇª`, commit
+`7a486c2f17ea`) authenticates and reaches `joinGameSucceeded` for place 1818,
+then logs `[wt] QUIC backend (ngtcp2 + nghttp3 + TLS required) not implemented`
+and `loading FAILURE ... no available transport CreatePlayer`. `WC_RAKNET=1`
+does not help: 0.749's connection transport is RbxTransport; that flag only
+disables it in settings. Cause: `cmake/Dependencies.cmake` treats the ngtcp2
+TLS backend as optional, so a configure that cannot find OpenSSL publishes a
+client with no transport. `WEBLOX_REQUIRE_WEBTRANSPORT=ON` is now passed by
+`build-host.yml` so such a configure fails instead of publishing.
+
+A local Windows build with Clang 20.1.8, OpenSSL 3.5.10 headers/libs, and the
+same O3 engine archive reported `ngtcp2 TLS backend: ΓÇª/ngtcp2_crypto_ossl.lib`,
+`selectedTransport=RbxTransport`, `Connection accepted`, `Replicator created`,
+`Assigned peer id = 741` and live `[wt]` datagrams in/out. With the minimal
+settings blob it still had no transport: the full live `WebClientApp` blob
+(`https://clientsettingscdn.roblox.com/v2/settings/application/WebClientApp`,
+1,450,961 B via `WC_SETTINGS`) is required. That run made 806 presents in 25 s,
+0 `Error parsing datagram` lines and no `loading FAILURE`.
+
+### The bundled VC++ 14.29 runtime crashed MSVCP140.dll on Windows 11 (2026-12-07)
+
+The published bundle carried `msvcp140.dll` et al. at `14.29.30157.0`, while
+the machine's System32 copies were `14.52.37029.0`. A bounded run crashed with
+`0xc0000005` in the *bundled* `MSVCP140.dll` (fault offset `0x12f70`) right
+after WebGPU init. Moving the four bundled DLLs aside so the system runtime
+loaded produced exit 0 and 224 presents in 20 s. `build-host.yml` now selects
+the newest VC redist directory (`sort -V | tail -1`) instead of the first one
+`find` returns. The `d3dcompiler_47.dll` / `vulkan-1.dll` "Windows Error: 87"
+lines from Dawn are harmless on this box: D3D12 still created a device on the
+RTX 3060.
+
+### slproweb no longer serves the pinned OpenSSL 3.5.4 installer (2026-12-07)
+
+The Chocolatey `openssl` 3.5.4 nupkg points at
+`https://slproweb.com/download/Win64OpenSSL-3_5_4.exe`, which now returns 404.
+The live hash JSON lists 3.5.10; that URL served 297,722,332 B with SHA-256
+`82b2733923963de7082a91d81500f9554b9eb892d80a31a2d7e5cb82ba5dbbdc`, which
+does **not** match the JSON's `c4bcaa789dΓÇª` for 3.5.10. The installer itself
+reports OpenSSL 3.5.10 and works. Its libs live under
+`lib/VC/x64/MD`; a Clang + Ninja `FindOpenSSL` did not search that path, so a
+local build needs flat copies in `<prefix>/lib` (or an explicit cache entry).
+
 ### Natural Disaster Survival (place 189707) joins and renders on the same path (2026-12-06)
 
 A 60 s run of place 189707 with `WC_STALL_LOG=1` (O3 host, WebGPU, warm content

@@ -14,6 +14,7 @@
 #include "abort_debug.h"
 #include "deferred.h"
 #include "fibers.h"
+#include "web_audio.h"
 #include "webgpu.h"
 
 #include <stdio.h>
@@ -222,6 +223,14 @@ static double eval_args(u32 key, const Arg* a, int n) {
     case 9115514:
     case 9117655:
     case 9118217: return 48000.0;                   /* sample rate */
+    case 9185137: {                                /* ScriptProcessor handoff */
+      if (n < 4) return 0.0;
+      u32 ptr = a[0].v.p, frames = a[2].v.i, channels = a[3].v.i;
+      if (channels < 1 || channels > 2) channels = 2;
+      weblox_audio_write((const unsigned char*)weblox_mem_base(), ptr, frames,
+                         channels);
+      return 0.0;
+    }
     case 9111979: return 0.0;                       /* DSP size override */
     case 9112441:
     case 9112730:
@@ -317,7 +326,15 @@ static double eval_args(u32 key, const Arg* a, int n) {
      * WebGPU browser device was not initialized" and skip the WebGPU renderer
      * even though Dawn had a device. */
     case 9186433: return webgpu_ready() ? 1.0 : 0.0;
-    case 9185412:
+    case 9185073:                                   /* ScriptProcessor(e, r) */
+      if (n >= 2) weblox_audio_set_ready(a[1].v.i);
+      return 0.0;
+    case 9185819:                                   /* connect + onaudioprocess */
+      weblox_audio_set_ready(0);
+      return 0.0;
+    case 9185412:                                   /* AudioContext + cwrap */
+      weblox_audio_set_ready(0);
+      return 48000.0;
     case 9185618:
     case 9181895: return 48000.0;                    /* audio sample rate */
 
