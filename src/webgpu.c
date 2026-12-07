@@ -992,23 +992,30 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
   const char* drv = SDL_GetCurrentVideoDriver();
   if (drv && !strcmp(drv, "wayland")) {
 #if defined(WGPU_STRLEN)
-    WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+    static WGPUSurfaceSourceWaylandSurface wl;
+    memset(&wl, 0, sizeof wl);
+    wl.chain.sType = WGPUSType_SurfaceSourceWaylandSurface;
 #else
-    WGPUSurfaceDescriptorFromWaylandSurface wl = { .chain = { .next = NULL, .sType = WGPUSType_SurfaceDescriptorFromWaylandSurface }, .display = NULL, .surface = NULL };
+    static WGPUSurfaceDescriptorFromWaylandSurface wl;
+    memset(&wl, 0, sizeof wl);
+    wl.chain.sType = WGPUSType_SurfaceDescriptorFromWaylandSurface;
 #endif
+    wl.chain.next = NULL;
     wl.display = native_display;
     wl.surface = native_window;
     desc.nextInChain = (WGPUChainedStruct*)&wl;
   } else {
 #if defined(WGPU_STRLEN)
-    WGPUSurfaceSourceXlibWindow x11;
-    WGPUSType st = WGPUSType_SurfaceSourceXlibWindow;
+    static WGPUSurfaceSourceXlibWindow x11;
 #else
-    WGPUSurfaceDescriptorFromXlibWindow x11;
-    WGPUSType st = WGPUSType_SurfaceDescriptorFromXlibWindow;
+    static WGPUSurfaceDescriptorFromXlibWindow x11;
 #endif
     memset(&x11, 0, sizeof x11);
-    x11.chain.sType = st;
+#if defined(WGPU_STRLEN)
+    x11.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
+#else
+    x11.chain.sType = WGPUSType_SurfaceDescriptorFromXlibWindow;
+#endif
     x11.display = native_display;
     x11.window = (uint64_t)(uintptr_t)native_window;
     desc.nextInChain = (WGPUChainedStruct*)&x11;
