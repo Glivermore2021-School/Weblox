@@ -92,9 +92,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Skip platforms that have no pinned engine archive yet (e.g. while
-      # a new architecture is still being built).  Source mode does not need
-      # a pin, so it is never skipped.
+      # Error if a platform has no pinned engine archive (prebuilt mode only).
+      # Source mode does not need a pin.
       - name: Check engine pin
         id: check-pin
         run: |-
@@ -124,13 +123,8 @@ jobs:
             fi
           done
           if [ "$has_pin" = "false" ]; then
-            PUBLISH="${{ inputs.publish }}"; PUBLISH="${PUBLISH:-false}"
-            if [ "$PUBLISH" = "true" ]; then
-              echo "::error::No engine archive pinned for ${{ matrix.platform }} — cannot publish an incomplete release"
-              exit 1
-            fi
-            echo "::warning::No engine archive pinned for ${{ matrix.platform }} — skipping build"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::error::No engine archive pinned for ${{ matrix.platform }}"
+            exit 1
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
