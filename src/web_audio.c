@@ -107,7 +107,7 @@ void weblox_audio_write(const unsigned char* guest_base, u32 ptr, u32 frames,
   SDL_LockMutex(g_lock);
   for (u32 frame = 0; frame < frames; ++frame) {
     if (g_count >= WEBLOX_AUDIO_RING_FRAMES) break;
-    const size_t at = (g_read + g_count) % WEBLOX_AUDIO_RING_FRAMES;
+    const size_t at = (g_read / WEBLOX_AUDIO_CHANNELS + g_count) % WEBLOX_AUDIO_RING_FRAMES;
     if (channels == 1) {
       g_ring[at * 2] = g_ring[at * 2 + 1] = src[frame];
     } else {
