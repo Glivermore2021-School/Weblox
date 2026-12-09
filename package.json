@@ -5,5 +5,9 @@
     "build": "bash tools/build_bundle.sh",
     "dev": "cargo run --manifest-path app/rkhost/Cargo.toml -- --root iwa --port 8770",
     "serve-static": "python3 -m http.server 8770 --directory build/static"
+  },
+  "dependencies": {
+    "@mercuryworkshop/wisp-js": "^0.4.0",
+    "@mercuryworkshop/epoxy-tls": "^2.1.20-1"
   }
 }
