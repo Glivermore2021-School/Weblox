@@ -1,218 +1,131 @@
-// app.js — boot order, and nothing else.
-//
-//   0. Chrome hands us the Play link   (roblox-player: / roblox:)
-//   1. frame redeems its ticket       (one-time, from the link)
-//   2. join                           (frame -> join script)
-//   3. ring points at the game server (one UDPSocket for the session)
-//   4. engine loads                   (patched wasm, RakNet untouched)
-//
-// The frame stays hidden: Chrome turns a roblox-player: navigation from inside
-// it into about:blank, so games only start from a real browser. The window is
-// the canvas; errors and disconnects end on one small screen. Everything the
-// engine needs from Roblox goes through rbx-net.js, loaded before this file so
-// its fetch patch is already in place.
+// app.js — standard browser boot with launch fallback modal.
 (() => {
-  const say = (m) => console.log("[app] " + m);
-
-  // One screen for every ending: a failed launch, a leave, a dead socket. It is
-  // plain DOM rather than a modal, which would block the renderer.
+  const say = message => console.log("[app] " + message);
   let ended = false;
-  const fatal = (m) => {
-    const text = String(m == null ? "Roblox ran into a problem." : m).slice(0, 500);
-    console.error("[app] fatal: " + text);
-    showEnd(text, "Close this window, then press Play on roblox.com.");
-  };
 
   function showEnd(title, detail) {
     if (ended) return;
     ended = true;
-    title = title || "Disconnected";
     const screen = document.createElement("div");
-    screen.style.cssText =
-      "position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;" +
-      "gap:18px;align-items:center;justify-content:center;background:#000;color:#fff;" +
-      "font:16px/1.4 system-ui,sans-serif;text-align:center;padding:24px";
-    const heading = document.createElement("div");
-    heading.textContent = title;
+    screen.style.cssText = "position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;gap:18px;align-items:center;justify-content:center;background:#000;color:#fff;font:16px/1.4 system-ui,sans-serif;text-align:center;padding:24px";
+    const heading = document.createElement("div"); heading.textContent = title || "Disconnected";
     heading.style.cssText = "font-size:22px;font-weight:600";
-    const note = document.createElement("div");
-    note.textContent = detail || "Press Play on roblox.com to start another game.";
+    const note = document.createElement("div"); note.textContent = detail || "Press Play or enter a launch ticket to start another game.";
     note.style.cssText = "color:#aaa;max-width:38ch";
-    const button = document.createElement("button");
-    button.id = "end-close";
-    button.textContent = "Close window";
-    button.style.cssText =
-      "font:inherit;padding:10px 20px;border-radius:8px;border:1px solid #444;" +
-      "background:#1a1a1a;color:#fff;cursor:pointer";
-    button.onclick = () => {
-      window.close();
-      setTimeout(() => {
-        if (!window.closed) note.textContent = "Close this window from the title bar.";
-      }, 300);
-    };
-    screen.append(heading, note, button);
-    document.body.appendChild(screen);
+    const button = document.createElement("button"); button.textContent = "Close window";
+    button.onclick = () => window.close();
+    screen.append(heading, note, button); document.body.appendChild(screen);
   }
   window.__onSessionEnd = showEnd;
 
-  window.__onEngineLoadingStatus = (m) => {
-    if (!m) return;
-    if (typeof m === "string") return say(m);
-    if (m.message) say(m.message);
-    if (m.kind === "failure") fatal(m.message || "Roblox could not load this experience.");
-  };
-
-  addEventListener("error", (e) => console.error("[app] window error:", e.message || e));
-  addEventListener("unhandledrejection", (e) => console.error("[app] rejection:", e.reason));
-
-  // ---------------------------------------------------------- launch ------
-  // An installed app is opened from roblox.com's Play button, which emits the
-  // same link the native launcher takes, and Chrome routes it here through the
-  // manifest's protocol_handlers:
-  //
-  //   roblox-player:1+launchmode:play+gameinfo:<ticket>
-  //     +placelauncherurl:assetgame.roblox.com/game/PlaceLauncher.ashx?…
-  //        &placeId=1818&isPlayTogetherGame=false
-  //     +launchtime:…+robloxTrackerId:…+robloxLocale:en_us+gameLocale:en_us
-  //
-  // The ids sit in `placelauncherurl`. `gameinfo` is a single-use login ticket:
-  // roblox.com mints it from the browser's session when Play is pressed, and
-  // redeeming it is how the native client ends up signed in. See auth.js.
-  //
-  // The other shape, `roblox://experiences/start?placeId=…`, is a real URL.
-  //
-  // Chrome substitutes the whole launch URI into `player=`, so the query holds
-  // a URL inside a URL. Read it raw: URLSearchParams rewrites the link's "+"
-  // separators into spaces, which would corrupt `gameinfo`.
   function rawParam(name) {
-    const m = new RegExp("(?:^|[?&])" + name + "=([^&]*)").exec(location.search);
-    if (!m) return "";
-    try {
-      return decodeURIComponent(m[1]);
-    } catch (e) {
-      return m[1];
-    }
+    const match = new RegExp("(?:^|[?&])" + name + "=([^&]*)").exec(location.search);
+    if (!match) return "";
+    try { return decodeURIComponent(match[1]); } catch (_) { return match[1]; }
   }
 
   function parseLaunchText(text) {
     if (!text) return {};
-    if (/^roblox-player:/i.test(text)) {
-      // placeId arrives either literal or percent-encoded (`%3D`), depending
-      // on whether Chrome passed the link through its handler or the wrapper.
+    if (/^roblox-player:/i.test(text) || /^roblox:/i.test(text)) {
       const place = text.match(/(?:[?&]|%26)placeId(?:=|%3D)(\d+)/i);
-      const job = text.match(/(?:[?&]|%26)gameId(?:=|%3D)([0-9a-f-]{8,})/i);
-      // Everything up to the next known field, not the next "+": a ticket may
-      // contain one, and Chrome escapes the URI again, so the value may need
-      // one more decode.
-      const raw =
-        (text.match(
-          /\+gameinfo:([\s\S]*?)(?=\+(?:launchtime|placelauncherurl|browsertrackerid|robloxtrackerid|robloxlocale|gamelocale|launchexp|channel):|$)/i
-        ) || [])[1] || "";
-      let ticket = raw;
-      if (/%[0-9a-f]{2}/i.test(raw)) {
-        try {
-          ticket = decodeURIComponent(raw);
-        } catch (e) {
-          // keep the undecoded value
-        }
-      }
-      if (ticket === "0") ticket = "";
-      return { placeId: place && place[1], jobId: job && job[1], ticket };
+      const job = text.match(/(?:[?&]|%26)gameId(?:=|%3D|%26jobId(?:=|%3D))([0-9a-f-]{8,})/i);
+      const ticketMatch = text.match(/\+gameinfo:([^+]*)(?:\+|$)/i);
+      return { placeId: place && place[1], jobId: job && job[1], ticket: ticketMatch ? decodeURIComponent(ticketMatch[1]) : "" };
     }
     try {
       const url = new URL(text);
-      return {
-        placeId: url.searchParams.get("placeId") || url.searchParams.get("placeid"),
-        jobId: url.searchParams.get("gameId") || url.searchParams.get("jobId"),
-      };
-    } catch (e) {
+      return { placeId: url.searchParams.get("placeId") || url.searchParams.get("placeid"), jobId: url.searchParams.get("jobId") || url.searchParams.get("gameId"), ticket: url.searchParams.get("gameinfo") || url.searchParams.get("ticket") || "" };
+    } catch (_) {
       return {};
     }
   }
 
-  function launchTarget() {
-    const payload = rawParam("player") || rawParam("deeplink");
-    if (payload) {
-      let text = payload;
-      try {
-        text = decodeURIComponent(payload);
-      } catch (e) {
-        // A stray "%" — the raw string still carries the ids.
-      }
-      return parseLaunchText(text);
-    }
-    // run_iwa.sh and manual testing pass the place directly.
-    return { placeId: rawParam("placeId") || rawParam("place"), jobId: rawParam("jobId") };
+  function launchTargetFromLocation() {
+    const payload = rawParam("player") || rawParam("deeplink") || rawParam("launch");
+    if (payload) return parseLaunchText(payload);
+    return {
+      placeId: rawParam("placeId") || rawParam("place") || "",
+      jobId: rawParam("jobId") || rawParam("gameId") || "",
+      ticket: rawParam("gameinfo") || rawParam("ticket") || "",
+      wisp: rawParam("wisp") || ""
+    };
   }
 
-  const target = launchTarget();
-  console.log(
-    "[app] launch",
-    target.placeId,
-    target.jobId,
-    target.ticket ? "with ticket" : "no ticket"
-  );
-  // Strip the one-time credential before anything awaits: it must not sit in
-  // the URL, or in the window's history, any longer than the parse.
-  try {
-    history.replaceState(null, "", location.pathname);
-  } catch (e) {
-    // Opaque history entry; nothing to clean up.
-  }
-
-  if (!target.placeId || !target.ticket) {
-    // The ticket is the only credential, so an icon launch, a stale link or a
-    // roblox:// deeplink (which has no gameinfo) cannot start a session.
-    fatal("Open roblox.com and press Play.");
-    return;
+  function openLaunchForm(initial) {
+    return new Promise(resolve => {
+      const dialog = document.getElementById("launch-dialog");
+      const form = document.getElementById("launch-form");
+      form.elements.raw.value = initial.raw || "";
+      form.elements.placeId.value = initial.placeId || "";
+      form.elements.jobId.value = initial.jobId || "";
+      form.elements.gameinfo.value = initial.ticket || "";
+      form.elements.wisp.value = initial.wisp || localStorage.getItem("weblox.wisp") || "wss://wisp.mercurywork.shop/";
+      form.onsubmit = event => {
+        event.preventDefault();
+        const submitter = event.submitter;
+        if (submitter && submitter.value === "cancel") { dialog.close(); resolve(null); return; }
+        const parsed = form.elements.raw.value ? parseLaunchText(form.elements.raw.value) : {};
+        const result = {
+          placeId: parsed.placeId || form.elements.placeId.value,
+          jobId: parsed.jobId || form.elements.jobId.value,
+          ticket: parsed.ticket || form.elements.gameinfo.value,
+          wisp: form.elements.wisp.value.trim()
+        };
+        dialog.close(); resolve(result);
+      };
+      dialog.showModal();
+    });
   }
 
   async function main() {
+    let target = launchTargetFromLocation();
+    target.wisp = target.wisp || rawParam("wisp") || localStorage.getItem("weblox.wisp") || "";
+
+    if (!target.placeId || !target.ticket) {
+      target = await openLaunchForm(target);
+      if (!target) return;
+    }
+    if (!target.placeId) throw new Error("Place ID is required");
+
+    if (target.wisp) {
+      globalThis.__WISP_URL = target.wisp;
+      localStorage.setItem("weblox.wisp", target.wisp);
+    }
+
+    try { history.replaceState(null, "", location.pathname); } catch (_) {}
+
     const auth = new RobloxAuth();
-    self.__rbxAuth = auth;
-
+    globalThis.__rbxAuth = auth;
     await auth.start();
-    const who = await auth.redeemTicket(target.ticket);
-    say(`logged in as ${who.name}`);
-    window.__whoami = who;
 
-    say(`joining ${target.placeId}${target.jobId ? " on " + target.jobId : ""}…`);
+    let who = null;
+    if (target.ticket) {
+      who = await auth.redeemTicket(target.ticket);
+      say("logged in as " + who.name);
+    }
+
+    say("joining " + target.placeId + (target.jobId ? " on " + target.jobId : ""));
     const join = await auth.join(target.placeId, target.jobId);
-    window.__join = join;
-    // The engine asks gamejoin for a join of its own, in the website's shape;
-    // that shape is refused on gated universes. Hand its request this reply
-    // instead, so the join that happens is the one that just succeeded.
-    if (self.__rbxNetSetJoin) self.__rbxNetSetJoin(join.reply);
+    globalThis.__join = join;
+    if (globalThis.__rbxNetSetJoin) globalThis.__rbxNetSetJoin(join.reply);
 
-    const peer = join.peer;
-    if (!peer) throw new Error("join script has no endpoint");
+    if (!join.peer) throw new Error("Join script has no Udmux endpoint");
+    await globalThis.__rkRing.start({ host: join.peer.Address, port: join.peer.Port, script: join.script });
+    say("Wisp transport -> " + join.peer.Address + ":" + join.peer.Port);
 
-    await __rkRing.start({ host: peer.Address, port: peer.Port, script: join.script });
-    say(`transport -> ${peer.Address}:${peer.Port}`);
-
-    // The loader reads its place from the query, not from the join reply. The
-    // ticket was stripped above; this query carries only the place id.
     history.replaceState(null, "", "/?placeId=" + encodeURIComponent(target.placeId));
+    const script = document.createElement("script");
+    script.src = "/engine/WasmPlayer.js";
+    script.onerror = () => showEnd("Engine failed to load", "Check the engine mirror and browser console.");
+    document.body.appendChild(script);
 
-    // Only now: the ring has to be pointing somewhere before RakNet wakes up.
-    const s = document.createElement("script");
-    s.src = "/engine/WasmPlayer.js";
-    s.onerror = () => fatal("Roblox could not load its engine.");
-    document.body.appendChild(s);
-
-    // A dead socket is the end of the session. Wait until the ring has been
-    // running once before trusting "false".
     let live = false;
     setInterval(() => {
-      if (!self.__rkRing) return;
-      if (self.__rkRing.running) {
-        live = true;
-      } else if (live) {
-        live = false;
-        showEnd("Disconnected");
-      }
+      if (!globalThis.__rkRing) return;
+      if (globalThis.__rkRing.running) live = true;
+      else if (live) { live = false; showEnd("Disconnected"); }
     }, 1000);
   }
 
-  main().catch((e) => fatal(e && e.message ? e.message : e));
+  main().catch(error => showEnd("Unable to start Weblox", error && error.message ? error.message : String(error)));
 })();
