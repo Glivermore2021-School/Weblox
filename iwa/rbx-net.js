@@ -17,7 +17,8 @@
   function isRoblox(url) {
     const host = hostOf(url);
     if (DIRECT.has(host)) return false;
-    return host === "roblox.com" || host.endsWith(".roblox.com") || host === "rbxcdn.com" || host.endsWith(".rbxcdn.com");
+    if (host === "rbxcdn.com" || host.endsWith(".rbxcdn.com")) return false;
+    return host === "roblox.com" || host.endsWith(".roblox.com");
   }
 
   const origFetch = globalThis.fetch.bind(globalThis);
@@ -35,9 +36,7 @@
     try { want = JSON.parse(init?.body || "{}").placeId; } catch (_) { return null; }
     if (want != null && Number(want) !== Number(joinReply.joinScript.PlaceId)) return null;
     const bytes = new TextEncoder().encode(JSON.stringify(joinReply));
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    return new Response(binary ? Uint8Array.from(atob(btoa(binary)), c => c.charCodeAt(0)) : null, {
+    return new Response(bytes, {
       status: 200,
       headers: { "content-type": "application/json" }
     });
@@ -71,8 +70,13 @@
     const local = joinAnswer(href, init);
     if (local) return local;
 
+    const host = hostOf(href);
+    if (host === "rbxcdn.com" || host.endsWith(".rbxcdn.com")) {
+      return origFetch(href, { ...(init || {}), credentials: "omit", mode: "cors" });
+    }
+
     if (!isRoblox(href)) {
-      if (DIRECT.has(hostOf(href))) {
+      if (DIRECT.has(host)) {
         return origFetch(href, { ...(init || {}), credentials: "omit", mode: "cors" });
       }
       return origFetch(input, init);
@@ -87,16 +91,25 @@
       open(method, url, ...rest) {
         this._epoxyUrl = new URL(url, base).href;
         this._epoxyEnabled = isRoblox(this._epoxyUrl);
-        if (!this._epoxyEnabled) return super.open(method, this._epoxyUrl, ...rest);
+        if (!this._epoxyEnabled) {
+          return super.open(method, this._epoxyUrl, ...rest);
+        }
         this._epoxyMethod = method;
         this.readyState = 1;
+        this.responseURL = this._epoxyUrl;
         queueMicrotask(() => this.onreadystatechange?.(new Event("readystatechange")));
+      }
+
+      setRequestHeader(name, value) {
+        if (this._epoxyEnabled) this._epoxyHeaders = { ...(this._epoxyHeaders || {}), [name]: value };
+        else super.setRequestHeader(name, value);
       }
 
       send(body) {
         if (!this._epoxyEnabled) return super.send(body);
         epoxyRequest(this._epoxyUrl, {
           method: this._epoxyMethod || "GET",
+          headers: this._epoxyHeaders || {},
           body: body == null ? undefined : body,
           credentials: "omit"
         }).then(async response => {
@@ -104,13 +117,22 @@
           Object.defineProperties(this, {
             readyState: { value: 4, configurable: true },
             status: { value: response.status, configurable: true },
+            statusText: { value: "", configurable: true },
             responseURL: { value: response.url || this._epoxyUrl, configurable: true },
+            responseText: { value: this.responseType === "" || this.responseType === "text" ? new TextDecoder().decode(bytes) : "", configurable: true },
             response: { value: this.responseType === "arraybuffer" ? bytes.buffer : (this.responseType === "blob" ? new Blob([bytes]) : new TextDecoder().decode(bytes)), configurable: true }
           });
           this.onreadystatechange?.(new Event("readystatechange"));
           this.onload?.(new Event("load"));
-        }).catch(error => this.onerror?.(error));
+        }).catch(error => {
+          this.readyState = 4;
+          this.status = 0;
+          this.onerror?.(error instanceof Event ? error : new ProgressEvent("error", { message: String(error) }));
+        });
       }
+
+      getAllResponseHeaders() { return this._epoxyEnabled ? "" : super.getAllResponseHeaders(); }
+      getResponseHeader(name) { return this._epoxyEnabled ? null : super.getResponseHeader(name); }
     }
     globalThis.XMLHttpRequest = EpoxyXHR;
   }
